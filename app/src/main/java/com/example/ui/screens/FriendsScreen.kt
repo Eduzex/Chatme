@@ -1,0 +1,712 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.Friend
+import com.example.data.model.FriendRequest
+import com.example.data.model.User
+import com.example.data.repository.ChatRepository
+import com.example.data.repository.FriendRepository
+import com.example.data.repository.UserRepository
+import com.example.ui.components.UserAvatar
+import com.example.ui.theme.OnlineGreen
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+@Composable
+fun FriendsScreen(
+    currentUser: User,
+    friendRepository: FriendRepository,
+    userRepository: UserRepository,
+    chatRepository: ChatRepository,
+    onOpenChat: (chatId: String, partnerUid: String, partnerName: String, partnerAvatar: String) -> Unit,
+    onNavigateToSearch: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0: Friends, 1: Requests
+
+    var friends by remember { mutableStateOf<List<Friend>>(emptyList()) }
+    var userChats by remember { mutableStateOf<List<com.example.data.model.Chat>>(emptyList()) }
+    var incomingRequests by remember { mutableStateOf<List<FriendRequest>>(emptyList()) }
+    var outgoingRequests by remember { mutableStateOf<List<FriendRequest>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var processingRequestIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(currentUser.uid) {
+        if (currentUser.uid.isNotEmpty()) {
+            launch {
+                friendRepository.observeFriends(currentUser.uid).collectLatest {
+                    friends = it
+                    isLoading = false
+                }
+            }
+            launch {
+                chatRepository.observeUserChats(currentUser.uid).collectLatest {
+                    userChats = it
+                }
+            }
+            launch {
+                friendRepository.observeIncomingRequests(currentUser.uid).collectLatest {
+                    incomingRequests = it
+                }
+            }
+            launch {
+                friendRepository.observeOutgoingRequests(currentUser.uid).collectLatest {
+                    outgoingRequests = it
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .testTag("friends_screen")
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Friends",
+                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+
+                IconButton(
+                    onClick = onNavigateToSearch,
+                    modifier = Modifier.testTag("add_friend_icon_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = "Find Friends",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            // Tab row
+            TabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary
+            ) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = {
+                        Text(
+                            text = "Friends (${friends.size})",
+                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Requests",
+                                fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal
+                            )
+                            if (incomingRequests.isNotEmpty()) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "${incomingRequests.size}",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+
+            if (isLoading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+            } else if (selectedTab == 0) {
+                // Friends Tab
+                if (friends.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                            modifier = Modifier.size(80.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.PersonAdd,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(40.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Text(
+                            text = "No friends added yet",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Search people using their @User ID to connect.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        TextButton(onClick = onNavigateToSearch) {
+                            Text("Find Friends Now", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    val sortedFriends = remember(friends, userChats) {
+                        friends.sortedWith(
+                            compareByDescending<Friend> { friend ->
+                                val directChatId = listOf(currentUser.uid, friend.friendUid).sorted().let { "${it[0]}_${it[1]}" }
+                                userChats.firstOrNull { it.chatId == directChatId }?.lastMessageTime?.seconds ?: 0L
+                            }.thenBy { it.friendName.lowercase() }
+                        )
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp)
+                    ) {
+                        items(sortedFriends, key = { it.friendUid }) { friend ->
+                            val directChatId = listOf(currentUser.uid, friend.friendUid).sorted().let { "${it[0]}_${it[1]}" }
+                            val associatedChat = userChats.firstOrNull { it.chatId == directChatId }
+
+                            FriendItemCard(
+                                friend = friend,
+                                chat = associatedChat,
+                                currentUserId = currentUser.uid,
+                                userRepository = userRepository,
+                                onOpenChat = {
+                                    scope.launch {
+                                        val partnerUser = userRepository.getUserOnce(friend.friendUid) ?: User(
+                                            uid = friend.friendUid,
+                                            fullName = friend.friendName,
+                                            userId = friend.friendUserId,
+                                            profileImage = friend.friendProfileImage
+                                        )
+                                        val chatRes = chatRepository.getOrCreateChat(currentUser, partnerUser)
+                                        if (chatRes.isSuccess) {
+                                            onOpenChat(
+                                                chatRes.getOrThrow(),
+                                                friend.friendUid,
+                                                friend.friendName,
+                                                friend.friendProfileImage
+                                            )
+                                        }
+                                    }
+                                },
+                                onRemoveFriend = {
+                                    scope.launch {
+                                        val res = friendRepository.removeFriend(currentUser.uid, friend.friendUid)
+                                        if (res.isSuccess) {
+                                            snackbarHostState.showSnackbar("Removed ${friend.friendName} from friends")
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Friend Requests Tab
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 16.dp, horizontal = 16.dp)
+                ) {
+                    if (incomingRequests.isEmpty() && outgoingRequests.isEmpty()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "No pending friend requests",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    if (incomingRequests.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "INCOMING REQUESTS",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
+                        items(incomingRequests, key = { it.requestId }) { req ->
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    UserAvatar(
+                                        imageUrl = req.senderProfileImage,
+                                        name = req.senderName,
+                                        size = 46.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = req.senderName,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "@${req.senderUserId}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+
+                                    // Accept & Reject with loading indicator and disabling
+                                    val isProcessing = processingRequestIds.contains(req.requestId)
+                                    IconButton(
+                                        onClick = {
+                                            if (!isProcessing) {
+                                                processingRequestIds = processingRequestIds + req.requestId
+                                                scope.launch {
+                                                    val res = friendRepository.acceptFriendRequest(req, currentUser)
+                                                    processingRequestIds = processingRequestIds - req.requestId
+                                                    if (res.isSuccess) {
+                                                        snackbarHostState.showSnackbar("You and ${req.senderName} are now friends! Chat created.")
+                                                    } else {
+                                                        snackbarHostState.showSnackbar(
+                                                            res.exceptionOrNull()?.localizedMessage ?: "Failed to accept friend request"
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        enabled = !isProcessing,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .background(OnlineGreen.copy(alpha = if (isProcessing) 0.05f else 0.15f), CircleShape)
+                                            .testTag("accept_friend_request_${req.requestId}")
+                                    ) {
+                                        if (isProcessing) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = OnlineGreen
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "Accept",
+                                                tint = OnlineGreen,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(8.dp))
+
+                                    IconButton(
+                                        onClick = {
+                                            if (!isProcessing) {
+                                                processingRequestIds = processingRequestIds + req.requestId
+                                                scope.launch {
+                                                    val res = friendRepository.rejectFriendRequest(req.requestId)
+                                                    processingRequestIds = processingRequestIds - req.requestId
+                                                    if (res.isSuccess) {
+                                                        snackbarHostState.showSnackbar("Friend request declined.")
+                                                    } else {
+                                                        snackbarHostState.showSnackbar(
+                                                            res.exceptionOrNull()?.localizedMessage ?: "Failed to decline request"
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        enabled = !isProcessing,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .background(MaterialTheme.colorScheme.error.copy(alpha = if (isProcessing) 0.05f else 0.15f), CircleShape)
+                                            .testTag("reject_friend_request_${req.requestId}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Reject",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (outgoingRequests.isNotEmpty()) {
+                        item {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "SENT REQUESTS",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
+                        items(outgoingRequests, key = { it.requestId }) { req ->
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    UserAvatar(
+                                        imageUrl = req.receiverProfileImage,
+                                        name = req.receiverName,
+                                        size = 44.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = req.receiverName,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        Text(
+                                            text = "@${req.receiverUserId}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    val (badgeBg, badgeText) = when (req.status) {
+                                        "accepted" -> OnlineGreen.copy(alpha = 0.15f) to OnlineGreen
+                                        "rejected" -> MaterialTheme.colorScheme.error.copy(alpha = 0.15f) to MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.primary
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = badgeBg,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = req.status.replaceFirstChar { it.uppercase() },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = badgeText,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
+    }
+}
+
+@Composable
+fun FriendItemCard(
+    friend: Friend,
+    chat: com.example.data.model.Chat?,
+    currentUserId: String,
+    userRepository: UserRepository,
+    onOpenChat: () -> Unit,
+    onRemoveFriend: () -> Unit
+) {
+    var friendUserData by remember { mutableStateOf<User?>(null) }
+    var showMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(friend.friendUid) {
+        userRepository.observeUser(friend.friendUid).collectLatest {
+            friendUserData = it
+        }
+    }
+
+    val isOnline = friendUserData?.isOnline == true
+    val name = friendUserData?.fullName?.ifBlank { friend.friendName } ?: friend.friendName
+    val handle = friendUserData?.userId?.ifBlank { friend.friendUserId } ?: friend.friendUserId
+    val avatar = friendUserData?.profileImage?.ifBlank { friend.friendProfileImage } ?: friend.friendProfileImage
+
+    val unreadCount = chat?.unreadCount?.get(currentUserId) ?: 0L
+    val lastMsg = chat?.lastMessage.orEmpty()
+    val timeText = formatTimestamp(chat?.lastMessageTime)
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 5.dp)
+            .clickable { onOpenChat() }
+            .testTag("friend_item_${friend.friendUid}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            UserAvatar(
+                imageUrl = avatar,
+                name = name,
+                size = 52.dp,
+                isOnline = isOnline
+            )
+
+            Spacer(modifier = Modifier.width(14.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (timeText.isNotEmpty()) {
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (unreadCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(2.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "@$handle",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = " • ",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (isOnline) "Active now" else "Offline",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(3.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (lastMsg.isNotBlank()) lastMsg else "Tap to chat 👋",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = if (unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal
+                        ),
+                        color = if (unreadCount > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    if (unreadCount > 0) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            // Quick Chat Button
+            FilledTonalButton(
+                onClick = onOpenChat,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Chat", style = MaterialTheme.typography.labelMedium)
+            }
+
+            // Options menu
+            Box {
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "More options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Remove Friend", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.PersonRemove,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        onClick = {
+                            showMenu = false
+                            onRemoveFriend()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}

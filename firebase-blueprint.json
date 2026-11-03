@@ -1,0 +1,177 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile with display info, unique username handle, online presence and preferences",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Auth UID" },
+        "fullName": { "type": "string", "description": "Full display name" },
+        "email": { "type": "string", "description": "User email address" },
+        "userId": { "type": "string", "description": "Unique username handle e.g. @spidychicha" },
+        "profileImage": { "type": "string", "description": "Profile picture URL or preset avatar" },
+        "bio": { "type": "string", "description": "Short user bio or status" },
+        "isOnline": { "type": "boolean", "description": "Real-time online presence status" },
+        "lastSeen": { "type": "string", "format": "date-time", "description": "Last active timestamp" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Account creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Profile update timestamp" },
+        "pinnedChatIds": { "type": "array", "description": "List of up to 3 pinned chat IDs" }
+      },
+      "required": ["uid", "fullName", "email", "userId", "isOnline", "createdAt", "updatedAt"]
+    },
+    "Username": {
+      "title": "Username",
+      "description": "Uniqueness index mapping unique userId handle to user auth UID",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Sanitized lowercase unique handle" },
+        "uid": { "type": "string", "description": "Auth UID of the owner" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Reservation timestamp" }
+      },
+      "required": ["userId", "uid", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request sent between users",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "description": "Unique request ID e.g. senderId_receiverId" },
+        "senderId": { "type": "string", "description": "UID of sender" },
+        "senderName": { "type": "string", "description": "Name of sender" },
+        "senderUserId": { "type": "string", "description": "Unique handle of sender" },
+        "senderProfileImage": { "type": "string", "description": "Profile image of sender" },
+        "receiverId": { "type": "string", "description": "UID of receiver" },
+        "receiverName": { "type": "string", "description": "Name of receiver" },
+        "receiverUserId": { "type": "string", "description": "Unique handle of receiver" },
+        "receiverProfileImage": { "type": "string", "description": "Profile image of receiver" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"], "description": "Request state" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Created timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Status update timestamp" }
+      },
+      "required": ["requestId", "senderId", "receiverId", "status", "createdAt", "updatedAt"]
+    },
+    "Friend": {
+      "title": "Friend",
+      "description": "Friendship record for a user",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "User UID who owns this friend record" },
+        "friendUid": { "type": "string", "description": "Friend's user UID" },
+        "friendName": { "type": "string", "description": "Friend's full name" },
+        "friendUserId": { "type": "string", "description": "Friend's unique handle" },
+        "friendProfileImage": { "type": "string", "description": "Friend's profile image" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Connection timestamp" }
+      },
+      "required": ["uid", "friendUid", "createdAt"]
+    },
+    "Chat": {
+      "title": "Chat",
+      "description": "Direct conversation channel between two users",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "description": "Chat ID" },
+        "participants": { "type": "array", "description": "Array of participant UIDs" },
+        "chatType": { "type": "string", "description": "Type of chat e.g. direct" },
+        "lastMessage": { "type": "string", "description": "Latest message preview" },
+        "lastMessageSenderId": { "type": "string", "description": "Sender UID of latest message" },
+        "lastMessageTime": { "type": "string", "format": "date-time", "description": "Timestamp of latest message" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Conversation created timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Conversation updated timestamp" }
+      },
+      "required": ["chatId", "participants", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Chat message sent in a conversation",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "description": "Unique message ID" },
+        "chatId": { "type": "string", "description": "Chat conversation ID" },
+        "senderId": { "type": "string", "description": "UID of message sender" },
+        "text": { "type": "string", "description": "Message text content" },
+        "timestamp": { "type": "string", "format": "date-time", "description": "Send timestamp" },
+        "seen": { "type": "boolean", "description": "Seen indicator" },
+        "delivered": { "type": "boolean", "description": "Delivered indicator" },
+        "replyToMessageId": { "type": "string", "description": "Replied message ID if any" },
+        "replyToText": { "type": "string", "description": "Replied message snippet" }
+      },
+      "required": ["messageId", "chatId", "senderId", "text", "timestamp", "seen", "delivered"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Group conversation with admins and multiple members",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "description": "Unique group ID" },
+        "groupName": { "type": "string", "description": "Display name of the group" },
+        "groupImage": { "type": "string", "description": "Group avatar URL" },
+        "description": { "type": "string", "description": "Group topic or description" },
+        "createdBy": { "type": "string", "description": "UID of user who created the group" },
+        "adminIds": { "type": "array", "description": "Array of admin UIDs" },
+        "members": { "type": "array", "description": "Array of all member UIDs" },
+        "memberCount": { "type": "integer", "description": "Total count of active members" },
+        "lastMessage": { "type": "string", "description": "Latest group message text" },
+        "lastMessageSenderId": { "type": "string", "description": "Sender UID of latest group message" },
+        "lastMessageSenderName": { "type": "string", "description": "Sender display name of latest group message" },
+        "lastMessageTime": { "type": "string", "format": "date-time", "description": "Timestamp of latest group message" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp" }
+      },
+      "required": ["groupId", "groupName", "createdBy", "adminIds", "members", "createdAt", "updatedAt"]
+    },
+    "GroupMessage": {
+      "title": "GroupMessage",
+      "description": "Message sent in a group chat",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "description": "Unique message ID" },
+        "groupId": { "type": "string", "description": "Parent group ID" },
+        "senderId": { "type": "string", "description": "UID of message sender" },
+        "senderName": { "type": "string", "description": "Sender display name" },
+        "senderProfileImage": { "type": "string", "description": "Sender profile image URL" },
+        "text": { "type": "string", "description": "Message text" },
+        "timestamp": { "type": "string", "format": "date-time", "description": "Timestamp" },
+        "seen": { "type": "boolean", "description": "Seen indicator" },
+        "delivered": { "type": "boolean", "description": "Delivered indicator" },
+        "replyToMessageId": { "type": "string", "description": "Replied message ID if any" },
+        "replyToText": { "type": "string", "description": "Replied message text if any" },
+        "replyToSenderName": { "type": "string", "description": "Replied message sender name" }
+      },
+      "required": ["messageId", "groupId", "senderId", "senderName", "text", "timestamp", "seen", "delivered"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles stored by uid"
+    },
+    "/usernames/{handle}": {
+      "schema": "Username",
+      "description": "Unique handles mapping to UIDs"
+    },
+    "/friendRequests/{requestId}": {
+      "schema": "FriendRequest",
+      "description": "Friend requests sent between users"
+    },
+    "/friends/{friendshipId}": {
+      "schema": "Friend",
+      "description": "Active friendship records scoped by user"
+    },
+    "/chats/{chatId}": {
+      "schema": "Chat",
+      "description": "Direct chat conversation metadata"
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Messages sent inside a chat conversation"
+    },
+    "/groups/{groupId}": {
+      "schema": "Group",
+      "description": "Group conversation metadata and membership"
+    },
+    "/groups/{groupId}/messages/{messageId}": {
+      "schema": "GroupMessage",
+      "description": "Messages sent inside a group conversation"
+    }
+  }
+}

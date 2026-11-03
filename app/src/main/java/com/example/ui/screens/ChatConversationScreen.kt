@@ -1,0 +1,966 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.data.model.Message
+import com.example.data.model.User
+import com.example.data.repository.ChatRepository
+import com.example.data.repository.UserRepository
+import com.example.data.util.ImgBbUploader
+import com.example.ui.components.FullScreenImageViewer
+import com.example.ui.components.UserAvatar
+import com.example.ui.theme.OnlineGreen
+import com.example.ui.theme.SeenCyan
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatConversationScreen(
+    chatId: String,
+    partnerUid: String,
+    initialPartnerName: String,
+    initialPartnerAvatar: String,
+    currentUserId: String,
+    chatRepository: ChatRepository,
+    userRepository: UserRepository,
+    onBack: () -> Unit
+) {
+    BackHandler { onBack() }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var messages by remember { mutableStateOf<List<Message>>(emptyList()) }
+    var inputText by remember { mutableStateOf("") }
+    var partnerUser by remember { mutableStateOf<User?>(null) }
+    var replyingToMessage by remember { mutableStateOf<Message?>(null) }
+    var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
+    var isSending by remember { mutableStateOf(false) }
+    var viewingImageUrl by remember { mutableStateOf<String?>(null) }
+
+    var messageLimit by remember { mutableStateOf(40L) }
+    var isLoadingOlder by remember { mutableStateOf(false) }
+    var hasMoreOlder by remember { mutableStateOf(true) }
+    var initialUnreadSeparatedMessageId by remember { mutableStateOf<String?>(null) }
+    var hasInitializedScroll by remember { mutableStateOf(false) }
+    var unreadNewMessagesCount by remember { mutableStateOf(0) }
+
+    val listState = rememberLazyListState()
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            selectedImageUri = uri
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            selectedImageUri = uri
+        }
+    }
+
+    // Observe partner user presence in real time
+    LaunchedEffect(partnerUid) {
+        if (partnerUid.isNotEmpty()) {
+            userRepository.observeUser(partnerUid).collectLatest { updatedUser ->
+                partnerUser = updatedUser
+            }
+        }
+    }
+
+    // Clear unread count on entering conversation and mark incoming messages seen
+    LaunchedEffect(chatId) {
+        if (chatId.isNotEmpty()) {
+            chatRepository.clearUnreadCount(chatId, currentUserId)
+            chatRepository.markAllIncomingSeen(chatId, currentUserId)
+        }
+    }
+
+    // Observe messages stream with pagination limit
+    LaunchedEffect(chatId, messageLimit) {
+        if (chatId.isNotEmpty()) {
+            chatRepository.observeMessages(chatId, limit = messageLimit).collectLatest { fetchedMessages ->
+                val prevSize = messages.size
+                val newSize = fetchedMessages.size
+
+                // Identify first unread incoming message on initial load for the WhatsApp unread separator
+                if (initialUnreadSeparatedMessageId == null) {
+                    val firstUnread = fetchedMessages.firstOrNull { it.senderId != currentUserId && !it.seen }
+                    if (firstUnread != null) {
+                        initialUnreadSeparatedMessageId = firstUnread.messageId
+                    }
+                }
+
+                messages = fetchedMessages
+                isLoadingOlder = false
+                hasMoreOlder = fetchedMessages.size >= messageLimit
+
+                // Mark received messages as seen
+                fetchedMessages.filter { it.senderId != currentUserId && !it.seen }.forEach { unreadMsg ->
+                    chatRepository.markMessageSeen(chatId, unreadMsg.messageId)
+                }
+
+                // Initial open: instantly open at the latest message
+                if (!hasInitializedScroll && fetchedMessages.isNotEmpty()) {
+                    hasInitializedScroll = true
+                    listState.scrollToItem(fetchedMessages.size - 1)
+                } else if (newSize > prevSize && prevSize > 0) {
+                    // Check if user is scrolled near bottom
+                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    val isNearBottom = lastVisible >= prevSize - 2
+
+                    if (isNearBottom) {
+                        listState.animateScrollToItem(fetchedMessages.size - 1)
+                        unreadNewMessagesCount = 0
+                    } else {
+                        // User is reading history: do NOT jump down, show floating "New Messages" badge
+                        unreadNewMessagesCount += (newSize - prevSize)
+                    }
+                }
+            }
+        }
+    }
+
+    // Infinite scroll up to paginate older messages
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { firstIndex ->
+                if (firstIndex == 0 && hasMoreOlder && !isLoadingOlder && messages.size >= messageLimit) {
+                    isLoadingOlder = true
+                    messageLimit += 40
+                }
+            }
+    }
+
+    val partnerName = partnerUser?.fullName?.ifBlank { initialPartnerName } ?: initialPartnerName
+    val partnerAvatar = partnerUser?.profileImage?.ifBlank { initialPartnerAvatar } ?: initialPartnerAvatar
+    val isPartnerOnline = partnerUser?.isOnline == true
+    val partnerStatusText = when {
+        isPartnerOnline -> "Online"
+        partnerUser?.lastSeen != null -> "Last seen ${formatTimestamp(partnerUser?.lastSeen)}"
+        else -> "Offline"
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        UserAvatar(
+                            imageUrl = partnerAvatar,
+                            name = partnerName,
+                            size = 40.dp,
+                            isOnline = isPartnerOnline
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = partnerName,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = partnerStatusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isPartnerOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                )
+            )
+        },
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .imePadding()
+                    .navigationBarsPadding()
+            ) {
+                // Reply preview banner
+                AnimatedVisibility(
+                    visible = replyingToMessage != null,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    replyingToMessage?.let { replyTarget ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Reply,
+                                    contentDescription = "Replying",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (replyTarget.senderId == currentUserId) "Replying to yourself" else "Replying to $partnerName",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (replyTarget.messageType == "image") "📷 Photo" else replyTarget.text,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { replyingToMessage = null },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Cancel reply",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Image Attachment Preview Banner
+                AnimatedVisibility(
+                    visible = selectedImageUri != null,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    selectedImageUri?.let { imageUri ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AsyncImage(
+                                    model = imageUri,
+                                    contentDescription = "Selected image preview",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Photo Attachment Ready",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Text(
+                                        text = "Will upload to ImgBB and send as message",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { selectedImageUri = null },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove photo",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Input row with attachment button
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("attach_photo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddPhotoAlternate,
+                            contentDescription = "Attach Media",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            filePickerLauncher.launch("*/*")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("attach_file_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AttachFile,
+                            contentDescription = "Attach File",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        placeholder = {
+                            Text(if (selectedImageUri != null) "Add a caption..." else "Type a message...")
+                        },
+                        shape = RoundedCornerShape(24.dp),
+                        maxLines = 4,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary
+                        ),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                performSendMessage(
+                                    inputText = inputText,
+                                    selectedImageUri = selectedImageUri,
+                                    replyingToMessage = replyingToMessage,
+                                    chatId = chatId,
+                                    context = context,
+                                    chatRepository = chatRepository,
+                                    scope = scope,
+                                    onSendingStateChange = { isSending = it },
+                                    onClearState = {
+                                        inputText = ""
+                                        selectedImageUri = null
+                                        replyingToMessage = null
+                                    }
+                                )
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("chat_message_input")
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    val canSend = (inputText.isNotBlank() || selectedImageUri != null) && !isSending
+
+                    FloatingActionButton(
+                        onClick = {
+                            if (canSend) {
+                                performSendMessage(
+                                    inputText = inputText,
+                                    selectedImageUri = selectedImageUri,
+                                    replyingToMessage = replyingToMessage,
+                                    chatId = chatId,
+                                    context = context,
+                                    chatRepository = chatRepository,
+                                    scope = scope,
+                                    onSendingStateChange = { isSending = it },
+                                    onClearState = {
+                                        inputText = ""
+                                        selectedImageUri = null
+                                        replyingToMessage = null
+                                    }
+                                )
+                            }
+                        },
+                        shape = CircleShape,
+                        containerColor = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("send_message_button")
+                    ) {
+                        if (isSending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        modifier = Modifier.testTag("chat_conversation_screen")
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    UserAvatar(
+                        imageUrl = partnerAvatar,
+                        name = partnerName,
+                        size = 72.dp
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Say hello to $partnerName!",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Messages and photos are synchronized in real-time.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    if (isLoadingOlder) {
+                        item(key = "loading_older_spinner") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    items(messages, key = { it.messageId }) { message ->
+                        if (message.messageId == initialUnreadSeparatedMessageId) {
+                            UnreadMessagesDivider()
+                        }
+                        val isMine = message.senderId == currentUserId
+                        MessageBubble(
+                            message = message,
+                            isMine = isMine,
+                            onReplyClick = { replyingToMessage = message },
+                            onImageClick = { url -> viewingImageUrl = url }
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+            }
+
+            // Floating "New Messages ↓" Pill Button
+            AnimatedVisibility(
+                visible = unreadNewMessagesCount > 0,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 16.dp)
+            ) {
+                FloatingActionButton(
+                    onClick = {
+                        scope.launch {
+                            if (messages.isNotEmpty()) {
+                                listState.animateScrollToItem(messages.size - 1)
+                                unreadNewMessagesCount = 0
+                            }
+                        }
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shape = RoundedCornerShape(20.dp),
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 6.dp),
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = "Scroll to bottom",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (unreadNewMessagesCount > 1) "$unreadNewMessagesCount New Messages" else "New Message",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                }
+            }
+
+            // Full Screen Image Modal
+            viewingImageUrl?.let { imageUrl ->
+                FullScreenImageViewer(
+                    imageUrl = imageUrl,
+                    onDismiss = { viewingImageUrl = null }
+                )
+            }
+        }
+    }
+}
+
+private fun performSendMessage(
+    inputText: String,
+    selectedImageUri: Uri?,
+    replyingToMessage: Message?,
+    chatId: String,
+    context: android.content.Context,
+    chatRepository: ChatRepository,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onSendingStateChange: (Boolean) -> Unit,
+    onClearState: () -> Unit
+) {
+    val replyId = replyingToMessage?.messageId.orEmpty()
+    val replySnippet = if (replyingToMessage?.messageType == "image") "📷 Photo" 
+                       else if (replyingToMessage?.messageType == "video") "🎥 Video"
+                       else if (replyingToMessage?.messageType == "audio") "🎵 Voice"
+                       else replyingToMessage?.text?.take(50).orEmpty()
+    
+    val textToSend = inputText.trim()
+    val imageUriToSend = selectedImageUri
+
+    onClearState()
+    onSendingStateChange(true)
+    
+    scope.launch {
+        if (imageUriToSend != null) {
+            val uploadRes = com.example.data.util.AttachmentUploadManager.uploadFile(context, imageUriToSend)
+            uploadRes.fold(
+                onSuccess = { fileResult ->
+                    val sendRes = chatRepository.sendMediaMessage(
+                        chatId = chatId,
+                        fileResult = com.example.data.util.ChatMeFileResult(
+                            fileId = fileResult.fileId,
+                            fileName = fileResult.fileName,
+                            mimeType = fileResult.mimeType,
+                            fileSize = fileResult.fileSize,
+                            duration = fileResult.duration,
+                            fileUrl = fileResult.fileUrl,
+                            streamUrl = fileResult.streamUrl,
+                            downloadUrl = fileResult.downloadUrl,
+                            thumbnailUrl = fileResult.thumbnailUrl
+                        ),
+                        caption = textToSend,
+                        replyToMessageId = replyId,
+                        replyToText = replySnippet
+                    )
+                    onSendingStateChange(false)
+                    if (!sendRes.isSuccess) {
+                        Toast.makeText(context, "Failed to send to chat", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onFailure = { error ->
+                    onSendingStateChange(false)
+                    Toast.makeText(context, "Cloud upload failed: ${error.message}", Toast.LENGTH_LONG).show()
+                }
+            )
+        } else if (textToSend.isNotBlank()) {
+            val sendRes = chatRepository.sendMessage(
+                chatId = chatId,
+                text = textToSend,
+                replyToMessageId = replyId,
+                replyToText = replySnippet
+            )
+            onSendingStateChange(false)
+            if (!sendRes.isSuccess) {
+                Toast.makeText(context, "Failed to send message", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            onSendingStateChange(false)
+        }
+    }
+}
+
+@Composable
+fun MessageBubble(
+    message: Message,
+    isMine: Boolean,
+    onReplyClick: () -> Unit,
+    onImageClick: (String) -> Unit
+) {
+    val bubbleShape = if (isMine) {
+        RoundedCornerShape(
+            topStart = 18.dp,
+            topEnd = 18.dp,
+            bottomStart = 18.dp,
+            bottomEnd = 4.dp
+        )
+    } else {
+        RoundedCornerShape(
+            topStart = 18.dp,
+            topEnd = 18.dp,
+            bottomStart = 4.dp,
+            bottomEnd = 18.dp
+        )
+    }
+
+    val bubbleBg = if (isMine) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+
+    val textColor = if (isMine) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    val timeFormatted = message.timestamp?.toDate()?.let {
+        SimpleDateFormat("h:mm a", Locale.getDefault()).format(it)
+    } ?: "sending..."
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onReplyClick() },
+        horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
+    ) {
+        Surface(
+            shape = bubbleShape,
+            color = bubbleBg,
+            modifier = Modifier
+                .widthIn(min = 64.dp, max = 290.dp)
+                .clip(bubbleShape)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                // Reply quote if message replied to someone
+                if (message.replyToText.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isMine) Color.White.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = message.replyToText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = textColor.copy(alpha = 0.85f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                // Render Media Attachment
+                when (message.messageType) {
+                    "video" -> {
+                        com.example.ui.components.VideoBubbleContent(
+                            videoUrl = message.fileUrl.ifBlank { message.streamUrl.ifBlank { message.imageUrl } },
+                            thumbnailUrl = message.thumbnailUrl,
+                            fileName = message.fileName,
+                            fileSize = message.fileSize,
+                            duration = message.duration,
+                            isMine = isMine
+                        )
+                        if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    "audio" -> {
+                        com.example.ui.components.AudioBubbleContent(
+                            audioUrl = message.fileUrl.ifBlank { message.streamUrl },
+                            fileName = message.fileName,
+                            fileSize = message.fileSize,
+                            duration = message.duration,
+                            isMine = isMine
+                        )
+                        if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    "document", "file" -> {
+                        com.example.ui.components.DocumentBubbleContent(
+                            downloadUrl = message.downloadUrl.ifBlank { message.fileUrl },
+                            fileName = message.fileName,
+                            fileSize = message.fileSize,
+                            mimeType = message.mimeType,
+                            isMine = isMine
+                        )
+                        if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    "image" -> {
+                        val displayUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.Black.copy(alpha = 0.2f))
+                                .clickable { onImageClick(displayUrl) }
+                        ) {
+                            AsyncImage(
+                                model = displayUrl,
+                                contentDescription = "Shared photo",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.5f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = "Tap to expand",
+                                    tint = Color.White,
+                                    modifier = Modifier
+                                        .padding(6.dp)
+                                        .size(16.dp)
+                                )
+                            }
+                        }
+                        if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    else -> {
+                        if (message.imageUrl.isNotBlank()) {
+                            val displayUrl = message.imageUrl.ifBlank { message.thumbnailUrl }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.Black.copy(alpha = 0.2f))
+                                    .clickable { onImageClick(displayUrl) }
+                            ) {
+                                AsyncImage(
+                                    model = displayUrl,
+                                    contentDescription = "Shared photo",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                }
+
+                // Message text
+                if (message.text.isNotBlank()) {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = textColor
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(3.dp))
+
+                // Time and status ticks
+                Row(
+                    modifier = Modifier.align(Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = timeFormatted,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = textColor.copy(alpha = 0.7f)
+                    )
+
+                    if (isMine) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        when {
+                            message.seen -> {
+                                Icon(
+                                    imageVector = Icons.Default.DoneAll,
+                                    contentDescription = "Seen",
+                                    tint = SeenCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            message.delivered -> {
+                                Icon(
+                                    imageVector = Icons.Default.DoneAll,
+                                    contentDescription = "Delivered",
+                                    tint = textColor.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Sent",
+                                    tint = textColor.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun UnreadMessagesDivider() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        )
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.padding(horizontal = 12.dp)
+        ) {
+            Text(
+                text = "Unread Messages",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
+                ),
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        )
+    }
+}

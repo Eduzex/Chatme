@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ChatMe Pro</string>
+    <string name="gcm_sender_id">452146104936</string>
+</resources>

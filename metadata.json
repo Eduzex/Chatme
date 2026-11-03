@@ -1,0 +1,6 @@
+{
+  "name": "ChatMe Pro",
+  "description": "A modern Android messenger application with real-time Firestore chat, user presence, friend requests, and profile management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
