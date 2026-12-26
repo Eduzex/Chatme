@@ -40,6 +40,7 @@ android {
     create("debugConfig") {
       if (debugKeystore.exists()) {
         storeFile = debugKeystore
+        storeType = "PKCS12"
         storePassword = "android"
         keyAlias = "androiddebugkey"
         keyPassword = "android"
