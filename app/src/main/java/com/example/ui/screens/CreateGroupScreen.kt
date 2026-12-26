@@ -127,6 +127,7 @@ fun CreateGroupScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text("Create New Group", fontWeight = FontWeight.Bold) },

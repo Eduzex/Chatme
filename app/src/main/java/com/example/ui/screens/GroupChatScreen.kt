@@ -215,6 +215,7 @@ fun GroupChatScreen(
     val memberCount = groupDetails?.memberCount ?: 0L
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = {

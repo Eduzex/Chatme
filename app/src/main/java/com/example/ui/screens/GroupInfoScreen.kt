@@ -173,6 +173,7 @@ fun GroupInfoScreen(
     val isAdmin = group?.adminIds?.contains(currentUser.uid) == true
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text("Group Info", fontWeight = FontWeight.Bold) },

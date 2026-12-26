@@ -230,6 +230,7 @@ fun ChatConversationScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = {
