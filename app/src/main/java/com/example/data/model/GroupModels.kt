@@ -20,6 +20,7 @@ data class Group(
     val lastMessageSenderId: String = "",
     val lastMessageSenderName: String = "",
     val unreadCount: Map<String, Long> = emptyMap(),
+    val disappearingSeconds: Long = 0L,
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -50,5 +51,14 @@ data class GroupMessage(
     val delivered: Boolean = false,
     val replyToMessageId: String = "",
     val replyToText: String = "",
-    val replyToSenderName: String = ""
+    val replyToSenderName: String = "",
+    val encrypted: Boolean = false,
+    val encText: String = "",
+    val encIv: String = "",
+    val reactions: Map<String, String> = emptyMap(),
+    val edited: Boolean = false,
+    val deleted: Boolean = false,
+    val viewOnce: Boolean = false,
+    val viewedBy: List<String> = emptyList(),
+    val expiresAt: Timestamp? = null
 )

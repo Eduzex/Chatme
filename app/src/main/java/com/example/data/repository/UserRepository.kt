@@ -19,13 +19,30 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
-class UserRepository(private val db: FirebaseFirestore) {
+class UserRepository(
+    private val db: FirebaseFirestore,
+    private val appContext: Context? = null
+) {
 
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        ),
+        context.applicationContext
     )
+
+    /** Publishes my E2EE public key (private key never leaves the device). */
+    suspend fun publishPublicKey() {
+        val ctx = appContext ?: return
+        val uid = auth.currentUser?.uid ?: return
+        try {
+            val pub = com.example.data.util.E2eeManager.ensureKeyPair(ctx)
+            db.collection("users").document(uid)
+                .update("publicKey", pub).await()
+        } catch (e: Exception) {
+            android.util.Log.w("UserRepo", "Public key publish skipped: ${e.message}")
+        }
+    }
 
     private val auth = Firebase.auth
 
@@ -125,7 +142,8 @@ class UserRepository(private val db: FirebaseFirestore) {
                 "lastSeen" to FieldValue.serverTimestamp(),
                 "createdAt" to createdAt,
                 "updatedAt" to FieldValue.serverTimestamp(),
-                "pinnedChatIds" to pinned
+                "pinnedChatIds" to pinned,
+                "publicKey" to (appContext?.let { com.example.data.util.E2eeManager.ensureKeyPair(it) } ?: (existing?.publicKey ?: ""))
             )
             db.collection("users").document(uid).set(userPayload).await()
 

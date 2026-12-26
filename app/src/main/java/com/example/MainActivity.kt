@@ -53,6 +53,7 @@ import com.example.ui.screens.ProfileSetupScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.components.GlassBackground
 import com.example.ui.theme.LinkUpMessengerTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -109,11 +110,8 @@ class MainActivity : ComponentActivity() {
             }
 
             LinkUpMessengerTheme(themeMode = themeMode) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
-                        .safeDrawingPadding()
+                GlassBackground(
+                    modifier = Modifier.safeDrawingPadding()
                 ) {
                     LinkUpMessengerApp(
                         userRepository = userRepository,
@@ -273,6 +271,7 @@ fun LinkUpMessengerApp(
             val user = auth.currentUser
             currentAuthUser = user
             if (user != null) {
+                scope.launch { userRepository.publishPublicKey() }
                 com.google.firebase.messaging.FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
                     if (task.isSuccessful) {
                         val token = task.result

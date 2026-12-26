@@ -21,13 +21,64 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
-class ChatRepository(private val db: FirebaseFirestore) {
+class ChatRepository(
+    private val db: FirebaseFirestore,
+    private val appContext: Context? = null
+) {
 
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        ),
+        context.applicationContext
     )
+
+    private val partnerKeyCache = mutableMapOf<String, javax.crypto.spec.SecretKeySpec>()
+
+    /** ECDH shared key with the chat partner, or null until they publish a public key. */
+    private suspend fun partnerSharedKey(chatId: String): javax.crypto.spec.SecretKeySpec? {
+        val ctx = appContext ?: return null
+        partnerKeyCache[chatId]?.let { return it }
+        val uid = auth.currentUser?.uid ?: return null
+        val partnerUid = chatId.split("_").firstOrNull { it != uid } ?: return null
+        val partnerDoc = try {
+            db.collection("users").document(partnerUid).get().await()
+        } catch (e: Exception) { null }
+        val pub = partnerDoc?.getString("publicKey").orEmpty()
+        val key = com.example.data.util.E2eeManager.sharedKey(ctx, pub) ?: return null
+        partnerKeyCache[chatId] = key
+        return key
+    }
+
+    private suspend fun disappearingSeconds(chatId: String): Long = try {
+        db.collection("chats").document(chatId).get().await()
+            .getLong("disappearingSeconds") ?: 0L
+    } catch (e: Exception) { 0L }
+
+    /** Encrypts [text] into payload when a partner key exists. Returns true if encrypted. */
+    private suspend fun applyEncryption(
+        chatId: String,
+        payload: MutableMap<String, Any>,
+        text: String
+    ): Boolean {
+        if (text.isBlank()) return false
+        val key = partnerSharedKey(chatId) ?: return false
+        val enc = com.example.data.util.E2eeManager.encrypt(key, text)
+        payload["text"] = ""
+        payload["encrypted"] = true
+        payload["encText"] = enc.cipherB64
+        payload["encIv"] = enc.ivB64
+        payload["replyToText"] = if ((payload["replyToText"] as? String).isNullOrBlank()) "" else "🔒"
+        return true
+    }
+
+    private fun applyExpiry(payload: MutableMap<String, Any>, seconds: Long) {
+        if (seconds > 0) {
+            payload["expiresAt"] = com.google.firebase.Timestamp(
+                java.util.Date(System.currentTimeMillis() + seconds * 1000)
+            )
+        }
+    }
 
     private val auth = Firebase.auth
 
@@ -103,7 +154,19 @@ class ChatRepository(private val db: FirebaseFirestore) {
                 .limit(limit)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(Message::class.java).reversed()
+                    val now = com.google.firebase.Timestamp.now()
+                    val key = partnerSharedKey(chatId)
+                    snapshot.toObjects(Message::class.java)
+                        .filter { it.expiresAt == null || it.expiresAt > now }
+                        .map { msg ->
+                            if (msg.encrypted && msg.encText.isNotBlank()) {
+                                val plain = key?.let {
+                                    com.example.data.util.E2eeManager.decrypt(it, msg.encText, msg.encIv)
+                                }
+                                msg.copy(text = plain ?: "🔒 Encrypted message")
+                            } else msg
+                        }
+                        .reversed()
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
@@ -154,7 +217,8 @@ class ChatRepository(private val db: FirebaseFirestore) {
         chatId: String,
         text: String,
         replyToMessageId: String = "",
-        replyToText: String = ""
+        replyToText: String = "",
+        viewOnce: Boolean = false
     ): Result<Unit> {
         val uid = requireUserId()
         val messageId = UUID.randomUUID().toString()
@@ -174,8 +238,11 @@ class ChatRepository(private val db: FirebaseFirestore) {
             messagePayload["replyToMessageId"] = replyToMessageId
             messagePayload["replyToText"] = replyToText.take(200)
         }
+        if (viewOnce) messagePayload["viewOnce"] = true
 
         return try {
+            val wasEncrypted = applyEncryption(chatId, messagePayload, text.trim())
+            applyExpiry(messagePayload, disappearingSeconds(chatId))
             // Write message to subcollection
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
@@ -185,7 +252,7 @@ class ChatRepository(private val db: FirebaseFirestore) {
             val receiverId = chatId.split("_").firstOrNull { it != uid }
 
             val updatePayload = mutableMapOf<String, Any>(
-                "lastMessage" to text.trim(),
+                "lastMessage" to if (wasEncrypted) "🔒 Message" else text.trim(),
                 "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -211,7 +278,7 @@ class ChatRepository(private val db: FirebaseFirestore) {
                         com.example.data.util.ChatMeCloudClient.sendPushNotification(
                             targetUserId = targetReceiverId,
                             title = "New message from $senderName",
-                            body = text.ifBlank { "New message" },
+                            body = if (wasEncrypted) "🔒 New message" else text.ifBlank { "New message" },
                             data = mapOf(
                                 "type" to "message_received",
                                 "chatId" to chatId,
@@ -239,7 +306,8 @@ class ChatRepository(private val db: FirebaseFirestore) {
         thumbnailUrl: String = imageUrl,
         caption: String = "",
         replyToMessageId: String = "",
-        replyToText: String = ""
+        replyToText: String = "",
+        viewOnce: Boolean = false
     ): Result<Unit> {
         val uid = requireUserId()
         val messageId = UUID.randomUUID().toString()
@@ -262,12 +330,15 @@ class ChatRepository(private val db: FirebaseFirestore) {
             messagePayload["replyToText"] = replyToText.take(200)
         }
 
+        if (viewOnce) messagePayload["viewOnce"] = true
         return try {
+            applyEncryption(chatId, messagePayload, caption.trim())
+            applyExpiry(messagePayload, disappearingSeconds(chatId))
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
                 .set(messagePayload).await()
 
-            val lastMsgText = if (caption.isNotBlank()) "📷 $caption" else "📷 Photo"
+            val lastMsgText = if (caption.isNotBlank()) "📷 Photo" else "📷 Photo"
             val receiverId = chatId.split("_").firstOrNull { it != uid }
             val imgUpdatePayload = mutableMapOf<String, Any>(
                 "lastMessage" to lastMsgText,
@@ -321,7 +392,8 @@ class ChatRepository(private val db: FirebaseFirestore) {
         fileResult: com.example.data.util.ChatMeFileResult,
         caption: String = "",
         replyToMessageId: String = "",
-        replyToText: String = ""
+        replyToText: String = "",
+        viewOnce: Boolean = false
     ): Result<Unit> {
         val uid = requireUserId()
         val messageId = UUID.randomUUID().toString()
@@ -359,7 +431,10 @@ class ChatRepository(private val db: FirebaseFirestore) {
             messagePayload["replyToText"] = replyToText.take(200)
         }
 
+        if (viewOnce) messagePayload["viewOnce"] = true
         return try {
+            applyEncryption(chatId, messagePayload, caption.trim())
+            applyExpiry(messagePayload, disappearingSeconds(chatId))
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
                 .set(messagePayload).await()
@@ -370,7 +445,7 @@ class ChatRepository(private val db: FirebaseFirestore) {
                 "document" -> "📄 Document"
                 else -> "📷 Photo"
             }
-            val lastMsgText = if (caption.isNotBlank()) "$typeBadge $caption" else typeBadge
+            val lastMsgText = typeBadge
             val receiverId = chatId.split("_").firstOrNull { it != uid }
             val mediaUpdatePayload = mutableMapOf<String, Any>(
                 "lastMessage" to lastMsgText,
@@ -427,6 +502,123 @@ class ChatRepository(private val db: FirebaseFirestore) {
                 .await()
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
+        }
+    }
+
+    // ---- Batch A message actions ----
+
+    fun observeChat(chatId: String): Flow<Chat?> = flow {
+        emitAll(
+            db.collection("chats").document(chatId).snapshots()
+                .map { it.toObject(Chat::class.java) }
+                .catch { throw it }
+        )
+    }
+
+    suspend fun setDisappearing(chatId: String, seconds: Long): Result<Unit> = try {
+        db.collection("chats").document(chatId)
+            .update("disappearingSeconds", seconds).await()
+        Result.success(Unit)
+    } catch (e: Exception) { Result.failure(e) }
+
+    suspend fun toggleReaction(chatId: String, message: Message, emoji: String) {
+        val uid = requireUserId()
+        val ref = db.collection("chats").document(chatId)
+            .collection("messages").document(message.messageId)
+        try {
+            if (message.reactions[uid] == emoji) {
+                ref.update("reactions.$uid", FieldValue.delete()).await()
+            } else {
+                ref.update("reactions.$uid", emoji).await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "Reaction failed: ${e.message}")
+        }
+    }
+
+    suspend fun editMessage(chatId: String, message: Message, newText: String): Result<Unit> {
+        val uid = requireUserId()
+        if (message.senderId != uid || message.deleted) {
+            return Result.failure(IllegalStateException("Only your own message can be edited"))
+        }
+        return try {
+            val payload = mutableMapOf<String, Any>(
+                "text" to newText.trim(), "edited" to true
+            )
+            applyEncryption(chatId, payload, newText.trim())
+            db.collection("chats").document(chatId)
+                .collection("messages").document(message.messageId)
+                .update(payload).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun deleteMessageForEveryone(chatId: String, message: Message): Result<Unit> {
+        val uid = requireUserId()
+        if (message.senderId != uid) {
+            return Result.failure(IllegalStateException("Only your own message can be deleted"))
+        }
+        return try {
+            db.collection("chats").document(chatId)
+                .collection("messages").document(message.messageId)
+                .update(
+                    mapOf(
+                        "deleted" to true, "text" to "", "encText" to "",
+                        "imageUrl" to "", "thumbnailUrl" to "", "fileUrl" to "",
+                        "streamUrl" to "", "downloadUrl" to "", "replyToText" to ""
+                    )
+                ).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun markViewOnceOpened(chatId: String, message: Message) {
+        val uid = requireUserId()
+        if (uid in message.viewedBy) return
+        try {
+            db.collection("chats").document(chatId)
+                .collection("messages").document(message.messageId)
+                .update("viewedBy", FieldValue.arrayUnion(uid)).await()
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "View-once mark failed: ${e.message}")
+        }
+    }
+
+    /** Deletes expired disappearing messages (best effort, on chat open). */
+    suspend fun cleanupExpiredMessages(chatId: String) {
+        try {
+            val now = com.google.firebase.Timestamp.now()
+            val expired = db.collection("chats").document(chatId)
+                .collection("messages")
+                .whereLessThan("expiresAt", now).get().await()
+            if (!expired.isEmpty) {
+                val batch = db.batch()
+                expired.documents.take(400).forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "Expiry cleanup skipped: ${e.message}")
+        }
+    }
+
+    /** In-app forward only — no external share link is ever exposed. */
+    suspend fun forwardMessage(targetChatId: String, message: Message): Result<Unit> {
+        if (message.deleted) return Result.failure(IllegalStateException("Deleted message"))
+        val mediaUrl = message.fileUrl.ifBlank { message.imageUrl }
+        return if (message.messageType != "text" && mediaUrl.isNotBlank()) {
+            sendMediaMessage(
+                chatId = targetChatId,
+                fileResult = com.example.data.util.ChatMeFileResult(
+                    fileId = message.fileId, fileName = message.fileName,
+                    mimeType = message.mimeType, fileSize = message.fileSize,
+                    duration = message.duration, fileUrl = mediaUrl,
+                    streamUrl = message.streamUrl, downloadUrl = message.downloadUrl,
+                    thumbnailUrl = message.thumbnailUrl
+                ),
+                caption = message.text
+            )
+        } else {
+            sendMessage(targetChatId, message.text)
         }
     }
 }

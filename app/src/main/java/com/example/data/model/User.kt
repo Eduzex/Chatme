@@ -19,7 +19,8 @@ data class User(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val pinnedChatIds: List<String> = emptyList(),
-    val fcmToken: String = ""
+    val fcmToken: String = "",
+    val publicKey: String = ""
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "uid" to uid,
@@ -33,6 +34,7 @@ data class User(
         "createdAt" to createdAt,
         "updatedAt" to updatedAt,
         "pinnedChatIds" to pinnedChatIds,
-        "fcmToken" to fcmToken
+        "fcmToken" to fcmToken,
+        "publicKey" to publicKey
     ).filterValues { it != null }
 }

@@ -15,6 +15,7 @@ data class Chat(
     val lastMessageSenderId: String = "",
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     val unreadCount: Map<String, Long> = emptyMap(),
+    val disappearingSeconds: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -41,5 +42,15 @@ data class Message(
     val seen: Boolean = false,
     val delivered: Boolean = false,
     val replyToMessageId: String = "",
-    val replyToText: String = ""
+    val replyToText: String = "",
+    // Batch A: E2EE + message actions (backward compatible defaults)
+    val encrypted: Boolean = false,
+    val encText: String = "",
+    val encIv: String = "",
+    val reactions: Map<String, String> = emptyMap(),
+    val edited: Boolean = false,
+    val deleted: Boolean = false,
+    val viewOnce: Boolean = false,
+    val viewedBy: List<String> = emptyList(),
+    val expiresAt: Timestamp? = null
 )

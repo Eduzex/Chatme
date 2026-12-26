@@ -50,6 +50,16 @@ service cloud.firestore {
         allow get, list: if isSignedIn();
         allow create, update, delete: if isSignedIn();
       }
+
+      // Group E2EE keys, wrapped per member (Batch A).
+      // Message docs may carry: encrypted, encText, encIv, reactions,
+      // edited, deleted, viewOnce, viewedBy, expiresAt.
+      // Chat/group docs may carry disappearingSeconds.
+      // User docs carry publicKey (E2EE identity public key).
+      match /keys/{memberUid} {
+        allow get, list: if isSignedIn();
+        allow create, update, delete: if isSignedIn();
+      }
     }
   }
 }
