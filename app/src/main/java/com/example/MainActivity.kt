@@ -93,6 +93,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Animated GIF support for Coil (Batch B GIF messages/status).
+        coil.Coil.setImageLoader(
+            coil.ImageLoader.Builder(this)
+                .components { add(coil.decode.GifDecoder.Factory()) }
+                .build()
+        )
         userRepository = UserRepository(this)
         com.example.data.util.ChatNotificationManager.init(this)
 

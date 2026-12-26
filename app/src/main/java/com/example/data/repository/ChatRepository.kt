@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.model.Chat
 import com.example.data.model.Message
+import com.example.data.model.Status
 import com.example.data.model.User
 import com.example.data.util.OperationType
 import com.example.data.util.handleFirestoreError
@@ -50,10 +51,56 @@ class ChatRepository(
         return key
     }
 
-    private suspend fun disappearingSeconds(chatId: String): Long = try {
-        db.collection("chats").document(chatId).get().await()
-            .getLong("disappearingSeconds") ?: 0L
-    } catch (e: Exception) { 0L }
+    private suspend fun disappearingSeconds(chatId: String): Long = chatFlags(chatId).first
+
+    /** (disappearingSeconds, vanishMode) for a chat, one doc read. */
+    private suspend fun chatFlags(chatId: String): Pair<Long, Boolean> = try {
+        val doc = db.collection("chats").document(chatId).get().await()
+        (doc.getLong("disappearingSeconds") ?: 0L) to (doc.getBoolean("vanishMode") ?: false)
+    } catch (e: Exception) { 0L to false }
+
+    private fun applyVanish(payload: MutableMap<String, Any>, vanish: Boolean) {
+        if (vanish) payload["vanish"] = true
+    }
+
+    /**
+     * Daily streak: a day counts when BOTH participants messaged that local
+     * date. Stored on the chat doc (streakDays/streakCount/streakLastDate).
+     */
+    private suspend fun updateStreak(chatId: String) {
+        try {
+            val uid = requireUserId()
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            val today = fmt.format(java.util.Date())
+            val yesterday = fmt.format(java.util.Date(System.currentTimeMillis() - 86400000L))
+            val ref = db.collection("chats").document(chatId)
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                val participants = (snap.get("participants") as? List<*>)
+                    ?.mapNotNull { it?.toString() } ?: emptyList()
+                @Suppress("UNCHECKED_CAST")
+                val days = ((snap.get("streakDays") as? Map<String, List<String>>) ?: emptyMap())
+                    .toMutableMap()
+                val todayUids = (days[today] ?: emptyList()).toMutableSet()
+                todayUids.add(uid)
+                days[today] = todayUids.toList()
+                // Prune older than yesterday to keep the doc small.
+                days.keys.retainAll(setOf(today, yesterday))
+                val updates = mutableMapOf<String, Any>("streakDays" to days)
+                val lastDate = snap.getString("streakLastDate").orEmpty()
+                val bothToday = participants.size >= 2 && todayUids.containsAll(participants)
+                if (bothToday && lastDate != today) {
+                    val prev = snap.getLong("streakCount") ?: 0L
+                    updates["streakCount"] = if (lastDate == yesterday) prev + 1 else 1L
+                    updates["streakLastDate"] = today
+                }
+                tx.update(ref, updates)
+                null
+            }.await()
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "Streak update skipped: ${e.message}")
+        }
+    }
 
     /** Encrypts [text] into payload when a partner key exists. Returns true if encrypted. */
     private suspend fun applyEncryption(
@@ -199,7 +246,15 @@ class ChatRepository(
                 for (doc in unreadDocs.documents) {
                     val sender = doc.getString("senderId")
                     if (sender != currentUserId) {
-                        batch.update(doc.reference, mapOf("seen" to true, "delivered" to true))
+                        val upd = mutableMapOf<String, Any>("seen" to true, "delivered" to true)
+                        if (doc.getBoolean("vanish") == true) {
+                            // Vanish: gone shortly after being seen (also
+                            // deleted on leaving the chat).
+                            upd["expiresAt"] = com.google.firebase.Timestamp(
+                                java.util.Date(System.currentTimeMillis() + 30000L)
+                            )
+                        }
+                        batch.update(doc.reference, upd)
                         count++
                         if (count >= 400) break
                     }
@@ -242,7 +297,9 @@ class ChatRepository(
 
         return try {
             val wasEncrypted = applyEncryption(chatId, messagePayload, text.trim())
-            applyExpiry(messagePayload, disappearingSeconds(chatId))
+            val (disSec, vanish) = chatFlags(chatId)
+            applyExpiry(messagePayload, disSec)
+            applyVanish(messagePayload, vanish)
             // Write message to subcollection
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
@@ -263,6 +320,7 @@ class ChatRepository(
 
             // Update parent chat summary
             db.collection("chats").document(chatId).update(updatePayload).await()
+            updateStreak(chatId)
 
             // Trigger push notification to recipient
             try {
@@ -333,12 +391,14 @@ class ChatRepository(
         if (viewOnce) messagePayload["viewOnce"] = true
         return try {
             applyEncryption(chatId, messagePayload, caption.trim())
-            applyExpiry(messagePayload, disappearingSeconds(chatId))
+            val (disSec, vanish) = chatFlags(chatId)
+            applyExpiry(messagePayload, disSec)
+            applyVanish(messagePayload, vanish)
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
                 .set(messagePayload).await()
 
-            val lastMsgText = if (caption.isNotBlank()) "📷 Photo" else "📷 Photo"
+            val lastMsgText = "📷 Photo"
             val receiverId = chatId.split("_").firstOrNull { it != uid }
             val imgUpdatePayload = mutableMapOf<String, Any>(
                 "lastMessage" to lastMsgText,
@@ -350,6 +410,7 @@ class ChatRepository(
                 imgUpdatePayload["unreadCount.$receiverId"] = FieldValue.increment(1)
             }
             db.collection("chats").document(chatId).update(imgUpdatePayload).await()
+            updateStreak(chatId)
 
             // Trigger push notification for image
             try {
@@ -393,13 +454,15 @@ class ChatRepository(
         caption: String = "",
         replyToMessageId: String = "",
         replyToText: String = "",
-        viewOnce: Boolean = false
+        viewOnce: Boolean = false,
+        durationOverride: Long = 0L,
+        forceMessageType: String = ""
     ): Result<Unit> {
         val uid = requireUserId()
         val messageId = UUID.randomUUID().toString()
         val messagePath = "chats/$chatId/messages/$messageId"
 
-        val mediaType = when {
+        val mediaType = if (forceMessageType.isNotBlank()) forceMessageType else when {
             fileResult.mimeType.startsWith("image/") -> "image"
             fileResult.mimeType.startsWith("video/") -> "video"
             fileResult.mimeType.startsWith("audio/") -> "audio"
@@ -418,7 +481,7 @@ class ChatRepository(
             "fileName" to fileResult.fileName,
             "fileSize" to fileResult.fileSize,
             "mimeType" to fileResult.mimeType,
-            "duration" to fileResult.duration,
+            "duration" to if (durationOverride > 0) durationOverride else fileResult.duration,
             "fileUrl" to fileResult.fileUrl,
             "streamUrl" to fileResult.streamUrl,
             "downloadUrl" to fileResult.downloadUrl,
@@ -434,14 +497,17 @@ class ChatRepository(
         if (viewOnce) messagePayload["viewOnce"] = true
         return try {
             applyEncryption(chatId, messagePayload, caption.trim())
-            applyExpiry(messagePayload, disappearingSeconds(chatId))
+            val (disSec, vanish) = chatFlags(chatId)
+            applyExpiry(messagePayload, disSec)
+            applyVanish(messagePayload, vanish)
             db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
                 .set(messagePayload).await()
 
             val typeBadge = when (mediaType) {
                 "video" -> "🎥 Video"
-                "audio" -> "🎵 Voice"
+                "audio" -> "🎤 Voice note"
+                "gif" -> "🎞 GIF"
                 "document" -> "📄 Document"
                 else -> "📷 Photo"
             }
@@ -457,6 +523,7 @@ class ChatRepository(
                 mediaUpdatePayload["unreadCount.$receiverId"] = FieldValue.increment(1)
             }
             db.collection("chats").document(chatId).update(mediaUpdatePayload).await()
+            updateStreak(chatId)
 
             try {
                 val chatDoc = db.collection("chats").document(chatId).get().await()
@@ -604,6 +671,12 @@ class ChatRepository(
     /** In-app forward only — no external share link is ever exposed. */
     suspend fun forwardMessage(targetChatId: String, message: Message): Result<Unit> {
         if (message.deleted) return Result.failure(IllegalStateException("Deleted message"))
+        if (message.messageType == "sticker" || message.messageType == "animated_sticker") {
+            return sendStickerMessage(
+                targetChatId, message.text,
+                animated = message.messageType == "animated_sticker"
+            )
+        }
         val mediaUrl = message.fileUrl.ifBlank { message.imageUrl }
         return if (message.messageType != "text" && mediaUrl.isNotBlank()) {
             sendMediaMessage(
@@ -615,10 +688,151 @@ class ChatRepository(
                     streamUrl = message.streamUrl, downloadUrl = message.downloadUrl,
                     thumbnailUrl = message.thumbnailUrl
                 ),
-                caption = message.text
+                caption = message.text,
+                forceMessageType = if (message.messageType == "gif") "gif" else ""
             )
         } else {
             sendMessage(targetChatId, message.text)
+        }
+    }
+
+    // ---- Batch B ----
+
+    suspend fun setVanishMode(chatId: String, on: Boolean): Result<Unit> = try {
+        db.collection("chats").document(chatId).update("vanishMode", on).await()
+        Result.success(Unit)
+    } catch (e: Exception) { Result.failure(e) }
+
+    /** Deletes seen vanish messages (called when leaving the chat). */
+    suspend fun cleanupVanishSeen(chatId: String) {
+        try {
+            val docs = db.collection("chats").document(chatId)
+                .collection("messages")
+                .whereEqualTo("vanish", true)
+                .get().await()
+            val seenDocs = docs.documents.filter { it.getBoolean("seen") == true }
+            if (seenDocs.isNotEmpty()) {
+                val batch = db.batch()
+                seenDocs.take(400).forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "Vanish cleanup skipped: ${e.message}")
+        }
+    }
+
+    /** System notice in chat, e.g. screenshot alert. Not encrypted. */
+    suspend fun sendSystemMessage(chatId: String, text: String): Result<Unit> {
+        val uid = requireUserId()
+        val messageId = UUID.randomUUID().toString()
+        return try {
+            db.collection("chats").document(chatId)
+                .collection("messages").document(messageId)
+                .set(
+                    mapOf(
+                        "messageId" to messageId, "chatId" to chatId,
+                        "senderId" to uid, "text" to text,
+                        "messageType" to "system", "system" to true,
+                        "timestamp" to FieldValue.serverTimestamp(),
+                        "seen" to false, "delivered" to true
+                    )
+                ).await()
+            val receiverId = chatId.split("_").firstOrNull { it != uid }
+            val upd = mutableMapOf<String, Any>(
+                "lastMessage" to text, "lastMessageSenderId" to uid,
+                "lastMessageTime" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!receiverId.isNullOrEmpty()) {
+                upd["unreadCount.$receiverId"] = FieldValue.increment(1)
+            }
+            db.collection("chats").document(chatId).update(upd).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun sendStickerMessage(
+        chatId: String, sticker: String, animated: Boolean = false
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val messageId = UUID.randomUUID().toString()
+        val payload = mutableMapOf<String, Any>(
+            "messageId" to messageId, "chatId" to chatId, "senderId" to uid,
+            "text" to sticker,
+            "messageType" to if (animated) "animated_sticker" else "sticker",
+            "timestamp" to FieldValue.serverTimestamp(),
+            "seen" to false, "delivered" to true
+        )
+        return try {
+            applyEncryption(chatId, payload, sticker)
+            val (disSec, vanish) = chatFlags(chatId)
+            applyExpiry(payload, disSec)
+            applyVanish(payload, vanish)
+            db.collection("chats").document(chatId)
+                .collection("messages").document(messageId)
+                .set(payload).await()
+            val receiverId = chatId.split("_").firstOrNull { it != uid }
+            val upd = mutableMapOf<String, Any>(
+                "lastMessage" to "🎭 Sticker", "lastMessageSenderId" to uid,
+                "lastMessageTime" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!receiverId.isNullOrEmpty()) {
+                upd["unreadCount.$receiverId"] = FieldValue.increment(1)
+            }
+            db.collection("chats").document(chatId).update(upd).await()
+            updateStreak(chatId)
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    // ---- Status / Story (24h) ----
+
+    fun observeStatuses(): Flow<List<Status>> = flow {
+        emitAll(
+            db.collection("statuses")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(100)
+                .snapshots()
+                .map { snapshot ->
+                    val now = com.google.firebase.Timestamp.now()
+                    snapshot.toObjects(Status::class.java)
+                        .filter { it.expiresAt == null || it.expiresAt > now }
+                }
+                .catch { throw it }
+        )
+    }
+
+    suspend fun postStatus(
+        user: User, text: String, bgColor: Long, imageUrl: String = ""
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val statusId = UUID.randomUUID().toString()
+        return try {
+            db.collection("statuses").document(statusId).set(
+                mapOf(
+                    "statusId" to statusId, "uid" to uid,
+                    "userName" to user.fullName, "userAvatar" to user.profileImage,
+                    "text" to text.trim(), "imageUrl" to imageUrl,
+                    "bgColor" to bgColor,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "expiresAt" to com.google.firebase.Timestamp(
+                        java.util.Date(System.currentTimeMillis() + 86400000L)
+                    ),
+                    "seenBy" to listOf(uid)
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun markStatusSeen(statusId: String) {
+        try {
+            val uid = requireUserId()
+            db.collection("statuses").document(statusId)
+                .update("seenBy", FieldValue.arrayUnion(uid)).await()
+        } catch (e: Exception) {
+            android.util.Log.w("ChatRepo", "Status seen skipped: ${e.message}")
         }
     }
 }

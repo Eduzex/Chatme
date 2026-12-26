@@ -16,6 +16,11 @@ data class Chat(
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     val unreadCount: Map<String, Long> = emptyMap(),
     val disappearingSeconds: Long = 0L,
+    // Batch B
+    val vanishMode: Boolean = false,
+    val streakCount: Long = 0L,
+    val streakLastDate: String = "",
+    val streakDays: Map<String, List<String>> = emptyMap(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -52,5 +57,23 @@ data class Message(
     val deleted: Boolean = false,
     val viewOnce: Boolean = false,
     val viewedBy: List<String> = emptyList(),
-    val expiresAt: Timestamp? = null
+    val expiresAt: Timestamp? = null,
+    // Batch B: vanish-mode message / system notice (screenshot alert etc.)
+    val vanish: Boolean = false,
+    val system: Boolean = false
+)
+
+@IgnoreExtraProperties
+data class Status(
+    @DocumentId val id: String = "",
+    val statusId: String = "",
+    val uid: String = "",
+    val userName: String = "",
+    val userAvatar: String = "",
+    val text: String = "",
+    val imageUrl: String = "",
+    val bgColor: Long = 0xFFF2B705L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    val expiresAt: Timestamp? = null,
+    val seenBy: List<String> = emptyList()
 )

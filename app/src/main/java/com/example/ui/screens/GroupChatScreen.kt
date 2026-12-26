@@ -1019,11 +1019,9 @@ fun GroupMessageBubble(
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "audio" -> {
-                        com.example.ui.components.AudioBubbleContent(
+                        com.example.ui.components.VoiceNoteBubble(
                             audioUrl = message.fileUrl.ifBlank { message.streamUrl },
-                            fileName = message.fileName,
-                            fileSize = message.fileSize,
-                            duration = message.duration,
+                            durationSec = message.duration,
                             isMine = isMine
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))

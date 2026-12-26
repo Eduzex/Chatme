@@ -44,6 +44,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,12 +64,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.Chat
+import com.example.data.model.Status
 import com.example.data.model.Group
 import com.example.data.model.User
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.GroupRepository
 import com.example.data.repository.UserRepository
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.StatusComposerDialog
+import com.example.ui.components.StatusRingRow
+import com.example.ui.components.StatusViewerDialog
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -93,6 +101,29 @@ fun ChatsScreen(
     var isLoading by remember { mutableStateOf(true) }
     var selectedFilterIndex by remember { mutableIntStateOf(0) } // 0: All, 1: Direct, 2: Groups
     var selectedChatForPin by remember { mutableStateOf<Chat?>(null) }
+    // Batch B status
+    val context = LocalContext.current
+    var statuses by remember { mutableStateOf<List<Status>>(emptyList()) }
+    var showStatusComposer by remember { mutableStateOf(false) }
+    var viewingStatus by remember { mutableStateOf<Status?>(null) }
+    val statusPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val up = com.example.data.util.AttachmentUploadManager
+                    .uploadFile(context, uri)
+                up.fold(
+                    onSuccess = { fr ->
+                        chatRepository.postStatus(
+                            currentUser, "", 0xFFFFE9A8L, fr.fileUrl
+                        )
+                    },
+                    onFailure = {}
+                )
+            }
+        }
+    }
 
     LaunchedEffect(currentUser.uid) {
         if (currentUser.uid.isNotEmpty()) {
@@ -105,6 +136,11 @@ fun ChatsScreen(
             launch {
                 groupRepository.observeUserGroups(currentUser.uid).collectLatest { fetchedGroups ->
                     groups = fetchedGroups
+                }
+            }
+            launch {
+                chatRepository.observeStatuses().collectLatest { fetched ->
+                    statuses = fetched
                 }
             }
         }
@@ -260,6 +296,16 @@ fun ChatsScreen(
                     shape = RoundedCornerShape(14.dp)
                 )
             }
+
+            StatusRingRow(
+                statuses = statuses,
+                currentUser = currentUser,
+                onAddStatus = { showStatusComposer = true },
+                onOpenStatus = { status ->
+                    viewingStatus = status
+                    scope.launch { chatRepository.markStatusSeen(status.statusId) }
+                }
+            )
 
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -480,6 +526,31 @@ fun ChatsScreen(
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter)
         )
+
+        if (showStatusComposer) {
+            StatusComposerDialog(
+                onPostText = { text, bg ->
+                    scope.launch {
+                        chatRepository.postStatus(currentUser, text, bg)
+                    }
+                },
+                onPickPhoto = {
+                    statusPhotoLauncher.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
+                onDismiss = { showStatusComposer = false }
+            )
+        }
+
+        viewingStatus?.let { status ->
+            StatusViewerDialog(
+                status = status,
+                onDismiss = { viewingStatus = null }
+            )
+        }
     }
 }
 
@@ -541,7 +612,8 @@ fun ChatCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = partnerName,
+                        text = partnerName +
+                            if (chat.streakCount > 0) "  🔥${chat.streakCount}" else "",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,

@@ -49,6 +49,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -68,6 +71,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,6 +105,9 @@ import com.example.ui.components.FullScreenImageViewer
 import com.example.ui.components.MessageActionsDialog
 import com.example.ui.components.ReactionsRow
 import com.example.ui.components.downloadMediaToPhone
+import com.example.ui.components.AnimatedStickerText
+import com.example.ui.components.StickerGifPicker
+import com.example.ui.components.VoiceNoteBubble
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
 import com.example.ui.theme.ReceiverBubbleLight
@@ -106,6 +115,8 @@ import com.example.ui.theme.SenderBubbleLight
 import com.example.ui.theme.SeenCyan
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -139,6 +150,19 @@ fun ChatConversationScreen(
     var showChatMenu by remember { mutableStateOf(false) }
     var disappearingSeconds by remember { mutableStateOf(0L) }
     var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    // Batch B state
+    var showStickerPicker by remember { mutableStateOf(false) }
+    var vanishMode by remember { mutableStateOf(false) }
+    var streakCount by remember { mutableLongStateOf(0L) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordSeconds by remember { mutableIntStateOf(0) }
+    val voiceRecorder = remember { com.example.data.util.VoiceRecorder() }
+    val prefs = remember {
+        context.getSharedPreferences("chatme_chat_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var screenshotBlock by remember {
+        mutableStateOf(prefs.getBoolean("screenshot_block_$chatId", false))
+    }
 
     var messageLimit by remember { mutableStateOf(40L) }
     var isLoadingOlder by remember { mutableStateOf(false) }
@@ -165,6 +189,100 @@ fun ChatConversationScreen(
         }
     }
 
+    val gifPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            isSending = true
+            scope.launch {
+                val up = com.example.data.util.AttachmentUploadManager.uploadFile(context, uri)
+                up.fold(
+                    onSuccess = { fr ->
+                        chatRepository.sendMediaMessage(
+                            chatId = chatId,
+                            fileResult = com.example.data.util.ChatMeFileResult(
+                                fileId = fr.fileId, fileName = fr.fileName,
+                                mimeType = fr.mimeType, fileSize = fr.fileSize,
+                                duration = fr.duration, fileUrl = fr.fileUrl,
+                                streamUrl = fr.streamUrl, downloadUrl = fr.downloadUrl,
+                                thumbnailUrl = fr.thumbnailUrl
+                            ),
+                            forceMessageType = "gif"
+                        )
+                    },
+                    onFailure = {
+                        Toast.makeText(context, "GIF upload failed", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                isSending = false
+            }
+        }
+    }
+
+    fun startRecording() {
+        try {
+            voiceRecorder.start(context)
+            recordSeconds = 0
+            isRecording = true
+        } catch (e: Exception) {
+            Toast.makeText(context, "Recording start nahi hui", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startRecording()
+        else Toast.makeText(
+            context, "Voice note ke liye mic permission chahiye", Toast.LENGTH_LONG
+        ).show()
+    }
+
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            delay(1000)
+            recordSeconds += 1
+            if (recordSeconds >= 300) break
+        }
+    }
+
+    fun stopAndSendVoice() {
+        val result = voiceRecorder.stop()
+        isRecording = false
+        if (result == null) {
+            Toast.makeText(context, "Voice note bahut chhota tha", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (voiceFile, seconds) = result
+        isSending = true
+        scope.launch {
+            val up = com.example.data.util.AttachmentUploadManager.uploadFile(
+                context, Uri.fromFile(voiceFile)
+            )
+            up.fold(
+                onSuccess = { fr ->
+                    chatRepository.sendMediaMessage(
+                        chatId = chatId,
+                        fileResult = com.example.data.util.ChatMeFileResult(
+                            fileId = fr.fileId, fileName = fr.fileName,
+                            mimeType = "audio/mp4", fileSize = fr.fileSize,
+                            duration = seconds, fileUrl = fr.fileUrl,
+                            streamUrl = fr.streamUrl, downloadUrl = fr.downloadUrl,
+                            thumbnailUrl = fr.thumbnailUrl
+                        ),
+                        durationOverride = seconds,
+                        forceMessageType = "audio"
+                    )
+                },
+                onFailure = {
+                    Toast.makeText(context, "Voice note upload failed", Toast.LENGTH_SHORT).show()
+                }
+            )
+            voiceFile.delete()
+            isSending = false
+        }
+    }
+
     // Observe partner user presence in real time
     LaunchedEffect(partnerUid) {
         if (partnerUid.isNotEmpty()) {
@@ -187,6 +305,8 @@ fun ChatConversationScreen(
         if (chatId.isNotEmpty()) {
             chatRepository.observeChat(chatId).collectLatest { chat ->
                 disappearingSeconds = chat?.disappearingSeconds ?: 0L
+                vanishMode = chat?.vanishMode ?: false
+                streakCount = chat?.streakCount ?: 0L
             }
         }
     }
@@ -257,6 +377,47 @@ fun ChatConversationScreen(
             }
     }
 
+    // Screenshot alert (Android 14+ ScreenCaptureCallback) + optional block.
+    DisposableEffect(chatId, screenshotBlock) {
+        val activity = context as? android.app.Activity
+        if (screenshotBlock) {
+            activity?.window?.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        }
+        var callback: android.app.Activity.ScreenCaptureCallback? = null
+        if (activity != null &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
+            callback = android.app.Activity.ScreenCaptureCallback {
+                scope.launch {
+                    chatRepository.sendSystemMessage(
+                        chatId, "📸 Screenshot liya gaya"
+                    )
+                }
+            }
+            activity.registerScreenCaptureCallback(context.mainExecutor, callback)
+        }
+        onDispose {
+            if (activity != null && callback != null &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+            ) {
+                activity.unregisterScreenCaptureCallback(callback)
+            }
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+            // Vanish: seen vanish messages delete on leaving the chat.
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                chatRepository.cleanupVanishSeen(chatId)
+            }
+        }
+    }
+
     val partnerName = partnerUser?.fullName?.ifBlank { initialPartnerName } ?: initialPartnerName
     val partnerAvatar = partnerUser?.profileImage?.ifBlank { initialPartnerAvatar } ?: initialPartnerAvatar
     val isPartnerOnline = partnerUser?.isOnline == true
@@ -287,7 +448,8 @@ fun ChatConversationScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = partnerStatusText,
+                                text = partnerStatusText +
+                                    if (streakCount > 0) "  •  🔥 $streakCount" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isPartnerOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -330,6 +492,37 @@ fun ChatConversationScreen(
                                         }
                                     )
                                 }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (vanishMode) "✓ Vanish mode ON"
+                                        else "Vanish mode"
+                                    )
+                                },
+                                onClick = {
+                                    showChatMenu = false
+                                    scope.launch {
+                                        chatRepository.setVanishMode(chatId, !vanishMode)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (screenshotBlock) "✓ Screenshot block ON"
+                                        else "Screenshot block"
+                                    )
+                                },
+                                onClick = {
+                                    showChatMenu = false
+                                    screenshotBlock = !screenshotBlock
+                                    prefs.edit()
+                                        .putBoolean(
+                                            "screenshot_block_$chatId", screenshotBlock
+                                        ).apply()
+                                }
+                            )
                         }
                     }
                 },
@@ -472,6 +665,70 @@ fun ChatConversationScreen(
                     }
                 }
 
+                if (vanishMode) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "👻 Vanish mode ON — seen messages gayab ho jayenge",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
+                if (isRecording) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                "🔴 Recording " +
+                                    String.format("%d:%02d", recordSeconds / 60, recordSeconds % 60),
+                                style = MaterialTheme.typography.bodyMedium
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Cancel",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .clickable {
+                                        voiceRecorder.cancel()
+                                        isRecording = false
+                                    }
+                                    .padding(8.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clickable { stopAndSendVoice() }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Send voice note",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Input row with attachment button
                 Row(
                     modifier = Modifier
@@ -479,6 +736,17 @@ fun ChatConversationScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = { showStickerPicker = true },
+                        enabled = !isSending
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.EmojiEmotions,
+                            contentDescription = "Stickers and GIF",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
                     IconButton(
                         onClick = {
                             photoPickerLauncher.launch(
@@ -558,7 +826,26 @@ fun ChatConversationScreen(
 
                     FloatingActionButton(
                         onClick = {
-                            if (canSend) {
+                            if (!canSend && !isSending) {
+                                // Mic: tap to record, tap again (or send
+                                // button in banner) to send.
+                                if (isRecording) {
+                                    stopAndSendVoice()
+                                } else if (
+                                    androidx.core.content.ContextCompat
+                                        .checkSelfPermission(
+                                            context,
+                                            android.Manifest.permission.RECORD_AUDIO
+                                        ) == android.content.pm.PackageManager
+                                        .PERMISSION_GRANTED
+                                ) {
+                                    startRecording()
+                                } else {
+                                    micPermissionLauncher.launch(
+                                        android.Manifest.permission.RECORD_AUDIO
+                                    )
+                                }
+                            } else if (canSend) {
                                 performSendMessage(
                                     inputText = inputText,
                                     selectedImageUri = selectedImageUri,
@@ -579,8 +866,8 @@ fun ChatConversationScreen(
                             }
                         },
                         shape = CircleShape,
-                        containerColor = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        containerColor = if (canSend || isRecording) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (canSend || isRecording) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                         elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp),
                         modifier = Modifier
                             .size(48.dp)
@@ -594,8 +881,14 @@ fun ChatConversationScreen(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send",
+                                imageVector = if (canSend) {
+                                    Icons.AutoMirrored.Filled.Send
+                                } else if (isRecording) {
+                                    Icons.Default.Stop
+                                } else {
+                                    Icons.Default.Mic
+                                },
+                                contentDescription = if (canSend) "Send" else "Voice note",
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -721,6 +1014,18 @@ fun ChatConversationScreen(
                         )
                     }
                 }
+            }
+
+            if (showStickerPicker) {
+                StickerGifPicker(
+                    onPickSticker = { sticker, animated ->
+                        scope.launch {
+                            chatRepository.sendStickerMessage(chatId, sticker, animated)
+                        }
+                    },
+                    onPickGifFile = { gifPickerLauncher.launch("image/gif") },
+                    onDismiss = { showStickerPicker = false }
+                )
             }
 
             actionMessage?.let { msg ->
@@ -898,6 +1203,26 @@ fun MessageBubble(
         SimpleDateFormat("h:mm a", Locale.getDefault()).format(it)
     } ?: "sending..."
 
+    if (message.messageType == "system" || message.system) {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+        return
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -907,6 +1232,36 @@ fun MessageBubble(
             ),
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
+        if ((message.messageType == "sticker" ||
+                message.messageType == "animated_sticker") && !message.deleted
+        ) {
+            if (message.messageType == "animated_sticker") {
+                AnimatedStickerText(message.text, 76.sp)
+            } else {
+                Text(message.text, fontSize = 76.sp)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (message.encrypted) {
+                    Text("🔒 ", fontSize = 10.sp)
+                }
+                Text(
+                    text = timeFormatted,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = textColor.copy(alpha = 0.7f)
+                )
+                if (isMine && message.seen) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Default.DoneAll,
+                        contentDescription = "Seen",
+                        tint = SeenCyan,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            ReactionsRow(message.reactions)
+            return@Column
+        }
         Surface(
             shape = bubbleShape,
             color = bubbleBg,
@@ -976,11 +1331,9 @@ fun MessageBubble(
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "audio" -> {
-                        com.example.ui.components.AudioBubbleContent(
+                        VoiceNoteBubble(
                             audioUrl = message.fileUrl.ifBlank { message.streamUrl },
-                            fileName = message.fileName,
-                            fileSize = message.fileSize,
-                            duration = message.duration,
+                            durationSec = message.duration,
                             isMine = isMine
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
@@ -995,7 +1348,7 @@ fun MessageBubble(
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
-                    "image" -> {
+                    "image", "gif" -> {
                         val displayUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
                         Box(
                             modifier = Modifier
@@ -1074,6 +1427,13 @@ fun MessageBubble(
                     if (message.edited && !message.deleted) {
                         Text(
                             text = "edited  ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = textColor.copy(alpha = 0.7f)
+                        )
+                    }
+                    if (message.vanish) {
+                        Text(
+                            text = "👻 ",
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                             color = textColor.copy(alpha = 0.7f)
                         )

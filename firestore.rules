@@ -41,6 +41,15 @@ service cloud.firestore {
       }
     }
 
+    // STATUS / STORY (Batch B, 24h expiry filtered on read)
+    // Chat docs may carry vanishMode, streakCount, streakLastDate, streakDays.
+    // Message docs may carry vanish, system; messageType may be
+    // sticker | animated_sticker | gif | audio | system.
+    match /statuses/{statusId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isSignedIn();
+    }
+
     // GROUPS COLLECTION & MESSAGES
     match /groups/{groupId} {
       allow get, list: if isSignedIn();
