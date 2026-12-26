@@ -230,9 +230,9 @@ fun startGoogleSignIn(
     onAuthError: (String) -> Unit,
     onAuthCancelled: () -> Unit
 ) {
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (e: Exception) {
+    val clientIdRes = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+    val clientId = if (clientIdRes != 0) context.getString(clientIdRes) else ""
+    if (clientId.isBlank()) {
         onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
         return
     }
