@@ -70,12 +70,15 @@ import coil.compose.AsyncImage
 import com.example.data.model.Status
 import com.example.data.model.User
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 // ---------------- Voice note bubble ----------------
 
 @Composable
 fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val player = remember(audioUrl) { MediaPlayer() }
     var isPlaying by remember(audioUrl) { mutableStateOf(false) }
     var isPrepared by remember(audioUrl) { mutableStateOf(false) }
@@ -111,7 +114,19 @@ fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
                 isPlaying = true
             } else {
                 player.reset()
-                player.setDataSource(audioUrl)
+                // Storage Worker audio needs the Firebase token header.
+                scope.launch {
+                    val headers = if (com.example.data.util.ChatMeCloudClient.isStorageUrl(audioUrl)) {
+                        val token = com.example.data.util.ChatMeCloudClient.getFirebaseToken()
+                        if (token != null) mapOf("Authorization" to "Bearer $token") else emptyMap()
+                    } else emptyMap()
+                    try {
+                        player.setDataSource(context, android.net.Uri.parse(audioUrl), headers)
+                        player.prepareAsync()
+                    } catch (_: Exception) {
+                        isPlaying = false
+                    }
+                }
                 player.setOnPreparedListener { mp ->
                     isPrepared = true
                     mp.playbackParams = PlaybackParams().setSpeed(speeds[speedIndex])
@@ -127,7 +142,6 @@ fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
                     isPlaying = false
                     true
                 }
-                player.prepareAsync()
             }
         } catch (_: Exception) {
             isPlaying = false

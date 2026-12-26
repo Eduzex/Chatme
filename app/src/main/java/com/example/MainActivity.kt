@@ -94,9 +94,29 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // Animated GIF support for Coil (Batch B GIF messages/status).
+        // Storage Worker media needs the Firebase ID token header; the vault
+        // key/address never reaches the app.
         coil.Coil.setImageLoader(
             coil.ImageLoader.Builder(this)
                 .components { add(coil.decode.GifDecoder.Factory()) }
+                .okHttpClient {
+                    okhttp3.OkHttpClient.Builder()
+                        .addInterceptor { chain ->
+                            val req = chain.request()
+                            if (com.example.data.util.ChatMeCloudClient.isStorageUrl(req.url.toString())) {
+                                val token = com.example.data.util.ChatMeCloudClient.getFirebaseTokenBlocking()
+                                if (token != null) {
+                                    return@addInterceptor chain.proceed(
+                                        req.newBuilder()
+                                            .header("Authorization", "Bearer $token")
+                                            .build()
+                                    )
+                                }
+                            }
+                            chain.proceed(req)
+                        }
+                        .build()
+                }
                 .build()
         )
         userRepository = UserRepository(this)

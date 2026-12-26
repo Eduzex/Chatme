@@ -152,7 +152,7 @@ fun FullScreenImageViewer(
 private suspend fun saveImageToGallery(context: Context, imageUrl: String) {
     withContext(Dispatchers.IO) {
         try {
-            val loader = ImageLoader(context)
+            val loader = coil.Coil.imageLoader(context) // global loader carries storage auth header
             val request = ImageRequest.Builder(context)
                 .data(imageUrl)
                 .allowHardware(false)

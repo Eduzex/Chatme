@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 
 val ReactionEmojis = listOf("❤️", "😂", "😮", "😢", "🙏", "👍")
 
@@ -184,16 +185,27 @@ fun downloadMediaToPhone(context: Context, url: String, fileName: String) {
         Toast.makeText(context, "Download not available", Toast.LENGTH_SHORT).show()
         return
     }
-    try {
-        val safeName = fileName.ifBlank { "chatme_${System.currentTimeMillis()}" }
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(safeName)
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
-        val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        manager.enqueue(request)
-        Toast.makeText(context, "Downloading…", Toast.LENGTH_SHORT).show()
-    } catch (e: Exception) {
-        Toast.makeText(context, "Download failed", Toast.LENGTH_SHORT).show()
+    // Storage Worker downloads need the Firebase token header.
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+        try {
+            val safeName = fileName.ifBlank { "chatme_${System.currentTimeMillis()}" }
+            val downloadUrl = if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
+                url + if (url.contains("?")) "&download=1" else "?download=1"
+            } else url
+            val request = DownloadManager.Request(Uri.parse(downloadUrl))
+                .setTitle(safeName)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
+            if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
+                com.example.data.util.ChatMeCloudClient.getFirebaseToken()?.let { token ->
+                    request.addRequestHeader("Authorization", "Bearer $token")
+                }
+            }
+            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            manager.enqueue(request)
+            Toast.makeText(context, "Downloading…", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(context, "Download failed", Toast.LENGTH_SHORT).show()
+        }
     }
 }

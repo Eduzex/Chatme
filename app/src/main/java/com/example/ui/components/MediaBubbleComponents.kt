@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 
 @Composable
 fun VideoBubbleContent(
@@ -60,14 +61,24 @@ fun VideoBubbleContent(
             .clip(RoundedCornerShape(12.dp))
             .background(Color.Black.copy(alpha = 0.3f))
             .clickable {
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(videoUrl)).apply {
-                        setDataAndType(Uri.parse(videoUrl), "video/*")
+                // External players can't send our auth header, so resolve a
+                // short-lived signed URL first. It is never shown in the UI.
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+                    val fileId = com.example.data.util.ChatMeCloudClient.fileIdFromUrl(videoUrl)
+                    val playUrl = if (fileId != null) {
+                        com.example.data.util.ChatMeCloudClient.signedUrl(fileId) ?: videoUrl
+                    } else videoUrl
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(playUrl)).apply {
+                            setDataAndType(Uri.parse(playUrl), "video/*")
+                        }
+                        context.startActivity(intent)
+                    } catch (e: Exception) {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(playUrl)))
+                        } catch (_: Exception) {
+                        }
                     }
-                    context.startActivity(intent)
-                } catch (e: Exception) {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(videoUrl))
-                    context.startActivity(intent)
                 }
             }
     ) {

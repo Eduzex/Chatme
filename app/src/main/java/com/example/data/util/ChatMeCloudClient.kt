@@ -3,20 +3,21 @@ package com.example.data.util
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.google.android.gms.tasks.Tasks
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.util.UUID
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 data class ChatMeFileResult(
@@ -31,155 +32,231 @@ data class ChatMeFileResult(
     val thumbnailUrl: String
 )
 
+/**
+ * ChatMe storage client.
+ *
+ * Media goes to Kuldeep's ChatMe Backup Cloud vault, but the app never sees
+ * the vault address or its API key: every request goes to the chatme-storage
+ * Cloudflare Worker with the user's Firebase ID token, and the Worker holds
+ * the vault key as a secret. Stored message URLs point at the Worker only.
+ */
 object ChatMeCloudClient {
 
     private const val TAG = "ChatMeCloudClient"
-    const val BASE_URL = "https://app-fijq9ap4p8n5.appmedo.com"
-    private const val SUPABASE_URL = "https://pzgpxeetiomooydwkhyw.supabase.co"
-    private const val SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InB6Z3B4ZWV0aW9tb295ZHdraHl3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTM2MTcyODIsImV4cCI6MjEwOTE5MzI4Mn0.ddZwaUoeOzRzkNgYTAIdBFHP-kvsCWWOeECnWe5T9Fw"
-    private const val STORAGE_BUCKET = "chatme_media"
+
+    /** Hidden-API storage proxy (Cloudflare Worker). No key in the app. */
+    const val STORAGE_BASE = "https://chatme-storage.abhishekraxel.workers.dev"
+
+    /** Legacy push-notification backend (not storage). */
+    private const val PUSH_BASE_URL = "https://app-fijq9ap4p8n5.appmedo.com"
+
+    private const val CHUNK_SIZE = 19L * 1024 * 1024 // vault requires exactly 19MB chunks
+    private const val MAX_FILE_SIZE = 500L * 1024 * 1024
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
         .build()
 
-    private suspend fun getFirebaseToken(): String? {
+    fun fileUrl(fileId: String) = "$STORAGE_BASE/file/$fileId"
+    fun thumbUrl(fileId: String) = "$STORAGE_BASE/thumb/$fileId"
+    fun isStorageUrl(url: String) = url.startsWith(STORAGE_BASE)
+
+    /** Extract vault fileId from a Worker file/thumb URL, or null. */
+    fun fileIdFromUrl(url: String): String? {
+        if (!isStorageUrl(url)) return null
+        val path = Uri.parse(url).pathSegments ?: return null
+        return if (path.size >= 2 && (path[0] == "file" || path[0] == "thumb")) path[1] else null
+    }
+
+    suspend fun getFirebaseToken(): String? {
         return try {
-            val user = Firebase.auth.currentUser
-            user?.getIdToken(false)?.await()?.token
+            Firebase.auth.currentUser?.getIdToken(false)?.await()?.token
         } catch (e: Exception) {
             Log.e(TAG, "Failed to fetch Firebase ID token", e)
             null
         }
     }
 
+    /**
+     * Blocking token fetch for OkHttp interceptors / DownloadManager setup.
+     * Must not be called on the main thread.
+     */
+    fun getFirebaseTokenBlocking(): String? {
+        return try {
+            val user = Firebase.auth.currentUser ?: return null
+            Tasks.await(user.getIdToken(false), 15, TimeUnit.SECONDS)?.token
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Short-lived signed URL for external players; never shown in the UI. */
+    suspend fun signedUrl(fileId: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val token = getFirebaseToken() ?: return@withContext null
+            val request = Request.Builder()
+                .url("$STORAGE_BASE/sign/$fileId?ttl=3600")
+                .addHeader("Authorization", "Bearer $token")
+                .get()
+                .build()
+            httpClient.newCall(request).execute().use { res ->
+                if (!res.isSuccessful) return@use null
+                JSONObject(res.body?.string().orEmpty()).optString("url").ifBlank { null }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "signedUrl failed", e)
+            null
+        }
+    }
+
+    private fun friendlyError(code: Int, body: String): Exception {
+        val message = try {
+            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return when {
+            code == 503 -> Exception("Storage abhi setup nahi hua hai, thodi der baad try karo")
+            code == 401 -> Exception("Login expire ho gaya, app dobara kholo")
+            message.isNotBlank() && code < 500 -> Exception(message)
+            code >= 500 -> IOException("storage $code")
+            else -> Exception("File bhejna fail ho gaya ($code), dobara try karo")
+        }
+    }
+
+    private suspend fun <T> retry(times: Int = 4, block: () -> T): T {
+        var delayMs = 1000L
+        repeat(times - 1) {
+            try {
+                return block()
+            } catch (e: IOException) {
+                delay(delayMs)
+                delayMs *= 2
+            }
+        }
+        return block()
+    }
+
     suspend fun uploadFile(
         context: Context,
         uri: Uri,
-        mediaCategory: String = "auto"
+        mediaCategory: String = "auto",
+        chatId: String? = null,
+        onProgress: ((Float) -> Unit)? = null
     ): Result<ChatMeFileResult> = withContext(Dispatchers.IO) {
+        var tempFile: File? = null
         try {
-            val contentResolver = context.contentResolver
-            val rawMimeType = contentResolver.getType(uri) ?: "application/octet-stream"
-            val fileName = getFileNameFromUri(context, uri)
-            val fileSize = getFileSizeFromUri(context, uri)
-
-            if (fileSize > 100 * 1024 * 1024) {
-                return@withContext Result.failure(Exception("File size exceeds 100MB limit"))
-            }
-
-            val currentUserId = Firebase.auth.currentUser?.uid ?: "anonymous"
-
-            val detectedCategory = when {
-                mediaCategory != "auto" -> mediaCategory
-                rawMimeType.startsWith("video/") -> "video"
-                rawMimeType.startsWith("image/") -> "image"
-                rawMimeType.startsWith("audio/") -> "audio"
-                else -> "document"
-            }
-
-            val prefix = when (detectedCategory) {
-                "video" -> "cm_vid"
-                "image" -> "cm_img"
-                "audio" -> "cm_aud"
-                else -> "cm_doc"
-            }
-            val randomId = UUID.randomUUID().toString().replace("-", "").take(8)
-            val fileId = "${prefix}_${randomId}"
-            val sanitizedFileName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val storageSubPath = "${detectedCategory}s/$currentUserId/${fileId}_$sanitizedFileName"
-
-            Log.d(TAG, "Uploading directly to Supabase Storage: $STORAGE_BUCKET/$storageSubPath")
-
-            // Read file bytes
-            val fileBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext Result.failure(Exception("Unable to read file"))
-
-            // 1. Upload binary file to Supabase Storage
-            val uploadUrl = "$SUPABASE_URL/storage/v1/object/$STORAGE_BUCKET/$storageSubPath"
-            val storageRequestBody = fileBytes.toRequestBody(rawMimeType.toMediaTypeOrNull())
-
-            val storageRequest = Request.Builder()
-                .url(uploadUrl)
-                .addHeader("apikey", SUPABASE_ANON_KEY)
-                .addHeader("Authorization", "Bearer $SUPABASE_ANON_KEY")
-                .addHeader("Content-Type", rawMimeType)
-                .addHeader("x-upsert", "true")
-                .post(storageRequestBody)
-                .build()
-
-            val storageResponse = httpClient.newCall(storageRequest).execute()
-            val storageResponseBody = storageResponse.body?.string().orEmpty()
-            Log.d(TAG, "Supabase Storage response code: ${storageResponse.code}, body: $storageResponseBody")
-
-            if (!storageResponse.isSuccessful) {
-                return@withContext Result.failure(
-                    Exception("Storage upload failed (${storageResponse.code}): $storageResponseBody")
+            val token = getFirebaseToken()
+                ?: return@withContext Result.failure(
+                    Exception("Login expire ho gaya, app dobara kholo")
                 )
+            val mimeType = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val fileName = getFileNameFromUri(context, uri)
+
+            // Work from a local file so chunking/retry is exact for any Uri.
+            val localFile: File = if (uri.scheme == "file" && uri.path != null) {
+                File(uri.path!!)
+            } else {
+                tempFile = createTempFileFromUri(context, uri)
+                    ?: return@withContext Result.failure(Exception("File padh nahi paya"))
+                tempFile
             }
+            val fileSize = localFile.length()
+            if (fileSize <= 0L) {
+                return@withContext Result.failure(Exception("File khaali hai"))
+            }
+            if (fileSize > MAX_FILE_SIZE) {
+                return@withContext Result.failure(Exception("File 500MB se badi hai"))
+            }
+            val chunkCount = maxOf(1, ((fileSize + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt())
 
-            // Public direct access URL
-            val publicFileUrl = "$SUPABASE_URL/storage/v1/object/public/$STORAGE_BUCKET/$storageSubPath"
+            fun authRequest(url: String) = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $token")
 
-            // 2. Insert metadata into chatme_files table
-            try {
-                val metadataJson = JSONObject().apply {
-                    put("original_name", fileName)
-                    put("client_detected_type", detectedCategory)
-                    put("uploaded_via", "chatme_android")
-                }
-
-                val rowPayload = JSONObject().apply {
-                    put("file_id", fileId)
-                    put("file_name", fileName)
-                    put("file_type", detectedCategory)
-                    put("mime_type", rawMimeType)
-                    put("file_size", fileSize)
-                    put("storage_path", publicFileUrl)
-                    put("bucket_id", STORAGE_BUCKET)
-                    put("user_id", currentUserId)
-                    put("thumbnail_url", publicFileUrl)
-                    put("processing_status", "completed")
-                    put("is_public", true)
-                    put("metadata", metadataJson)
-                }
-
-                val restUrl = "$SUPABASE_URL/rest/v1/chatme_files"
-                val restRequest = Request.Builder()
-                    .url(restUrl)
-                    .addHeader("apikey", SUPABASE_ANON_KEY)
-                    .addHeader("Authorization", "Bearer $SUPABASE_ANON_KEY")
-                    .addHeader("Content-Type", "application/json")
-                    .addHeader("Prefer", "return=minimal")
-                    .post(rowPayload.toString().toRequestBody("application/json".toMediaTypeOrNull()))
+            // 1) init
+            val initJson = JSONObject().apply {
+                put("name", fileName)
+                put("mime_type", mimeType)
+                put("size_bytes", fileSize)
+                put("chunk_count", chunkCount)
+                if (!chatId.isNullOrBlank()) put("chat_id", chatId)
+            }
+            val fileId = retry {
+                val req = authRequest("$STORAGE_BASE/upload-init")
+                    .post(initJson.toString().toRequestBody("application/json".toMediaTypeOrNull()))
                     .build()
-
-                val restResponse = httpClient.newCall(restRequest).execute()
-                Log.d(TAG, "chatme_files insert response: ${restResponse.code}")
-                restResponse.close()
-            } catch (e: Exception) {
-                Log.w(TAG, "Optional chatme_files metadata insert skipped: ${e.message}")
+                httpClient.newCall(req).execute().use { res ->
+                    val body = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) throw friendlyError(res.code, body)
+                    JSONObject(body).optString("file_id").ifBlank {
+                        throw IOException("upload-init: no file_id")
+                    }
+                }
             }
 
-            val fileResult = ChatMeFileResult(
-                fileId = fileId,
-                fileName = fileName,
-                mimeType = rawMimeType,
-                fileSize = fileSize,
-                duration = 0L,
-                fileUrl = publicFileUrl,
-                streamUrl = publicFileUrl,
-                downloadUrl = publicFileUrl,
-                thumbnailUrl = publicFileUrl
-            )
+            // 2) chunks (exactly 19MB except last, retry-safe)
+            localFile.inputStream().buffered().use { input ->
+                val buffer = ByteArray(CHUNK_SIZE.toInt())
+                for (index in 0 until chunkCount) {
+                    val expected = minOf(CHUNK_SIZE, fileSize - index * CHUNK_SIZE).toInt()
+                    var read = 0
+                    while (read < expected) {
+                        val n = input.read(buffer, read, expected - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    val chunkBytes = buffer.copyOf(read)
+                    retry {
+                        val req = authRequest("$STORAGE_BASE/upload-chunk?file_id=$fileId&index=$index")
+                            .post(chunkBytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                            .build()
+                        httpClient.newCall(req).execute().use { res ->
+                            if (!res.isSuccessful) {
+                                throw friendlyError(res.code, res.body?.string().orEmpty())
+                            }
+                        }
+                    }
+                    onProgress?.invoke((index + 1).toFloat() / chunkCount)
+                }
+            }
 
-            Log.d(TAG, "File uploaded successfully: $publicFileUrl")
-            Result.success(fileResult)
+            // 3) complete
+            retry {
+                val req = authRequest("$STORAGE_BASE/upload-complete")
+                    .post(
+                        JSONObject().put("file_id", fileId).toString()
+                            .toRequestBody("application/json".toMediaTypeOrNull())
+                    )
+                    .build()
+                httpClient.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) {
+                        throw friendlyError(res.code, res.body?.string().orEmpty())
+                    }
+                }
+            }
+
+            Log.d(TAG, "Uploaded via storage worker: fileId=$fileId size=$fileSize chunks=$chunkCount")
+            Result.success(
+                ChatMeFileResult(
+                    fileId = fileId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    fileSize = fileSize,
+                    duration = 0L,
+                    fileUrl = fileUrl(fileId),
+                    streamUrl = fileUrl(fileId),
+                    downloadUrl = fileUrl(fileId),
+                    thumbnailUrl = thumbUrl(fileId)
+                )
+            )
         } catch (e: Exception) {
-            Log.e(TAG, "ChatMe Cloud upload critical exception", e)
+            Log.e(TAG, "Storage upload failed", e)
             Result.failure(e)
+        } finally {
+            tempFile?.delete()
         }
     }
 
@@ -191,7 +268,6 @@ object ChatMeCloudClient {
         data: Map<String, String> = emptyMap()
     ): Boolean = withContext(Dispatchers.IO) {
         if (targetUserId == null && targetUserIds.isNullOrEmpty()) return@withContext false
-
         try {
             val token = getFirebaseToken() ?: return@withContext false
             val jsonBody = JSONObject().apply {
@@ -201,16 +277,13 @@ object ChatMeCloudClient {
                 put("body", body)
                 put("data", JSONObject(data))
             }
-
             val request = Request.Builder()
-                .url("$BASE_URL/api/v1/notifications/send")
+                .url("$PUSH_BASE_URL/api/v1/notifications/send")
                 .addHeader("Authorization", "Bearer $token")
                 .post(jsonBody.toString().toRequestBody("application/json".toMediaTypeOrNull()))
                 .build()
-
             val response = httpClient.newCall(request).execute()
             val success = response.isSuccessful
-            Log.d(TAG, "Notification status for $targetUserId / batch: $success")
             response.close()
             success
         } catch (e: Exception) {
@@ -221,34 +294,26 @@ object ChatMeCloudClient {
 
     private fun getFileNameFromUri(context: Context, uri: Uri): String {
         var name = "attachment"
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-            if (nameIndex != -1 && cursor.moveToFirst()) {
-                name = cursor.getString(nameIndex)
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (nameIndex != -1 && cursor.moveToFirst()) {
+                    cursor.getString(nameIndex)?.let { name = it }
+                }
             }
+        } catch (_: Exception) {
         }
+        if (name == "attachment") uri.lastPathSegment?.let { name = it }
         return name
-    }
-
-    private fun getFileSizeFromUri(context: Context, uri: Uri): Long {
-        var size = 0L
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
-            if (sizeIndex != -1 && cursor.moveToFirst()) {
-                size = cursor.getLong(sizeIndex)
-            }
-        }
-        return size
     }
 
     private fun createTempFileFromUri(context: Context, uri: Uri): File? {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri) ?: return null
             val file = File.createTempFile("upload_", ".tmp", context.cacheDir)
-            val outputStream = FileOutputStream(file)
-            inputStream.copyTo(outputStream)
-            inputStream.close()
-            outputStream.close()
+            inputStream.use { input ->
+                FileOutputStream(file).use { output -> input.copyTo(output) }
+            }
             file
         } catch (e: Exception) {
             null
