@@ -396,7 +396,7 @@ class GroupRepository(
 
         if (viewOnce) payload["viewOnce"] = true
         return try {
-            val wasEncrypted = applyGroupEncryption(groupId, payload, text.trim())
+            val wasEncrypted = applyGroupEncryption(groupId, payload, caption.trim())
             applyGroupExpiry(groupId, payload)
             db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
