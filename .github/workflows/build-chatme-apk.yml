@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -46,8 +49,27 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk "dist/ChatMe-${{ steps.version.outputs.version }}.apk"
           ls -lh dist
 
+      - name: Print APK signing SHA-1 (for Firebase Google Sign-In)
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs "dist/ChatMe-${{ steps.version.outputs.version }}.apk" | grep -i "SHA-1" || true
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ChatMe-${{ steps.version.outputs.version }}
           path: dist/ChatMe-${{ steps.version.outputs.version }}.apk
+
+      - name: Publish APK to rolling GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK="dist/ChatMe-${{ steps.version.outputs.version }}.apk"
+          if gh release view apk-latest > /dev/null 2>&1; then
+            gh release upload apk-latest "$APK" --clobber
+          else
+            gh release create apk-latest "$APK" \
+              --title "ChatMe APK (latest)" \
+              --notes "Latest ChatMe debug APK. Direct download: ChatMe-${{ steps.version.outputs.version }}.apk"
+          fi
+          echo "Direct download: https://github.com/Eduzex/Chatme/releases/download/apk-latest/ChatMe-${{ steps.version.outputs.version }}.apk"
