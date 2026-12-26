@@ -90,6 +90,8 @@ import com.example.data.util.ImgBbUploader
 import com.example.ui.components.FullScreenImageViewer
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
+import com.example.ui.theme.ReceiverBubbleLight
+import com.example.ui.theme.SenderBubbleLight
 import com.example.ui.theme.SeenCyan
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -733,17 +735,9 @@ fun MessageBubble(
         )
     }
 
-    val bubbleBg = if (isMine) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.surfaceVariant
-    }
+    val bubbleBg = if (isMine) SenderBubbleLight else ReceiverBubbleLight
 
-    val textColor = if (isMine) {
-        MaterialTheme.colorScheme.onPrimary
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
+    val textColor = MaterialTheme.colorScheme.onSurface
 
     val timeFormatted = message.timestamp?.toDate()?.let {
         SimpleDateFormat("h:mm a", Locale.getDefault()).format(it)

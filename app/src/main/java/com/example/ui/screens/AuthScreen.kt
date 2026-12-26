@@ -96,7 +96,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(28.dp))
 
             Text(
-                text = "Welcome to ChatMe Pro",
+                text = "Welcome to ChatMe",
                 style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -104,7 +104,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Connect with friends through real-time messaging, instant search, and seamless presence.",
+                text = "Chat with friends, end-to-end encrypted. Sirf Google se login karo, bas.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -126,7 +126,7 @@ fun AuthScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "Sign in to continue",
+                        text = "Continue with your Google account",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -207,7 +207,7 @@ fun AuthScreen(
                     Spacer(modifier = Modifier.height(16.dp))
 
                     Text(
-                        text = "Secure Google Sign-In with your Gmail account",
+                        text = "No password needed — Google login hi signup hai",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

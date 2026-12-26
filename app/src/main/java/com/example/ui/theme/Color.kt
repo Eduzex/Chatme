@@ -2,37 +2,45 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Primary Electric Blues
-val PrimaryBlue = Color(0xFF0284C7) // Sky / Electric blue
-val PrimaryBlueDark = Color(0xFF38BDF8)
-val PrimaryBlueContainer = Color(0xFFE0F2FE)
-val PrimaryBlueContainerDark = Color(0xFF0369A1)
+// Cream Honey palette (light theme, Kuldeep's choice)
+val HoneyPrimary = Color(0xFFF2B705)
+val HoneyPrimaryDark = Color(0xFFD99E06)
+val HoneyContainer = Color(0xFFFFE9A8)
+val HoneyOnContainer = Color(0xFF5C4300)
+val TealAccent = Color(0xFF0E7C66)
+val TealContainer = Color(0xFFD9F0E9)
+val CreamBackground = Color(0xFFFFF9EC)
+val CreamSurface = Color(0xFFFFFFFF)
+val CreamSurfaceVariant = Color(0xFFFFF3D6)
+val CreamBorder = Color(0xFFF0E4C8)
+val WarmText = Color(0xFF2B2118)
+val WarmTextVariant = Color(0xFF7A6A55)
 
-// Secondary Cyan / Teal Accents
-val SecondaryCyan = Color(0xFF06B6D4)
-val SecondaryCyanDark = Color(0xFF22D3EE)
-val SecondaryContainer = Color(0xFFCFFAFE)
-val SecondaryContainerDark = Color(0xFF155E75)
+// Legacy names kept so existing screens compile unchanged
+val PrimaryBlue = HoneyPrimary
+val PrimaryBlueDark = HoneyPrimaryDark
+val PrimaryBlueContainer = HoneyContainer
+val PrimaryBlueContainerDark = HoneyContainer
+val SecondaryCyan = TealAccent
+val SecondaryCyanDark = TealAccent
+val SecondaryContainer = TealContainer
+val SecondaryContainerDark = TealContainer
+val DarkBackground = CreamBackground
+val DarkSurface = CreamSurface
+val DarkSurfaceElevated = CreamSurfaceVariant
+val DarkSurfaceBorder = CreamBorder
+val LightBackground = CreamBackground
+val LightSurface = CreamSurface
+val LightSurfaceElevated = CreamSurfaceVariant
+val LightSurfaceBorder = CreamBorder
 
-// Neutral Dark background & surfaces
-val DarkBackground = Color(0xFF0B0F19)
-val DarkSurface = Color(0xFF111827)
-val DarkSurfaceElevated = Color(0xFF1E293B)
-val DarkSurfaceBorder = Color(0xFF334155)
-
-// Neutral Light background & surfaces
-val LightBackground = Color(0xFFF8FAFC)
-val LightSurface = Color(0xFFFFFFFF)
-val LightSurfaceElevated = Color(0xFFF1F5F9)
-val LightSurfaceBorder = Color(0xFFE2E8F0)
-
-// Chat Bubbles
-val SenderBubbleLight = Color(0xFF0284C7)
-val SenderBubbleDark = Color(0xFF0284C7)
-val ReceiverBubbleLight = Color(0xFFF1F5F9)
-val ReceiverBubbleDark = Color(0xFF1E293B)
+// Chat bubbles: sent = soft honey, received = white
+val SenderBubbleLight = Color(0xFFFFE9A8)
+val SenderBubbleDark = Color(0xFFFFE9A8)
+val ReceiverBubbleLight = Color(0xFFFFFFFF)
+val ReceiverBubbleDark = Color(0xFFFFFFFF)
 
 // Status
-val OnlineGreen = Color(0xFF22C55E)
-val OfflineGray = Color(0xFF94A3B8)
-val SeenCyan = Color(0xFF00D2FF)
+val OnlineGreen = TealAccent
+val OfflineGray = Color(0xFFB8A88F)
+val SeenCyan = TealAccent

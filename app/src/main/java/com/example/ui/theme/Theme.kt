@@ -17,42 +17,44 @@ enum class AppThemeMode {
     DARK
 }
 
-private val DarkColorScheme = darkColorScheme(
-    primary = PrimaryBlueDark,
-    onPrimary = Color.Black,
-    primaryContainer = PrimaryBlueContainerDark,
-    onPrimaryContainer = Color.White,
-    secondary = SecondaryCyanDark,
-    onSecondary = Color.Black,
-    secondaryContainer = SecondaryContainerDark,
-    onSecondaryContainer = Color.White,
-    background = DarkBackground,
-    onBackground = Color(0xFFF1F5F9),
-    surface = DarkSurface,
-    onSurface = Color(0xFFF1F5F9),
-    surfaceVariant = DarkSurfaceElevated,
-    onSurfaceVariant = Color(0xFF94A3B8),
-    outline = DarkSurfaceBorder,
-    outlineVariant = Color(0xFF1E293B)
+// ChatMe is light-theme only (Cream Honey); the "dark" scheme intentionally
+// resolves to the same warm light palette so system dark mode stays creamy.
+private val DarkColorScheme = lightColorScheme(
+    primary = HoneyPrimary,
+    onPrimary = WarmText,
+    primaryContainer = HoneyContainer,
+    onPrimaryContainer = HoneyOnContainer,
+    secondary = TealAccent,
+    onSecondary = Color.White,
+    secondaryContainer = TealContainer,
+    onSecondaryContainer = TealAccent,
+    background = CreamBackground,
+    onBackground = WarmText,
+    surface = CreamSurface,
+    onSurface = WarmText,
+    surfaceVariant = CreamSurfaceVariant,
+    onSurfaceVariant = WarmTextVariant,
+    outline = CreamBorder,
+    outlineVariant = CreamBorder
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = PrimaryBlue,
-    onPrimary = Color.White,
-    primaryContainer = PrimaryBlueContainer,
-    onPrimaryContainer = Color(0xFF0369A1),
-    secondary = SecondaryCyan,
+    primary = HoneyPrimary,
+    onPrimary = WarmText,
+    primaryContainer = HoneyContainer,
+    onPrimaryContainer = HoneyOnContainer,
+    secondary = TealAccent,
     onSecondary = Color.White,
-    secondaryContainer = SecondaryContainer,
-    onSecondaryContainer = Color(0xFF0E7490),
-    background = LightBackground,
-    onBackground = Color(0xFF0F172A),
-    surface = LightSurface,
-    onSurface = Color(0xFF0F172A),
-    surfaceVariant = LightSurfaceElevated,
-    onSurfaceVariant = Color(0xFF64748B),
-    outline = LightSurfaceBorder,
-    outlineVariant = Color(0xFFF1F5F9)
+    secondaryContainer = TealContainer,
+    onSecondaryContainer = TealAccent,
+    background = CreamBackground,
+    onBackground = WarmText,
+    surface = CreamSurface,
+    onSurface = WarmText,
+    surfaceVariant = CreamSurfaceVariant,
+    onSurfaceVariant = WarmTextVariant,
+    outline = CreamBorder,
+    outlineVariant = CreamBorder
 )
 
 @Composable
@@ -67,14 +69,8 @@ fun LinkUpMessengerTheme(
         AppThemeMode.DARK -> true
     }
 
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
+    // Cream Honey always wins over dynamic/system colours.
+    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
 
     MaterialTheme(
         colorScheme = colorScheme,
