@@ -12,7 +12,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,13 +48,17 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -87,7 +93,12 @@ import com.example.data.model.User
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.UserRepository
 import com.example.data.util.ImgBbUploader
+import com.example.ui.components.EditMessageDialog
+import com.example.ui.components.ForwardPickerDialog
 import com.example.ui.components.FullScreenImageViewer
+import com.example.ui.components.MessageActionsDialog
+import com.example.ui.components.ReactionsRow
+import com.example.ui.components.downloadMediaToPhone
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
 import com.example.ui.theme.ReceiverBubbleLight
@@ -121,6 +132,13 @@ fun ChatConversationScreen(
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var isSending by remember { mutableStateOf(false) }
     var viewingImageUrl by remember { mutableStateOf<String?>(null) }
+    var actionMessage by remember { mutableStateOf<Message?>(null) }
+    var editTarget by remember { mutableStateOf<Message?>(null) }
+    var forwardTarget by remember { mutableStateOf<Message?>(null) }
+    var viewOnceToggle by remember { mutableStateOf(false) }
+    var showChatMenu by remember { mutableStateOf(false) }
+    var disappearingSeconds by remember { mutableStateOf(0L) }
+    var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
     var messageLimit by remember { mutableStateOf(40L) }
     var isLoadingOlder by remember { mutableStateOf(false) }
@@ -161,6 +179,25 @@ fun ChatConversationScreen(
         if (chatId.isNotEmpty()) {
             chatRepository.clearUnreadCount(chatId, currentUserId)
             chatRepository.markAllIncomingSeen(chatId, currentUserId)
+            chatRepository.cleanupExpiredMessages(chatId)
+        }
+    }
+
+    LaunchedEffect(chatId) {
+        if (chatId.isNotEmpty()) {
+            chatRepository.observeChat(chatId).collectLatest { chat ->
+                disappearingSeconds = chat?.disappearingSeconds ?: 0L
+            }
+        }
+    }
+
+    LaunchedEffect(currentUserId) {
+        chatRepository.observeUserChats(currentUserId).collectLatest { chats ->
+            forwardChats = chats.map { chat ->
+                val otherUid = chat.participants.firstOrNull { it != currentUserId } ?: ""
+                val name = chat.participantDetails[otherUid]?.get("name") ?: "Chat"
+                chat.chatId to name
+            }
         }
     }
 
@@ -263,6 +300,37 @@ fun ChatConversationScreen(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back"
                         )
+                    }
+                },
+                actions = {
+                    Box {
+                        IconButton(onClick = { showChatMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Chat options")
+                        }
+                        DropdownMenu(
+                            expanded = showChatMenu,
+                            onDismissRequest = { showChatMenu = false }
+                        ) {
+                            Text(
+                                "Disappearing messages",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                            listOf(0L to "Off", 86400L to "24 hours", 604800L to "7 days")
+                                .forEach { (seconds, label) ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (disappearingSeconds == seconds) "✓ $label" else label)
+                                        },
+                                        onClick = {
+                                            showChatMenu = false
+                                            scope.launch {
+                                                chatRepository.setDisappearing(chatId, seconds)
+                                            }
+                                        }
+                                    )
+                                }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -388,6 +456,22 @@ fun ChatConversationScreen(
                     }
                 }
 
+                AnimatedVisibility(visible = selectedImageUri != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "👁 View once",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(checked = viewOnceToggle, onCheckedChange = { viewOnceToggle = it })
+                    }
+                }
+
                 // Input row with attachment button
                 Row(
                     modifier = Modifier
@@ -453,10 +537,12 @@ fun ChatConversationScreen(
                                     chatRepository = chatRepository,
                                     scope = scope,
                                     onSendingStateChange = { isSending = it },
+                                    viewOnce = viewOnceToggle,
                                     onClearState = {
                                         inputText = ""
                                         selectedImageUri = null
                                         replyingToMessage = null
+                                        viewOnceToggle = false
                                     }
                                 )
                             }
@@ -482,10 +568,12 @@ fun ChatConversationScreen(
                                     chatRepository = chatRepository,
                                     scope = scope,
                                     onSendingStateChange = { isSending = it },
+                                    viewOnce = viewOnceToggle,
                                     onClearState = {
                                         inputText = ""
                                         selectedImageUri = null
                                         replyingToMessage = null
+                                        viewOnceToggle = false
                                     }
                                 )
                             }
@@ -580,7 +668,12 @@ fun ChatConversationScreen(
                         MessageBubble(
                             message = message,
                             isMine = isMine,
+                            currentUserId = currentUserId,
                             onReplyClick = { replyingToMessage = message },
+                            onLongPress = { actionMessage = message },
+                            onViewOnceOpen = {
+                                scope.launch { chatRepository.markViewOnceOpened(chatId, message) }
+                            },
                             onImageClick = { url -> viewingImageUrl = url }
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -630,6 +723,58 @@ fun ChatConversationScreen(
                 }
             }
 
+            actionMessage?.let { msg ->
+                MessageActionsDialog(
+                    isMine = msg.senderId == currentUserId,
+                    isMedia = msg.messageType != "text" && !msg.deleted,
+                    canEdit = msg.senderId == currentUserId && msg.messageType == "text" && !msg.deleted,
+                    onReact = { emoji ->
+                        scope.launch { chatRepository.toggleReaction(chatId, msg, emoji) }
+                    },
+                    onReply = { replyingToMessage = msg },
+                    onEdit = { editTarget = msg },
+                    onDelete = {
+                        scope.launch { chatRepository.deleteMessageForEveryone(chatId, msg) }
+                    },
+                    onForward = { forwardTarget = msg },
+                    onDownload = {
+                        downloadMediaToPhone(
+                            context,
+                            msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
+                            msg.fileName
+                        )
+                    },
+                    onDismiss = { actionMessage = null }
+                )
+            }
+
+            editTarget?.let { msg ->
+                EditMessageDialog(
+                    initialText = msg.text,
+                    onSave = { newText ->
+                        scope.launch { chatRepository.editMessage(chatId, msg, newText) }
+                    },
+                    onDismiss = { editTarget = null }
+                )
+            }
+
+            forwardTarget?.let { msg ->
+                ForwardPickerDialog(
+                    targets = forwardChats,
+                    onPick = { targetChatId ->
+                        scope.launch {
+                            val res = chatRepository.forwardMessage(targetChatId, msg)
+                            Toast.makeText(
+                                context,
+                                if (res.isSuccess) "Forwarded" else "Forward failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onDismiss = { forwardTarget = null }
+                )
+            }
+
             // Full Screen Image Modal
             viewingImageUrl?.let { imageUrl ->
                 FullScreenImageViewer(
@@ -650,6 +795,7 @@ private fun performSendMessage(
     chatRepository: ChatRepository,
     scope: kotlinx.coroutines.CoroutineScope,
     onSendingStateChange: (Boolean) -> Unit,
+    viewOnce: Boolean = false,
     onClearState: () -> Unit
 ) {
     val replyId = replyingToMessage?.messageId.orEmpty()
@@ -684,7 +830,8 @@ private fun performSendMessage(
                         ),
                         caption = textToSend,
                         replyToMessageId = replyId,
-                        replyToText = replySnippet
+                        replyToText = replySnippet,
+                        viewOnce = viewOnce
                     )
                     onSendingStateChange(false)
                     if (!sendRes.isSuccess) {
@@ -713,13 +860,20 @@ private fun performSendMessage(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageBubble(
     message: Message,
     isMine: Boolean,
+    currentUserId: String = "",
     onReplyClick: () -> Unit,
+    onLongPress: () -> Unit = {},
+    onViewOnceOpen: () -> Unit = {},
     onImageClick: (String) -> Unit
 ) {
+    var viewOnceRevealed by remember(message.messageId) { mutableStateOf(false) }
+    val viewOnceHidden = message.viewOnce && !isMine && message.messageType != "text" &&
+        (currentUserId in message.viewedBy || !viewOnceRevealed)
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
             topStart = 18.dp,
@@ -747,7 +901,10 @@ fun MessageBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onReplyClick() },
+            .combinedClickable(
+                onClick = { onReplyClick() },
+                onLongClick = { onLongPress() }
+            ),
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
         Surface(
@@ -778,6 +935,33 @@ fun MessageBubble(
                     }
                 }
 
+                if (message.deleted) {
+                    Text(
+                        text = "🚫 This message was deleted",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = textColor.copy(alpha = 0.6f)
+                    )
+                } else if (viewOnceHidden) {
+                    val alreadyViewed = currentUserId in message.viewedBy
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !alreadyViewed) {
+                                viewOnceRevealed = true
+                                onViewOnceOpen()
+                            }
+                    ) {
+                        Text(
+                            text = if (alreadyViewed) "👁 Viewed" else "👁 Tap to view once",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = textColor,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
+                        )
+                    }
+                    if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                } else {
                 // Render Media Attachment
                 when (message.messageType) {
                     "video" -> {
@@ -869,8 +1053,10 @@ fun MessageBubble(
                     }
                 }
 
+                }
+
                 // Message text
-                if (message.text.isNotBlank()) {
+                if (!message.deleted && message.text.isNotBlank()) {
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyLarge,
@@ -885,6 +1071,20 @@ fun MessageBubble(
                     modifier = Modifier.align(Alignment.End),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (message.edited && !message.deleted) {
+                        Text(
+                            text = "edited  ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = textColor.copy(alpha = 0.7f)
+                        )
+                    }
+                    if (message.encrypted) {
+                        Text(
+                            text = "🔒 ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = textColor.copy(alpha = 0.7f)
+                        )
+                    }
                     Text(
                         text = timeFormatted,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
@@ -923,6 +1123,7 @@ fun MessageBubble(
                 }
             }
         }
+        ReactionsRow(message.reactions)
     }
 }
 

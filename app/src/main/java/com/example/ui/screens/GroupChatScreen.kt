@@ -12,7 +12,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,13 +49,17 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -88,7 +94,12 @@ import com.example.data.model.GroupMessage
 import com.example.data.model.User
 import com.example.data.repository.GroupRepository
 import com.example.data.util.ImgBbUploader
+import com.example.ui.components.EditMessageDialog
+import com.example.ui.components.ForwardPickerDialog
 import com.example.ui.components.FullScreenImageViewer
+import com.example.ui.components.MessageActionsDialog
+import com.example.ui.components.ReactionsRow
+import com.example.ui.components.downloadMediaToPhone
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.ReceiverBubbleLight
 import com.example.ui.theme.SeenCyan
@@ -120,6 +131,13 @@ fun GroupChatScreen(
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var isSending by remember { mutableStateOf(false) }
     var viewingImageUrl by remember { mutableStateOf<String?>(null) }
+    var actionMessage by remember { mutableStateOf<GroupMessage?>(null) }
+    var editTarget by remember { mutableStateOf<GroupMessage?>(null) }
+    var forwardTarget by remember { mutableStateOf<GroupMessage?>(null) }
+    var viewOnceToggle by remember { mutableStateOf(false) }
+    var showGroupMenu by remember { mutableStateOf(false) }
+    var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    val chatRepository = remember { com.example.data.repository.ChatRepository(context) }
 
     var messageLimit by remember { mutableStateOf(40L) }
     var isLoadingOlder by remember { mutableStateOf(false) }
@@ -159,6 +177,17 @@ fun GroupChatScreen(
     LaunchedEffect(groupId) {
         if (groupId.isNotEmpty()) {
             groupRepository.clearGroupUnreadCount(groupId, currentUser.uid)
+            groupRepository.cleanupExpiredGroupMessages(groupId)
+        }
+    }
+
+    LaunchedEffect(currentUser.uid) {
+        chatRepository.observeUserChats(currentUser.uid).collectLatest { chats ->
+            forwardChats = chats.map { chat ->
+                val otherUid = chat.participants.firstOrNull { it != currentUser.uid } ?: ""
+                val name = chat.participantDetails[otherUid]?.get("name") ?: "Chat"
+                chat.chatId to name
+            }
         }
     }
 
@@ -262,6 +291,38 @@ fun GroupChatScreen(
                             contentDescription = "Group Info",
                             tint = MaterialTheme.colorScheme.primary
                         )
+                    }
+                    Box {
+                        IconButton(onClick = { showGroupMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Group options")
+                        }
+                        DropdownMenu(
+                            expanded = showGroupMenu,
+                            onDismissRequest = { showGroupMenu = false }
+                        ) {
+                            Text(
+                                "Disappearing messages",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                            listOf(0L to "Off", 86400L to "24 hours", 604800L to "7 days")
+                                .forEach { (seconds, label) ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if ((groupDetails?.disappearingSeconds ?: 0L) == seconds)
+                                                    "✓ $label" else label
+                                            )
+                                        },
+                                        onClick = {
+                                            showGroupMenu = false
+                                            scope.launch {
+                                                groupRepository.setGroupDisappearing(groupId, seconds)
+                                            }
+                                        }
+                                    )
+                                }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -387,6 +448,22 @@ fun GroupChatScreen(
                     }
                 }
 
+                AnimatedVisibility(visible = selectedImageUri != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "👁 View once",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(checked = viewOnceToggle, onCheckedChange = { viewOnceToggle = it })
+                    }
+                }
+
                 // Input bar with photo button
                 Row(
                     modifier = Modifier
@@ -453,10 +530,12 @@ fun GroupChatScreen(
                                     groupRepository = groupRepository,
                                     scope = scope,
                                     onSendingStateChange = { isSending = it },
+                                    viewOnce = viewOnceToggle,
                                     onClearState = {
                                         inputText = ""
                                         selectedImageUri = null
                                         replyingToMessage = null
+                                        viewOnceToggle = false
                                     }
                                 )
                             }
@@ -483,10 +562,12 @@ fun GroupChatScreen(
                                     groupRepository = groupRepository,
                                     scope = scope,
                                     onSendingStateChange = { isSending = it },
+                                    viewOnce = viewOnceToggle,
                                     onClearState = {
                                         inputText = ""
                                         selectedImageUri = null
                                         replyingToMessage = null
+                                        viewOnceToggle = false
                                     }
                                 )
                             }
@@ -581,7 +662,14 @@ fun GroupChatScreen(
                         GroupMessageBubble(
                             message = message,
                             isMine = isMine,
+                            currentUserId = currentUser.uid,
                             onReplyClick = { replyingToMessage = message },
+                            onLongPress = { actionMessage = message },
+                            onViewOnceOpen = {
+                                scope.launch {
+                                    groupRepository.markGroupViewOnceOpened(groupId, message)
+                                }
+                            },
                             onImageClick = { url -> viewingImageUrl = url }
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -631,6 +719,70 @@ fun GroupChatScreen(
                 }
             }
 
+            actionMessage?.let { msg ->
+                MessageActionsDialog(
+                    isMine = msg.senderId == currentUser.uid,
+                    isMedia = msg.messageType != "text" && !msg.deleted,
+                    canEdit = msg.senderId == currentUser.uid && msg.messageType == "text" && !msg.deleted,
+                    onReact = { emoji ->
+                        scope.launch { groupRepository.toggleGroupReaction(groupId, msg, emoji) }
+                    },
+                    onReply = { replyingToMessage = msg },
+                    onEdit = { editTarget = msg },
+                    onDelete = {
+                        scope.launch {
+                            groupRepository.deleteGroupMessageForEveryone(groupId, msg)
+                        }
+                    },
+                    onForward = { forwardTarget = msg },
+                    onDownload = {
+                        downloadMediaToPhone(
+                            context,
+                            msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
+                            msg.fileName
+                        )
+                    },
+                    onDismiss = { actionMessage = null }
+                )
+            }
+
+            editTarget?.let { msg ->
+                EditMessageDialog(
+                    initialText = msg.text,
+                    onSave = { newText ->
+                        scope.launch { groupRepository.editGroupMessage(groupId, msg, newText) }
+                    },
+                    onDismiss = { editTarget = null }
+                )
+            }
+
+            forwardTarget?.let { msg ->
+                ForwardPickerDialog(
+                    targets = forwardChats,
+                    onPick = { targetChatId ->
+                        scope.launch {
+                            val asDirect = com.example.data.model.Message(
+                                messageId = msg.messageId, senderId = msg.senderId,
+                                text = msg.text, messageType = msg.messageType,
+                                imageUrl = msg.imageUrl, thumbnailUrl = msg.thumbnailUrl,
+                                fileId = msg.fileId, fileName = msg.fileName,
+                                fileSize = msg.fileSize, mimeType = msg.mimeType,
+                                duration = msg.duration, fileUrl = msg.fileUrl,
+                                streamUrl = msg.streamUrl, downloadUrl = msg.downloadUrl,
+                                deleted = msg.deleted
+                            )
+                            val res = chatRepository.forwardMessage(targetChatId, asDirect)
+                            Toast.makeText(
+                                context,
+                                if (res.isSuccess) "Forwarded" else "Forward failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onDismiss = { forwardTarget = null }
+                )
+            }
+
             // Full Screen Image Modal
             viewingImageUrl?.let { imageUrl ->
                 FullScreenImageViewer(
@@ -652,6 +804,7 @@ private fun performSendGroupMessage(
     groupRepository: GroupRepository,
     scope: kotlinx.coroutines.CoroutineScope,
     onSendingStateChange: (Boolean) -> Unit,
+    viewOnce: Boolean = false,
     onClearState: () -> Unit
 ) {
     val replyId = replyingToMessage?.messageId.orEmpty()
@@ -689,7 +842,8 @@ private fun performSendGroupMessage(
                         caption = textToSend,
                         replyToMessageId = replyId,
                         replyToText = replySnippet,
-                        replyToSenderName = replySender
+                        replyToSenderName = replySender,
+                        viewOnce = viewOnce
                     )
                     onSendingStateChange(false)
                     if (!sendRes.isSuccess) {
@@ -720,13 +874,20 @@ private fun performSendGroupMessage(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GroupMessageBubble(
     message: GroupMessage,
     isMine: Boolean,
+    currentUserId: String = "",
     onReplyClick: () -> Unit,
+    onLongPress: () -> Unit = {},
+    onViewOnceOpen: () -> Unit = {},
     onImageClick: (String) -> Unit
 ) {
+    var viewOnceRevealed by remember(message.messageId) { mutableStateOf(false) }
+    val viewOnceHidden = message.viewOnce && !isMine && message.messageType != "text" &&
+        (currentUserId in message.viewedBy || !viewOnceRevealed)
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
             topStart = 18.dp,
@@ -754,7 +915,10 @@ fun GroupMessageBubble(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onReplyClick() },
+            .combinedClickable(
+                onClick = { onReplyClick() },
+                onLongClick = { onLongPress() }
+            ),
         horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
     ) {
@@ -814,6 +978,33 @@ fun GroupMessageBubble(
                     }
                 }
 
+                if (message.deleted) {
+                    Text(
+                        text = "🚫 This message was deleted",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = textColor.copy(alpha = 0.6f)
+                    )
+                } else if (viewOnceHidden) {
+                    val alreadyViewed = currentUserId in message.viewedBy
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !alreadyViewed) {
+                                viewOnceRevealed = true
+                                onViewOnceOpen()
+                            }
+                    ) {
+                        Text(
+                            text = if (alreadyViewed) "👁 Viewed" else "👁 Tap to view once",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = textColor,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
+                        )
+                    }
+                    if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
+                } else {
                 // Render Media Attachment
                 when (message.messageType) {
                     "video" -> {
@@ -905,8 +1096,10 @@ fun GroupMessageBubble(
                     }
                 }
 
+                }
+
                 // Message text
-                if (message.text.isNotBlank()) {
+                if (!message.deleted && message.text.isNotBlank()) {
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyLarge,
@@ -921,6 +1114,20 @@ fun GroupMessageBubble(
                     modifier = Modifier.align(Alignment.End),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (message.edited && !message.deleted) {
+                        Text(
+                            text = "edited  ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = textColor.copy(alpha = 0.7f)
+                        )
+                    }
+                    if (message.encrypted) {
+                        Text(
+                            text = "🔒 ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = textColor.copy(alpha = 0.7f)
+                        )
+                    }
                     Text(
                         text = timeFormatted,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
@@ -937,6 +1144,7 @@ fun GroupMessageBubble(
                         )
                     }
                 }
+                ReactionsRow(message.reactions)
             }
         }
     }
