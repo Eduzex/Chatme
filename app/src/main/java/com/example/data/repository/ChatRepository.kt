@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -47,6 +48,11 @@ class ChatRepository(
         context.applicationContext
     )
 
+    companion object {
+        /** A typing heartbeat counts as "typing now" for this long. */
+        const val TYPING_FRESH_MS = 6_000L
+    }
+
     // "myUid|chatId" -> (partnerPublicKey, sharedKey); uid-keyed so an
     // account switch in the same process never serves the previous
     // account's derived key. Concurrent: collectors + send scopes race.
@@ -55,6 +61,15 @@ class ChatRepository(
     private val partnerKeyMissAt = ConcurrentHashMap<String, Long>()
     private val decryptRefreshAt = ConcurrentHashMap<String, Long>()
     private val sendsInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // Legacy-chat typing membership cache ("uid|chatId" -> verifiedAtMs),
+    // so a typing heartbeat does not cost a chat-doc read every time.
+    private val typingMemberVerifiedAt = ConcurrentHashMap<String, Long>()
+    // "uid|chatId" -> (typing, lastSuccessfulWriteMs): heartbeat dedupe.
+    private val typingLastWrite =
+        ConcurrentHashMap<String, Pair<Boolean, Long>>()
+    // Bumped by acknowledgePartnerKeyChange so key-state observers
+    // re-emit immediately instead of waiting for a partner-doc change.
+    private val partnerKeyAckVersion = MutableStateFlow(0L)
 
     /** ECDH shared key with the chat partner, or null until they publish a public key. */
     private suspend fun partnerSharedKey(
@@ -71,11 +86,25 @@ class ChatRepository(
             val missAt = partnerKeyMissAt[cacheKey] ?: 0L
             if (System.currentTimeMillis() - missAt < 60_000L) return null
         }
+        // A fetch FAILURE is not a key removal: never evict a known
+        // shared key (or start a 60 s miss) because one refresh hit a
+        // network error — that made every later message undecryptable
+        // and every send fail for a minute. Only an authoritative
+        // successful read with a blank/missing publicKey evicts.
+        var fetchFailed = false
         val partnerDoc = try {
             db.collection("users").document(partnerUid).get().await()
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) { null }
+        } catch (e: Exception) {
+            fetchFailed = true
+            null
+        }
+        if (fetchFailed) {
+            // Serve the known key; with none cached, return null
+            // WITHOUT a miss stamp so the next attempt retries.
+            return partnerKeyCache[cacheKey]?.second
+        }
         val pub = partnerDoc?.getString("publicKey").orEmpty()
         if (pub.isNotBlank()) {
             // Records first sighting; flags a changed key (reinstall /
@@ -93,7 +122,9 @@ class ChatRepository(
         val key = com.example.data.util.E2eeManager.sharedKey(ctx, pub)
         if (key == null) {
             partnerKeyMissAt[cacheKey] = System.currentTimeMillis()
-            return null
+            // Keep serving the previously derived key (it still opens
+            // older messages) rather than dropping to undecryptable.
+            return partnerKeyCache[cacheKey]?.second
         }
         partnerKeyCache[cacheKey] = pub to key
         partnerKeyMissAt.remove(cacheKey)
@@ -219,20 +250,95 @@ class ChatRepository(
         val partnerUid = chatId.split("_").firstOrNull { it != uid && it.isNotBlank() }
             ?: return
         com.example.data.util.E2eeManager.acknowledgePartnerKeyChange(ctx, partnerUid)
+        // Wake observePartnerKeyState/Changed collectors at once.
+        partnerKeyAckVersion.value = partnerKeyAckVersion.value + 1
     }
+
+    /**
+     * Key-change warning state for the chat UI (bug 9 repo side).
+     * [changed] is true when the partner's published key differs from
+     * the key first recorded on this device; [fingerprint] is the
+     * safety number of the partner's CURRENT key ("" if unknown).
+     * UI: render a banner when [changed], offer
+     * [acknowledgePartnerKeyChange] to dismiss it.
+     */
+    data class PartnerKeyState(
+        val changed: Boolean,
+        val fingerprint: String,
+        val partnerUid: String?
+    )
+
+    private fun partnerUidOf(chatId: String): String? {
+        val uid = auth.currentUser?.uid ?: return null
+        return chatId.split("_").firstOrNull { it != uid && it.isNotBlank() }
+    }
+
+    /** One-shot [PartnerKeyState] (fetches the partner doc). */
+    suspend fun partnerKeyState(chatId: String): PartnerKeyState =
+        PartnerKeyState(
+            changed = partnerKeyChanged(chatId),
+            fingerprint = partnerKeyFingerprint(chatId),
+            partnerUid = partnerUidOf(chatId)
+        )
+
+    /**
+     * Live [PartnerKeyState]: re-emits when the partner publishes a
+     * (new) key and immediately after [acknowledgePartnerKeyChange].
+     * Observing also records the partner key on this device (same as
+     * a send/decrypt would), so a change is flagged even if no
+     * message arrives first. Never errors: listener failures emit the
+     * last known state and resubscribe.
+     */
+    fun observePartnerKeyState(chatId: String): Flow<PartnerKeyState> {
+        val partnerUid = partnerUidOf(chatId)
+            ?: return flowOf(PartnerKeyState(false, "", null))
+        val uid = auth.currentUser?.uid.orEmpty()
+        val initial = PartnerKeyState(partnerKeyChanged(chatId), "", partnerUid)
+        return combine(
+            db.collection("users").document(partnerUid).snapshots(),
+            partnerKeyAckVersion
+        ) { snapshot, _ ->
+            val pub = if (snapshot.exists()) {
+                snapshot.getString("publicKey").orEmpty()
+            } else ""
+            val ctx = appContext
+            if (ctx != null && pub.isNotBlank()) {
+                com.example.data.util.E2eeManager
+                    .notePartnerKey(ctx, partnerUid, pub)
+            }
+            val effectivePub = pub.ifBlank {
+                partnerKeyCache["$uid|$chatId"]?.first.orEmpty()
+            }
+            PartnerKeyState(
+                changed = partnerKeyChanged(chatId),
+                fingerprint = com.example.data.util.E2eeManager
+                    .keyFingerprint(effectivePub),
+                partnerUid = partnerUid
+            )
+        }.distinctUntilChanged()
+            .retryListenerErrors("users/$partnerUid", initial)
+    }
+
+    /** Live key-change flag only; see [observePartnerKeyState]. */
+    fun observePartnerKeyChanged(chatId: String): Flow<Boolean> =
+        observePartnerKeyState(chatId).map { it.changed }
+            .distinctUntilChanged()
 
     /** Partner safety-number fingerprint for manual verification UI. */
     suspend fun partnerKeyFingerprint(chatId: String): String {
         val uid = auth.currentUser?.uid ?: return ""
-        val partnerUid = chatId.split("_").firstOrNull { it != uid && it.isNotBlank() }
-            ?: return ""
+        val partnerUid = partnerUidOf(chatId) ?: return ""
         val pub = try {
             db.collection("users").document(partnerUid).get().await()
                 .getString("publicKey").orEmpty()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) { "" }
-        return com.example.data.util.E2eeManager.keyFingerprint(pub)
+        // Fetch failure must not blank a known safety number.
+        val effectivePub = pub.ifBlank {
+            partnerKeyCache["$uid|$chatId"]?.first.orEmpty()
+        }
+        return com.example.data.util.E2eeManager.keyFingerprint(effectivePub)
     }
 
     /**
@@ -280,18 +386,21 @@ class ChatRepository(
         try {
             val msgRef = db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
-            val existing = try {
+            // Existence pre-check. A TIMEOUT is inconclusive, exactly
+            // like an exception: fall back to the local cache (which
+            // holds our own queued write on a retry) instead of
+            // treating "no answer" as "does not exist".
+            var existing = try {
                 withTimeoutOrNull(5_000L) { msgRef.get().await() }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                // Offline / unreachable: fall back to the local cache,
-                // which contains our own queued write if this is a retry.
-                try {
+            } catch (e: Exception) { null }
+            if (existing == null) {
+                existing = try {
                     msgRef.get(com.google.firebase.firestore.Source.CACHE).await()
-                } catch (e2: CancellationException) {
-                    throw e2
-                } catch (e2: Exception) { null }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) { null }
             }
             if (existing != null && existing.exists()) {
                 if (existing.getString("senderId") != uid) {
@@ -300,11 +409,39 @@ class ChatRepository(
                 return SendOutcome.AlreadyAccepted
             }
             val batch = db.batch()
-            batch.set(msgRef, payload)
+            // create(), never set(): even if the pre-check above was
+            // inconclusive (slow network, cleared cache, other device),
+            // an existing doc can never be overwritten — edited/deleted
+            // state is not resurrected and the summary/unread update in
+            // the same batch does not re-run. The batch fails instead.
+            batch.create(msgRef, payload)
             batch.update(db.collection("chats").document(chatId), updatePayload)
-            val acked = withTimeoutOrNull(15_000L) {
-                batch.commit().await()
-                true
+            val acked = try {
+                withTimeoutOrNull(15_000L) {
+                    batch.commit().await()
+                    true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Commit rejected: if our message doc is in fact there
+                // (create lost the race to an earlier accepted send),
+                // this retry is AlreadyAccepted, not a failure.
+                val nowExisting = try {
+                    withTimeoutOrNull(5_000L) { msgRef.get().await() }
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null } ?: try {
+                    msgRef.get(com.google.firebase.firestore.Source.CACHE).await()
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null }
+                if (nowExisting != null && nowExisting.exists() &&
+                    nowExisting.getString("senderId") == uid
+                ) {
+                    return SendOutcome.AlreadyAccepted
+                }
+                throw e
             }
             return if (acked == true) SendOutcome.Sent else SendOutcome.Queued
         } finally {
@@ -369,10 +506,44 @@ class ChatRepository(
         }
     }
 
+    /**
+     * Fill only missing/blank participantDetails fields from [supplied];
+     * an existing non-blank name/avatar/userId is never overwritten by
+     * a possibly stale caller-supplied snapshot (bug 10). Profile
+     * changes propagate via the profile-sync paths, not chat opening.
+     */
+    private fun mergedParticipantDetails(
+        existing: Any?,
+        supplied: Map<String, Map<String, String>>
+    ): Map<String, Map<String, String>> {
+        @Suppress("UNCHECKED_CAST")
+        val existingMap = (existing as? Map<String, Map<String, Any?>>)
+            ?: emptyMap()
+        val result = mutableMapOf<String, Map<String, String>>()
+        for ((memberUid, suppliedEntry) in supplied) {
+            val existingEntry = existingMap[memberUid] ?: emptyMap()
+            result[memberUid] = suppliedEntry.mapValues { (field, value) ->
+                val current = existingEntry[field]?.toString().orEmpty()
+                if (current.isNotBlank()) current else value
+            }
+        }
+        // Keep entries for anyone not in [supplied] untouched.
+        for ((memberUid, existingEntry) in existingMap) {
+            if (memberUid !in result) {
+                result[memberUid] = existingEntry.mapValues {
+                    it.value?.toString().orEmpty()
+                }
+            }
+        }
+        return result
+    }
+
     suspend fun getOrCreateChat(currentUser: User, partner: User): Result<String> {
         return try {
             val uid = requireUserId()
-            if (partner.uid.isBlank() || partner.uid == uid) {
+            if (partner.uid.isBlank() || partner.uid == uid ||
+                (currentUser.uid.isNotBlank() && currentUser.uid != uid)
+            ) {
                 return Result.failure(IllegalArgumentException("Galat user"))
             }
             val participants = listOf(uid, partner.uid).sorted()
@@ -390,15 +561,66 @@ class ChatRepository(
                     "profileImage" to partner.profileImage
                 )
             )
-            // Blocked pair cannot start a NEW chat. An existing chat
-            // still opens (history/unblock reachable); send paths
-            // enforce the block itself.
-            val existingChat = chatRef.get().await()
-            if (!existingChat.exists()) {
-                UserRepository(db, appContext).requireNotBlocked(uid, partner.uid)
+            // Bounded read with cache fallback: opening a chat must not
+            // hang offline. Timeout/exception = inconclusive, not
+            // "chat does not exist".
+            var existingChat = try {
+                withTimeoutOrNull(5_000L) { chatRef.get().await() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) { null }
+            if (existingChat == null) {
+                existingChat = try {
+                    chatRef.get(
+                        com.google.firebase.firestore.Source.CACHE
+                    ).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) { null }
             }
-            // Transaction: concurrent creators cannot overwrite each other,
-            // and an existing chat only gets fresh names/avatars.
+            if (existingChat != null && existingChat.exists()) {
+                // Existing chat opens even offline / blocked (history
+                // and unblock stay reachable; send paths enforce the
+                // block). The fill-blank details merge is best effort
+                // only — its failure never blocks opening local history.
+                try {
+                    withTimeoutOrNull(5_000L) {
+                        db.runTransaction { tx ->
+                            val doc = tx.get(chatRef)
+                            if (doc.exists()) {
+                                tx.set(
+                                    chatRef,
+                                    mapOf(
+                                        "participants" to participants,
+                                        "participantDetails" to
+                                            mergedParticipantDetails(
+                                                doc.get("participantDetails"),
+                                                participantDetails
+                                            ),
+                                        "updatedAt" to
+                                            FieldValue.serverTimestamp()
+                                    ),
+                                    SetOptions.merge()
+                                )
+                            }
+                            null
+                        }.await()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w(
+                        "ChatRepo", "Chat details merge skipped: ${e.message}"
+                    )
+                }
+                return Result.success(chatId)
+            }
+            // New chat (or existence inconclusive): a blocked pair
+            // cannot start one. Fail closed before creating.
+            UserRepository(db, appContext).requireNotBlocked(uid, partner.uid)
+            // Transaction: concurrent creators cannot overwrite each
+            // other; a doc that appeared meanwhile only gets its
+            // blank details filled, never clobbered.
             db.runTransaction { tx ->
                 val doc = tx.get(chatRef)
                 if (!doc.exists()) {
@@ -421,7 +643,10 @@ class ChatRepository(
                         chatRef,
                         mapOf(
                             "participants" to participants,
-                            "participantDetails" to participantDetails,
+                            "participantDetails" to mergedParticipantDetails(
+                                doc.get("participantDetails"),
+                                participantDetails
+                            ),
                             "updatedAt" to FieldValue.serverTimestamp()
                         ),
                         SetOptions.merge()
@@ -528,9 +753,20 @@ class ChatRepository(
 
     suspend fun clearUnreadCount(chatId: String, currentUserId: String) {
         if (chatId.isBlank() || currentUserId.isBlank()) return
+        // Only ever clear my own badge.
+        if (auth.currentUser?.uid != currentUserId) return
         try {
             db.collection("chats").document(chatId).update(
-                "unreadCount.$currentUserId", 0L
+                mapOf(
+                    "unreadCount.$currentUserId" to 0L,
+                    // Stamp WHEN the badge was cleared (additive field):
+                    // deleteMessageForEveryone compares a message's
+                    // timestamp against this to tell "still counted in
+                    // unread" from "already read with hide-seen on"
+                    // (seen stays false in that case) — bug 5.
+                    "unreadClearedAt.$currentUserId" to
+                        FieldValue.serverTimestamp()
+                )
             ).await()
         } catch (e: CancellationException) {
             throw e
@@ -541,6 +777,7 @@ class ChatRepository(
 
     suspend fun markAllIncomingSeen(chatId: String, currentUserId: String) {
         if (chatId.isBlank() || currentUserId.isBlank()) return
+        if (auth.currentUser?.uid != currentUserId) return
         // Own unread always clears while reading, even with hide-seen on;
         // only the blue ticks to the partner are suppressed.
         clearUnreadCount(chatId, currentUserId)
@@ -549,10 +786,15 @@ class ChatRepository(
             val partnerUid = chatId.split("_")
                 .firstOrNull { it != currentUserId && it.isNotBlank() }
             // Sender-filtered (two equalities, no composite index) and
-            // looped: own unseen messages no longer consume the window,
-            // and >400 partner messages all get marked. Updated docs
-            // leave the result set, so each pass makes progress.
-            repeat(10) {
+            // looped until drained: own unseen messages no longer
+            // consume the window, and there is no 4000-message cap
+            // (bug 11). Updated docs leave the result set, so every
+            // pass makes progress; the pass bound only guards against
+            // a pathological endless stream, and the next chat open
+            // continues where this left off.
+            var passes = 0
+            while (passes < 50) {
+                passes++
                 var query = db.collection("chats").document(chatId)
                     .collection("messages")
                     .whereEqualTo("seen", false)
@@ -560,26 +802,53 @@ class ChatRepository(
                     query = query.whereEqualTo("senderId", partnerUid)
                 }
                 val unreadDocs = query.limit(400).get().await()
-                if (unreadDocs.isEmpty) return
-                val batch = db.batch()
-                var count = 0
-                for (doc in unreadDocs.documents) {
-                    if (doc.getString("senderId") != currentUserId) {
-                        val upd = mutableMapOf<String, Any>(
-                            "seen" to true, "delivered" to true
+                if (unreadDocs.isEmpty) break
+                val targets = unreadDocs.documents.filter {
+                    it.getString("senderId") != currentUserId
+                }
+                if (targets.isEmpty()) break
+                fun seenUpdate(
+                    doc: com.google.firebase.firestore.DocumentSnapshot
+                ): Map<String, Any> {
+                    val upd = mutableMapOf<String, Any>(
+                        "seen" to true, "delivered" to true
+                    )
+                    if (doc.getBoolean("vanish") == true) {
+                        upd["expiresAt"] = com.google.firebase.Timestamp(
+                            java.util.Date(System.currentTimeMillis() + 30000L)
                         )
-                        if (doc.getBoolean("vanish") == true) {
-                            upd["expiresAt"] = com.google.firebase.Timestamp(
-                                java.util.Date(System.currentTimeMillis() + 30000L)
+                    }
+                    return upd
+                }
+                var progressed = 0
+                try {
+                    val batch = db.batch()
+                    targets.forEach { batch.update(it.reference, seenUpdate(it)) }
+                    batch.commit().await()
+                    progressed = targets.size
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // One poison doc (deleted between query and commit,
+                    // rules-rejected, ...) must not fail the whole
+                    // batch forever: retry per-doc and skip failures.
+                    for (doc in targets) {
+                        try {
+                            doc.reference.update(seenUpdate(doc)).await()
+                            progressed++
+                        } catch (e2: CancellationException) {
+                            throw e2
+                        } catch (e2: Exception) {
+                            android.util.Log.w(
+                                "ChatRepo",
+                                "Seen mark skipped for ${doc.id}: ${e2.message}"
                             )
                         }
-                        batch.update(doc.reference, upd)
-                        count++
                     }
                 }
-                if (count == 0) return
-                batch.commit().await()
-                if (unreadDocs.size() < 400) return
+                // No progress = same docs would be re-queried forever.
+                if (progressed == 0) break
+                if (unreadDocs.size() < 400) break
             }
         } catch (e: CancellationException) {
             throw e
@@ -659,7 +928,10 @@ class ChatRepository(
                 "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
-                "unreadCount.$uid" to 0L
+                "unreadCount.$uid" to 0L,
+                // Sending also clears my badge + typing (bugs 5/8).
+                "unreadClearedAt.$uid" to FieldValue.serverTimestamp(),
+                "typing.$uid" to FieldValue.delete()
             )
             if (!receiverId.isNullOrEmpty()) {
                 updatePayload["unreadCount.$receiverId"] = FieldValue.increment(1)
@@ -784,7 +1056,10 @@ class ChatRepository(
                 "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
-                "unreadCount.$uid" to 0L
+                "unreadCount.$uid" to 0L,
+                // Sending also clears my badge + typing (bugs 5/8).
+                "unreadClearedAt.$uid" to FieldValue.serverTimestamp(),
+                "typing.$uid" to FieldValue.delete()
             )
             if (!receiverId.isNullOrEmpty()) {
                 imgUpdatePayload["unreadCount.$receiverId"] = FieldValue.increment(1)
@@ -931,7 +1206,10 @@ class ChatRepository(
                 "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
-                "unreadCount.$uid" to 0L
+                "unreadCount.$uid" to 0L,
+                // Sending also clears my badge + typing (bugs 5/8).
+                "unreadClearedAt.$uid" to FieldValue.serverTimestamp(),
+                "typing.$uid" to FieldValue.delete()
             )
             if (!receiverId.isNullOrEmpty()) {
                 mediaUpdatePayload["unreadCount.$receiverId"] = FieldValue.increment(1)
@@ -1033,13 +1311,52 @@ class ChatRepository(
         }
     }
 
-    private suspend fun requireChatMember(chatId: String, uid: String) {
+    private suspend fun requireChatMember(
+        chatId: String, uid: String
+    ): com.google.firebase.firestore.DocumentSnapshot {
         val doc = db.collection("chats").document(chatId).get().await()
         @Suppress("UNCHECKED_CAST")
         val participants = (doc.get("participants") as? List<String>) ?: emptyList()
         if (participants.isNotEmpty() && uid !in participants) {
             throw IllegalStateException("Tum is chat ke member nahi ho")
         }
+        return doc
+    }
+
+    /**
+     * Apply a chat flag change plus its partner-visible system notice
+     * as one honest unit (bug 7): if the notice fails (e.g. blocked
+     * pair), the flag is reverted and failure is returned — a timer /
+     * vanish change is never silent and never falsely "success".
+     */
+    private suspend fun setChatFlagWithNotice(
+        chatId: String,
+        field: String,
+        newValue: Any,
+        previousValue: Any,
+        notice: String
+    ): Result<Unit> {
+        if (newValue == previousValue) return Result.success(Unit)
+        val chatRef = db.collection("chats").document(chatId)
+        chatRef.update(field, newValue).await()
+        val noticeResult = sendSystemMessage(chatId, notice)
+        if (noticeResult.isFailure) {
+            try {
+                chatRef.update(field, previousValue).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w(
+                    "ChatRepo",
+                    "Flag revert after failed notice also failed: ${e.message}"
+                )
+            }
+            return Result.failure(
+                noticeResult.exceptionOrNull()
+                    ?: IllegalStateException("Notice nahi gaya, change wapas liya gaya")
+            )
+        }
+        return Result.success(Unit)
     }
 
     suspend fun setDisappearing(chatId: String, seconds: Long): Result<Unit> {
@@ -1048,16 +1365,15 @@ class ChatRepository(
             if (chatId.isBlank() || seconds < 0 || seconds > 90L * 24 * 3600) {
                 return Result.failure(IllegalArgumentException("Galat time"))
             }
-            requireChatMember(chatId, uid)
-            db.collection("chats").document(chatId)
-                .update("disappearingSeconds", seconds).await()
-            // Partner-visible notice: timer changes are never silent.
-            sendSystemMessage(
-                chatId,
-                if (seconds > 0) "Disappearing messages on kiye gaye"
+            val doc = requireChatMember(chatId, uid)
+            setChatFlagWithNotice(
+                chatId = chatId,
+                field = "disappearingSeconds",
+                newValue = seconds,
+                previousValue = doc.getLong("disappearingSeconds") ?: 0L,
+                notice = if (seconds > 0) "Disappearing messages on kiye gaye"
                 else "Disappearing messages off kiye gaye"
             )
-            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1201,10 +1517,48 @@ class ChatRepository(
             val chatRef = db.collection("chats").document(chatId)
             // Transactions cannot read queries (see editMessage):
             // latest-check + updatedAt guard instead.
-            val previewStamp = chatRef.get().await().getTimestamp("updatedAt")
+            val chatBefore = chatRef.get().await()
+            val previewStamp = chatBefore.getTimestamp("updatedAt")
             val isLatestMessage = chatRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
                 .get().await().documents.firstOrNull()?.id == messageId
+            val partnerUid = chatId.split("_")
+                .firstOrNull { it != uid && it.isNotBlank() }
+            // Bug 5: seen=false does NOT prove the message still counts
+            // in the partner's unread — with hide-seen on, they read it
+            // (badge cleared) while seen stays false, and decrementing
+            // then eats a NEWER message's badge. The unreadClearedAt
+            // stamp (written by clearUnreadCount and by every send)
+            // separates the two. Legacy chats without a stamp: only
+            // decrement when the badge exactly equals the number of
+            // my unseen, non-deleted messages, i.e. nothing was ever
+            // cleared unseen; otherwise leave the badge alone (it
+            // clears on the partner's next chat open).
+            @Suppress("UNCHECKED_CAST")
+            val clearedBefore = partnerUid?.let { puid ->
+                (chatBefore.get("unreadClearedAt")
+                    as? Map<String, com.google.firebase.Timestamp>)?.get(puid)
+            }
+            var legacyDecrementAllowed = false
+            if (partnerUid != null && clearedBefore == null) {
+                @Suppress("UNCHECKED_CAST")
+                val unreadBefore = ((chatBefore.get("unreadCount")
+                    as? Map<String, Long>)?.get(partnerUid)) ?: 0L
+                if (unreadBefore > 0L) {
+                    legacyDecrementAllowed = try {
+                        val unseenMine = chatRef.collection("messages")
+                            .whereEqualTo("senderId", uid)
+                            .whereEqualTo("seen", false)
+                            .limit(401).get().await()
+                        unseenMine.size() < 401 &&
+                            unseenMine.documents.count {
+                                it.getBoolean("deleted") != true
+                            }.toLong() == unreadBefore
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) { false }
+                }
+            }
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid) {
@@ -1230,19 +1584,35 @@ class ChatRepository(
                     chatUpdates["lastMessage"] = "Message deleted"
                     chatUpdates["updatedAt"] = FieldValue.serverTimestamp()
                 }
-                // Deleting an unseen message must not leave a phantom
-                // unread badge on the partner.
-                val partnerUid = chatId.split("_")
-                    .firstOrNull { it != uid && it.isNotBlank() }
+                // Deleting a still-counted unseen message must not
+                // leave a phantom badge — but never decrement for a
+                // message the partner already read with hide-seen on
+                // (bug 5, see legacyDecrementAllowed above), nor twice
+                // for an already-deleted message.
                 if (partnerUid != null && doc.getBoolean("seen") != true &&
-                    doc.getBoolean("system") != true
+                    doc.getBoolean("system") != true &&
+                    doc.getBoolean("deleted") != true
                 ) {
                     @Suppress("UNCHECKED_CAST")
-                    val unread = (chatDoc.get("unreadCount") as? Map<String, Long>)
-                        ?: emptyMap()
-                    val current = unread[partnerUid] ?: 0L
-                    if (current > 0L) {
-                        chatUpdates["unreadCount.$partnerUid"] = current - 1
+                    val clearedAt = partnerUid?.let { puid ->
+                        (chatDoc.get("unreadClearedAt")
+                            as? Map<String, com.google.firebase.Timestamp>)
+                            ?.get(puid)
+                    }
+                    val msgTs = doc.getTimestamp("timestamp")
+                    val stillCounted = if (clearedAt != null) {
+                        msgTs != null && msgTs > clearedAt
+                    } else {
+                        legacyDecrementAllowed
+                    }
+                    if (stillCounted) {
+                        @Suppress("UNCHECKED_CAST")
+                        val unread = (chatDoc.get("unreadCount")
+                            as? Map<String, Long>) ?: emptyMap()
+                        val current = unread[partnerUid] ?: 0L
+                        if (current > 0L) {
+                            chatUpdates["unreadCount.$partnerUid"] = current - 1
+                        }
                     }
                 }
                 if (chatUpdates.isNotEmpty()) tx.update(chatRef, chatUpdates)
@@ -1341,17 +1711,22 @@ class ChatRepository(
         if (chatId.isBlank()) return
         var deletedAny = false
         try {
-            repeat(5) {
+            // while+break, never return: the preview refresh below
+            // must run in the normal (<2000 expired) case too, or the
+            // vanished plaintext stays as the chat-list preview (bug 3).
+            var passes = 0
+            while (passes < 5) {
+                passes++
                 val now = com.google.firebase.Timestamp.now()
                 val expired = db.collection("chats").document(chatId)
                     .collection("messages")
                     .whereLessThan("expiresAt", now).limit(400).get().await()
-                if (expired.isEmpty) return
+                if (expired.isEmpty) break
                 val batch = db.batch()
                 expired.documents.forEach { batch.delete(it.reference) }
                 batch.commit().await()
                 deletedAny = true
-                if (expired.size() < 400) return
+                if (expired.size() < 400) break
             }
         } catch (e: CancellationException) {
             throw e
@@ -1389,6 +1764,18 @@ class ChatRepository(
             )
         }
         val mediaUrl = message.fileUrl.ifBlank { message.imageUrl }
+        // A media message whose attachment URL is missing must fail
+        // loudly, never forward as caption-only text silently
+        // dropping the attachment (bug 13).
+        if (message.messageType !in setOf("text", "system", "") &&
+            mediaUrl.isBlank()
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    "Attachment nahi mila, ye message forward nahi hoga"
+                )
+            )
+        }
         return if (message.messageType != "text" && mediaUrl.isNotBlank()) {
             sendMediaMessageWithOutcome(
                 chatId = targetChatId,
@@ -1419,13 +1806,15 @@ class ChatRepository(
             if (chatId.isBlank()) {
                 return Result.failure(IllegalArgumentException("Chat nahi mili"))
             }
-            requireChatMember(chatId, uid)
-            db.collection("chats").document(chatId).update("vanishMode", on).await()
-            sendSystemMessage(
-                chatId,
-                if (on) "Vanish mode on kiya gaya" else "Vanish mode off kiya gaya"
+            val doc = requireChatMember(chatId, uid)
+            setChatFlagWithNotice(
+                chatId = chatId,
+                field = "vanishMode",
+                newValue = on,
+                previousValue = doc.getBoolean("vanishMode") ?: false,
+                notice = if (on) "Vanish mode on kiya gaya"
+                else "Vanish mode off kiya gaya"
             )
-            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1532,23 +1921,105 @@ class ChatRepository(
         }
     }
 
-    /** Typing heartbeat for direct chat (UI: call debounced, clear on send). */
+    /**
+     * Typing heartbeat for direct chat (bug 8 repo side).
+     * UI contract: call `setTyping(chatId, true)` debounced while the
+     * composer has text (a heartbeat every ~3 s keeps it alive; the
+     * reader expires it after [TYPING_FRESH_MS]), and
+     * `setTyping(chatId, false)` on send / composer clear / leaving
+     * the chat. Sending a message also clears typing server-side.
+     * Membership is checked before writing `typing.$uid`: the direct
+     * chat id itself names both participants, and legacy-shaped ids
+     * fall back to a (5-minute-cached) participants read.
+     */
     suspend fun setTyping(chatId: String, typing: Boolean): Result<Unit> {
         return try {
             val uid = requireUserId()
             if (chatId.isBlank()) {
                 return Result.failure(IllegalArgumentException("Chat nahi mili"))
             }
+            if (uid !in chatId.split("_")) {
+                val cacheKey = "$uid|$chatId"
+                val verifiedAt = typingMemberVerifiedAt[cacheKey] ?: 0L
+                if (System.currentTimeMillis() - verifiedAt > 300_000L) {
+                    requireChatMember(chatId, uid)
+                    typingMemberVerifiedAt[cacheKey] =
+                        System.currentTimeMillis()
+                }
+            }
+            // Dedupe heartbeats: same state written <2 s ago is fresh
+            // enough for the reader's expiry window.
+            val writeKey = "$uid|$chatId"
+            val lastWrite = typingLastWrite[writeKey]
+            if (lastWrite != null && lastWrite.first == typing &&
+                System.currentTimeMillis() - lastWrite.second < 2_000L
+            ) {
+                return Result.success(Unit)
+            }
             db.collection("chats").document(chatId).update(
                 "typing.$uid",
                 if (typing) System.currentTimeMillis() else FieldValue.delete()
             ).await()
+            typingLastWrite[writeKey] = typing to System.currentTimeMillis()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Live fresh typing entries for a chat: uid -> heartbeat epoch ms,
+     * containing only entries younger than [TYPING_FRESH_MS] (stale
+     * entries from a killed app expire here even though no further
+     * doc change arrives — a 2 s ticker re-evaluates freshness).
+     * Values are sender-device epoch ms, as written by [setTyping];
+     * legacy/server Timestamp values are also understood. Never
+     * errors: listener failures emit the last value and resubscribe.
+     */
+    fun observeTyping(chatId: String): Flow<Map<String, Long>> {
+        if (chatId.isBlank()) return flowOf(emptyMap())
+        val ticker = flow {
+            while (true) {
+                emit(System.currentTimeMillis())
+                delay(2_000L)
+            }
+        }
+        return combine(
+            db.collection("chats").document(chatId).snapshots(),
+            ticker
+        ) { snapshot, nowMs ->
+            @Suppress("UNCHECKED_CAST")
+            val raw = (snapshot.get("typing") as? Map<String, Any?>)
+                ?: emptyMap()
+            raw.mapNotNull { (memberUid, value) ->
+                val tsMs = when (value) {
+                    is Number -> value.toLong()
+                    is com.google.firebase.Timestamp ->
+                        value.toDate().time
+                    else -> null
+                } ?: return@mapNotNull null
+                // Fresh, and not implausibly far in the future
+                // (sender clock skew must not pin the indicator on).
+                if ((nowMs - tsMs) in (-5_000L until TYPING_FRESH_MS)) {
+                    memberUid to tsMs
+                } else null
+            }.toMap()
+        }.distinctUntilChanged()
+            .retryListenerErrors("chats/$chatId/typing", emptyMap())
+    }
+
+    /**
+     * True while the PARTNER is typing in this direct chat — the one
+     * flow the chat header / chat list UI needs (bug 8). My own
+     * heartbeat never counts.
+     */
+    fun observePartnerTyping(chatId: String): Flow<Boolean> {
+        val partnerUid = partnerUidOf(chatId) ?: return flowOf(false)
+        return observeTyping(chatId)
+            .map { partnerUid in it }
+            .distinctUntilChanged()
     }
 
     suspend fun sendStickerMessage(
@@ -1593,7 +2064,10 @@ class ChatRepository(
                 "lastMessage" to "🎭 Sticker", "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
-                "unreadCount.$uid" to 0L
+                "unreadCount.$uid" to 0L,
+                // Sending also clears my badge + typing (bugs 5/8).
+                "unreadClearedAt.$uid" to FieldValue.serverTimestamp(),
+                "typing.$uid" to FieldValue.delete()
             )
             if (!receiverId.isNullOrEmpty()) {
                 upd["unreadCount.$receiverId"] = FieldValue.increment(1)
@@ -1717,33 +2191,66 @@ class ChatRepository(
         )
     }
 
+    /**
+     * Post a status. Success means sent OR safely queued offline;
+     * use [postStatusWithOutcome] to distinguish (bug 12) — a write
+     * the server has not acked in 15 s is [SendOutcome.Queued],
+     * never silently "lag gaya", and a rejected write is failure.
+     */
     suspend fun postStatus(
         user: User, text: String, bgColor: Long, imageUrl: String = "",
         clientMessageId: String = ""
-    ): Result<Unit> {
+    ): Result<Unit> =
+        postStatusWithOutcome(user, text, bgColor, imageUrl, clientMessageId)
+            .map { }
+
+    suspend fun postStatusWithOutcome(
+        user: User, text: String, bgColor: Long, imageUrl: String = "",
+        clientMessageId: String = ""
+    ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
+            // Identity must be the signed-in user: a stale/forged User
+            // object must not post under someone else's name/avatar.
+            if (user.uid != uid) {
+                return Result.failure(
+                    IllegalArgumentException("Galat user, dobara login karo")
+                )
+            }
             if (text.isBlank() && imageUrl.isBlank()) {
                 return Result.failure(IllegalArgumentException("Status khaali hai"))
             }
             val statusId = validatedClientMessageId(clientMessageId)
                 ?: return Result.failure(IllegalArgumentException("Galat status id"))
-            val existingStatus = try {
-                withTimeoutOrNull(5_000L) {
-                    db.collection("statuses").document(statusId).get().await()
-                }
+            val statusRef = db.collection("statuses").document(statusId)
+            // Idempotency pre-check; timeout is inconclusive exactly
+            // like an exception, so fall back to cache (bug 4).
+            var existingStatus = try {
+                withTimeoutOrNull(5_000L) { statusRef.get().await() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) { null }
+            if (existingStatus == null) {
+                existingStatus = try {
+                    statusRef.get(
+                        com.google.firebase.firestore.Source.CACHE
+                    ).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) { null }
+            }
             if (existingStatus != null && existingStatus.exists()) {
                 if (existingStatus.getString("uid") != uid) {
                     return Result.failure(
                         IllegalStateException("Status id pehle se istemal me hai")
                     )
                 }
-                return Result.success(Unit)
+                return Result.success(SendOutcome.AlreadyAccepted)
             }
-            val statusWrite = db.collection("statuses").document(statusId).set(
+            // create(), never set(): a retry whose pre-check was
+            // inconclusive cannot overwrite the accepted status or
+            // reset its seenBy; the write fails instead.
+            val statusWrite = statusRef.create(
                 mapOf(
                     "statusId" to statusId, "clientMessageId" to statusId, "uid" to uid,
                     "userName" to user.fullName, "userAvatar" to user.profileImage,
@@ -1756,8 +2263,37 @@ class ChatRepository(
                     "seenBy" to listOf(uid)
                 )
             )
-            withTimeoutOrNull(15_000L) { statusWrite.await() }
-            Result.success(Unit)
+            val acked = try {
+                withTimeoutOrNull(15_000L) {
+                    statusWrite.await()
+                    true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Rejected: if our status is in fact there (create
+                // lost to an earlier accepted post), it is accepted.
+                val nowExisting = try {
+                    withTimeoutOrNull(5_000L) { statusRef.get().await() }
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null } ?: try {
+                    statusRef.get(
+                        com.google.firebase.firestore.Source.CACHE
+                    ).await()
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null }
+                if (nowExisting != null && nowExisting.exists() &&
+                    nowExisting.getString("uid") == uid
+                ) {
+                    return Result.success(SendOutcome.AlreadyAccepted)
+                }
+                throw e
+            }
+            Result.success(
+                if (acked == true) SendOutcome.Sent else SendOutcome.Queued
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
