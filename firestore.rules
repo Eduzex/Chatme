@@ -407,10 +407,19 @@ service cloud.firestore {
         && friendshipId == request.resource.data.uid + '_'
             + request.resource.data.friendUid
         && (
-          (existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
+          // The request must BECOME accepted in this same batch:
+          // before != accepted (or absent), after == accepted. An old
+          // accepted request left over after remove-friend therefore
+          // cannot recreate friendship docs on its own; remove/re-add
+          // still works via a fresh pending -> accepted transition.
+          ((!(exists(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
+              || get(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') != 'accepted')
+            && existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
             && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') == 'accepted')
           ||
-          (existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
+          ((!(exists(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
+              || get(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') != 'accepted')
+            && existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
             && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') == 'accepted')
         );
 
