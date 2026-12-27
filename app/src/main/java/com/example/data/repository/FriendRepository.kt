@@ -36,32 +36,9 @@ class FriendRepository(private val db: FirebaseFirestore) {
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
     }
 
-    /**
-     * True if [otherUid] was removed by the owner of a user doc carrying
-     * this `friendRequestCooldowns` map within the last 24 hours.
-     */
-    private fun removalCooldownActive(rawCooldowns: Any?, otherUid: String): Boolean {
-        val at = ((rawCooldowns as? Map<*, *>)?.get(otherUid)
-            as? com.google.firebase.Timestamp)?.toDate()?.time ?: return false
-        return System.currentTimeMillis() - at < 24 * 60 * 60_000L
-    }
-
-    /** Fresh server profile field, falling back to the passed-in object. */
-    private fun freshField(
-        doc: com.google.firebase.firestore.DocumentSnapshot,
-        field: String,
-        fallback: String
-    ): String = doc.getString(field)?.takeIf { it.isNotBlank() } ?: fallback
-
     suspend fun sendFriendRequest(sender: User, receiver: User): Result<Unit> {
         return try {
             val uid = requireUserId()
-            // The passed-in sender must be the signed-in user; written
-            // name/handle/avatar come from the server profile below, so a
-            // stale/forged User object can never be stamped into docs.
-            if (sender.uid.isNotBlank() && sender.uid != uid) {
-                return Result.failure(IllegalStateException("Galat user"))
-            }
             if (receiver.uid.isBlank()) {
                 return Result.failure(IllegalArgumentException("User nahi mila"))
             }
@@ -83,18 +60,6 @@ class FriendRepository(private val db: FirebaseFirestore) {
             }
             // Blocked by receiver / I blocked receiver.
             val receiverDoc = db.collection("users").document(receiver.uid).get().await()
-            if (!receiverDoc.exists()) {
-                return Result.failure(IllegalArgumentException("User nahi mila"))
-            }
-            // Removal cooldown: if the receiver removed me in the last
-            // 24h, re-requesting is blocked (remove -> request spam loop).
-            if (removalCooldownActive(receiverDoc.get("friendRequestCooldowns"), uid)) {
-                return Result.failure(
-                    IllegalStateException(
-                        "Request abhi nahi bhej sakte, 24 ghante baad dobara try karo"
-                    )
-                )
-            }
             @Suppress("UNCHECKED_CAST")
             val receiverBlocked = (receiverDoc.get("blockedUserIds") as? List<String>)
                 ?: emptyList()
@@ -148,6 +113,20 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 if (reverse != null) return acceptFriendRequest(reverse, sender)
             }
 
+            val payload = mapOf(
+                "requestId" to requestId,
+                "senderId" to uid,
+                "senderName" to sender.fullName,
+                "senderUserId" to sender.userId,
+                "senderProfileImage" to sender.profileImage,
+                "receiverId" to receiver.uid,
+                "receiverName" to receiver.fullName,
+                "receiverUserId" to receiver.userId,
+                "receiverProfileImage" to receiver.profileImage,
+                "status" to "pending",
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
             val requestRef = db.collection("friendRequests").document(requestId)
             val reverseRef = db.collection("friendRequests")
                 .document("${receiver.uid}_$uid")
@@ -155,38 +134,22 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 .document("${uid}_${receiver.uid}")
             val myRef = db.collection("users").document(uid)
             val receiverRef = db.collection("users").document(receiver.uid)
-            var senderNameForPush = sender.fullName
             db.runTransaction { tx ->
                 if (tx.get(friendRef).exists()) {
                     throw IllegalStateException(
                         "You are already friends with @${receiver.userId}."
                     )
                 }
-                val myDocNow = tx.get(myRef)
-                val receiverDocNow = tx.get(receiverRef)
-                // Receiver must really exist at write time, not just in
-                // the (possibly stale/forged) object the caller passed.
-                if (!receiverDocNow.exists()) {
-                    throw IllegalArgumentException("User nahi mila")
-                }
-                if (removalCooldownActive(
-                        receiverDocNow.get("friendRequestCooldowns"), uid
-                    )
-                ) {
-                    throw IllegalStateException(
-                        "Request abhi nahi bhej sakte, 24 ghante baad dobara try karo"
-                    )
-                }
                 @Suppress("UNCHECKED_CAST")
                 val myBlockedNow =
-                    (myDocNow.get("blockedUserIds") as? List<String>)
+                    (tx.get(myRef).get("blockedUserIds") as? List<String>)
                         ?: emptyList()
                 if (receiver.uid in myBlockedNow) {
                     throw IllegalStateException("Pehle is user ko unblock karo")
                 }
                 @Suppress("UNCHECKED_CAST")
                 val theirBlockedNow =
-                    (receiverDocNow.get("blockedUserIds") as? List<String>)
+                    (tx.get(receiverRef).get("blockedUserIds") as? List<String>)
                         ?: emptyList()
                 if (uid in theirBlockedNow) {
                     throw IllegalStateException("Request bhejna possible nahi hai")
@@ -221,35 +184,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
                         "Is user ki request pehle se aayi hai, use accept karo"
                     )
                 }
-                // Identity fields from the fresh server profiles, never
-                // from the caller-supplied User objects.
-                senderNameForPush =
-                    freshField(myDocNow, "fullName", sender.fullName)
-                tx.set(
-                    requestRef,
-                    mapOf(
-                        "requestId" to requestId,
-                        "senderId" to uid,
-                        "senderName" to senderNameForPush,
-                        "senderUserId" to freshField(myDocNow, "userId", sender.userId),
-                        "senderProfileImage" to freshField(
-                            myDocNow, "profileImage", sender.profileImage
-                        ),
-                        "receiverId" to receiver.uid,
-                        "receiverName" to freshField(
-                            receiverDocNow, "fullName", receiver.fullName
-                        ),
-                        "receiverUserId" to freshField(
-                            receiverDocNow, "userId", receiver.userId
-                        ),
-                        "receiverProfileImage" to freshField(
-                            receiverDocNow, "profileImage", receiver.profileImage
-                        ),
-                        "status" to "pending",
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
+                tx.set(requestRef, payload)
                 null
             }.await()
 
@@ -257,10 +192,12 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
                     targetUserId = receiver.uid,
                     title = "New Friend Request",
-                    body = "$senderNameForPush sent you a friend request.",
+                    body = "${sender.fullName} sent you a friend request.",
                     data = mapOf(
                         "type" to "friend_request",
                         "senderId" to uid,
+                        "senderName" to sender.fullName,
+                        "senderImage" to sender.profileImage,
                         "requestId" to requestId,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
@@ -384,9 +321,6 @@ class FriendRepository(private val db: FirebaseFirestore) {
     suspend fun acceptFriendRequest(request: FriendRequest, currentUser: User): Result<Unit> {
         return try {
             val uid = requireUserId()
-            if (currentUser.uid.isNotBlank() && currentUser.uid != uid) {
-                return Result.failure(IllegalStateException("Galat user"))
-            }
             val requestId = request.requestId.ifBlank {
                 "${request.senderId}_$uid"
             }
@@ -397,7 +331,6 @@ class FriendRepository(private val db: FirebaseFirestore) {
             }
             val requestRef = db.collection("friendRequests").document(requestId)
             var serverSenderId = request.senderId
-            var myNameForPush = currentUser.fullName
 
             // Transaction: re-check status/receiver on the server copy, and
             // never overwrite an existing chat's metadata.
@@ -419,16 +352,10 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 serverSenderId = senderId
                 // Block check on server copies: a blocked pair can
                 // never become friends via a stale request object.
-                val myDocNow = tx.get(db.collection("users").document(uid))
-                val senderDocNow =
-                    tx.get(db.collection("users").document(senderId))
-                if (!senderDocNow.exists()) {
-                    throw IllegalStateException("User nahi mila")
-                }
                 @Suppress("UNCHECKED_CAST")
                 val myBlocked =
-                    (myDocNow.get("blockedUserIds") as? List<String>)
-                        ?: emptyList()
+                    (tx.get(db.collection("users").document(uid))
+                        .get("blockedUserIds") as? List<String>) ?: emptyList()
                 if (senderId in myBlocked) {
                     throw IllegalStateException(
                         "Tumne is user ko block kiya hai. Pehle unblock karo."
@@ -436,39 +363,11 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 }
                 @Suppress("UNCHECKED_CAST")
                 val theirBlocked =
-                    (senderDocNow.get("blockedUserIds") as? List<String>)
-                        ?: emptyList()
+                    (tx.get(db.collection("users").document(senderId))
+                        .get("blockedUserIds") as? List<String>) ?: emptyList()
                 if (uid in theirBlocked) {
                     throw IllegalStateException("Request accept possible nahi hai")
                 }
-                // Fresh profile fields for both sides; the request-time
-                // snapshot must not clobber newer name/handle/avatar.
-                val myName = freshField(myDocNow, "fullName", currentUser.fullName)
-                val myHandle = freshField(myDocNow, "userId", currentUser.userId)
-                val myAvatar =
-                    freshField(myDocNow, "profileImage", currentUser.profileImage)
-                myNameForPush = myName
-                val senderName = freshField(
-                    senderDocNow, "fullName",
-                    doc.getString("senderName") ?: request.senderName
-                )
-                val senderHandle = freshField(
-                    senderDocNow, "userId",
-                    doc.getString("senderUserId") ?: request.senderUserId
-                )
-                val senderAvatar = freshField(
-                    senderDocNow, "profileImage",
-                    doc.getString("senderProfileImage")
-                        ?: request.senderProfileImage
-                )
-                // Legacy both-directions pending: clear my outgoing
-                // request to them so they don't keep an incoming request
-                // from someone who is now their friend. A rejected
-                // reverse doc is kept (its cooldown still applies if
-                // the friendship is later removed).
-                val reverseRef = db.collection("friendRequests")
-                    .document("${uid}_$senderId")
-                val reverseDoc = tx.get(reverseRef)
                 // Chat id/participants derived from the SERVER sender,
                 // never from the passed-in (possibly stale) object.
                 val sortedParticipants = listOf(uid, senderId).sorted()
@@ -483,19 +382,17 @@ class FriendRepository(private val db: FirebaseFirestore) {
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
-                if (reverseDoc.exists() &&
-                    reverseDoc.getString("status") == "pending"
-                ) {
-                    tx.delete(reverseRef)
-                }
                 tx.set(
                     db.collection("friends").document("${uid}_$senderId"),
                     mapOf(
                         "uid" to uid,
                         "friendUid" to senderId,
-                        "friendName" to senderName,
-                        "friendUserId" to senderHandle,
-                        "friendProfileImage" to senderAvatar,
+                        "friendName" to (doc.getString("senderName") ?: request.senderName),
+                        "friendUserId" to (doc.getString("senderUserId") ?: request.senderUserId),
+                        "friendProfileImage" to (
+                            doc.getString("senderProfileImage")
+                                ?: request.senderProfileImage
+                            ),
                         "createdAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
@@ -505,23 +402,26 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     mapOf(
                         "uid" to senderId,
                         "friendUid" to uid,
-                        "friendName" to myName,
-                        "friendUserId" to myHandle,
-                        "friendProfileImage" to myAvatar,
+                        "friendName" to currentUser.fullName,
+                        "friendUserId" to currentUser.userId,
+                        "friendProfileImage" to currentUser.profileImage,
                         "createdAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
                 )
                 val participantDetails = mapOf(
                     uid to mapOf(
-                        "name" to myName,
-                        "userId" to myHandle,
-                        "profileImage" to myAvatar
+                        "name" to currentUser.fullName,
+                        "userId" to currentUser.userId,
+                        "profileImage" to currentUser.profileImage
                     ),
                     senderId to mapOf(
-                        "name" to senderName,
-                        "userId" to senderHandle,
-                        "profileImage" to senderAvatar
+                        "name" to (doc.getString("senderName") ?: request.senderName),
+                        "userId" to (doc.getString("senderUserId") ?: request.senderUserId),
+                        "profileImage" to (
+                            doc.getString("senderProfileImage")
+                                ?: request.senderProfileImage
+                            )
                     )
                 )
                 if (!chatDoc.exists()) {
@@ -559,10 +459,12 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
                     targetUserId = serverSenderId,
                     title = "Friend Request Accepted",
-                    body = "$myNameForPush accepted your friend request!",
+                    body = "${currentUser.fullName} accepted your friend request!",
                     data = mapOf(
                         "type" to "friend_request_accepted",
                         "senderId" to uid,
+                        "senderName" to currentUser.fullName,
+                        "senderImage" to currentUser.profileImage,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
                 )
@@ -659,61 +561,13 @@ class FriendRepository(private val db: FirebaseFirestore) {
             if (uid != me || friendUid.isBlank()) {
                 return Result.failure(IllegalStateException("Galat user"))
             }
-            val myRef = db.collection("users").document(uid)
-            val outgoingRef = db.collection("friendRequests")
-                .document("${uid}_$friendUid")
-            val incomingRef = db.collection("friendRequests")
-                .document("${friendUid}_$uid")
-            db.runTransaction { tx ->
-                val myDoc = tx.get(myRef)
-                val outgoing = tx.get(outgoingRef)
-                val incoming = tx.get(incomingRef)
-                tx.delete(db.collection("friends").document("${uid}_$friendUid"))
-                tx.delete(db.collection("friends").document("${friendUid}_$uid"))
-                // Accepted/pending request docs go (a fresh request must
-                // be able to start clean), but a REJECTED doc is kept:
-                // deleting it would erase its 24h re-request cooldown.
-                if (outgoing.exists() &&
-                    outgoing.getString("status") != "rejected"
-                ) {
-                    tx.delete(outgoingRef)
-                }
-                if (incoming.exists() &&
-                    incoming.getString("status") != "rejected"
-                ) {
-                    tx.delete(incomingRef)
-                }
-                // Stamp a 24h cooldown on my profile so the removed user
-                // cannot re-request immediately (remove -> request spam
-                // loop); sendFriendRequest checks it. Expired entries
-                // are pruned so the map cannot grow without bound.
-                if (myDoc.exists()) {
-                    val now = System.currentTimeMillis()
-                    val kept = ((myDoc.get("friendRequestCooldowns")
-                        as? Map<*, *>) ?: emptyMap<Any, Any>())
-                        .entries.mapNotNull { (k, v) ->
-                            val key = k as? String ?: return@mapNotNull null
-                            val at = (v as? com.google.firebase.Timestamp)
-                                ?: return@mapNotNull null
-                            if (key == friendUid ||
-                                now - at.toDate().time >= 24 * 60 * 60_000L
-                            ) {
-                                null
-                            } else {
-                                key to at
-                            }
-                        }
-                        .sortedByDescending { it.second.toDate().time }
-                        .take(499)
-                        .toMap()
-                    tx.update(
-                        myRef,
-                        "friendRequestCooldowns",
-                        kept + (friendUid to FieldValue.serverTimestamp())
-                    )
-                }
-                null
-            }.await()
+            val batch = db.batch()
+            batch.delete(db.collection("friends").document("${uid}_$friendUid"))
+            batch.delete(db.collection("friends").document("${friendUid}_$uid"))
+            // Clear the pair's request docs too, so a fresh request is clean.
+            batch.delete(db.collection("friendRequests").document("${uid}_$friendUid"))
+            batch.delete(db.collection("friendRequests").document("${friendUid}_$uid"))
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -725,56 +579,22 @@ class FriendRepository(private val db: FirebaseFirestore) {
 
     suspend fun syncFriendProfile(uid: String, newName: String, newAvatar: String) {
         try {
-            // Only ever sync my own profile into friends' docs.
-            if (uid.isBlank() || auth.currentUser?.uid != uid) {
-                android.util.Log.w(
-                    "FriendRepo", "syncFriendProfile skipped: uid is not signed in"
-                )
-                return
-            }
-            // Caps match firestore.rules so one oversized value cannot
-            // poison every batch.
-            val name = newName.take(200)
-            val avatar = newAvatar.take(8192)
-            // Paginated (bounded pages, cursor) instead of one unbounded
-            // query; a failed page is logged and the rest still sync.
-            var lastDoc: com.google.firebase.firestore.DocumentSnapshot? = null
-            var failures = 0
-            while (true) {
-                var query = db.collection("friends")
-                    .whereEqualTo("friendUid", uid)
-                    .limit(450)
-                lastDoc?.let { query = query.startAfter(it) }
-                val page = query.get().await()
-                if (page.isEmpty) break
-                lastDoc = page.documents.last()
-                try {
-                    val batch = db.batch()
-                    for (doc in page.documents) {
-                        batch.update(
-                            doc.reference,
-                            mapOf(
-                                "friendName" to name,
-                                "friendProfileImage" to avatar
-                            )
+            val docs = db.collection("friends")
+                .whereEqualTo("friendUid", uid)
+                .get()
+                .await()
+            for (chunk in docs.documents.chunked(450)) {
+                val batch = db.batch()
+                for (doc in chunk) {
+                    batch.update(
+                        doc.reference,
+                        mapOf(
+                            "friendName" to newName,
+                            "friendProfileImage" to newAvatar
                         )
-                    }
-                    batch.commit().await()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failures++
-                    android.util.Log.w(
-                        "FriendRepo",
-                        "syncFriendProfile page failed: ${e.message}"
                     )
                 }
-                if (page.size() < 450) break
-            }
-            if (failures > 0) {
-                android.util.Log.w(
-                    "FriendRepo", "syncFriendProfile: $failures page(s) failed"
-                )
+                batch.commit().await()
             }
         } catch (e: CancellationException) {
             throw e

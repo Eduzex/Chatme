@@ -147,7 +147,14 @@ class UserRepository(
     private suspend fun migratePrivateFields(uid: String, publicSnap: DocumentSnapshot) {
         if (auth.currentUser?.uid != uid || !publicSnap.exists()) return
         val data = publicSnap.data ?: return
-        val legacy = PRIVATE_FIELDS.filter { it in data }
+        // fcmToken is deliberately NOT migrated off the public doc:
+        // the external push backend (appmedo) resolves recipients via
+        // the legacy public users/{uid}.fcmToken and cannot read the
+        // owner-only private/data. Deleting it here silently killed
+        // every push while the app was closed (only the in-app
+        // Firestore listeners still notified). updateFcmToken
+        // dual-writes both copies; email/backupFileId still migrate.
+        val legacy = PRIVATE_FIELDS.filter { it != "fcmToken" && it in data }
         if (legacy.isEmpty()) return
         try {
             // Bounded: offline, the batch commit can stay pending and
@@ -891,12 +898,56 @@ class UserRepository(
 
     suspend fun updateFcmToken(token: String) {
         val uid = auth.currentUser?.uid ?: return
-        // Merge-set so a brand-new user (profile not created yet when
-        // the token arrived) still gets the token stored. The sender
-        // never reads this: push goes to the backend by recipient uid
-        // (ChatMeCloudClient.sendPushNotification), and the backend
-        // resolves the token server-side.
-        if (!writePrivateField(uid, "fcmToken", token)) {
+        if (token.isBlank()) return
+        // Dual-write: private/data (owner-only, canonical) AND the
+        // legacy public users/{uid}.fcmToken. The external push
+        // backend (appmedo /api/v1/notifications/send) resolves the
+        // recipient token server-side from the public field it has
+        // always read; it cannot read owner-only private/data, so
+        // writing only there (and deleting the public copy) meant no
+        // push ever arrived once the app was closed. Merge-set so a
+        // brand-new user still gets the token stored. Trade-off: the
+        // token is again readable by signed-in users (as it was
+        // pre-migration) until the backend reads private/data with
+        // admin credentials — then drop the public copy here and in
+        // migratePrivateFields.
+        val ok = try {
+            val batch = db.batch()
+            batch.set(
+                privateRef(uid),
+                mapOf(
+                    "fcmToken" to token,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            )
+            batch.set(
+                db.collection("users").document(uid),
+                mapOf(
+                    "fcmToken" to token,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            )
+            batch.commit().await()
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("UserRepo", "FCM dual-write failed: ${e.message}")
+            // Best effort: at least the legacy public copy, which is
+            // the one the push backend actually reads.
+            runCatching {
+                db.collection("users").document(uid).set(
+                    mapOf(
+                        "fcmToken" to token,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            }.isSuccess
+        }
+        if (!ok) {
             handleFirestoreError(
                 IllegalStateException("FCM token write failed"),
                 OperationType.UPDATE, "users/$uid"
@@ -907,12 +958,34 @@ class UserRepository(
     /** Call before sign-out so pushes stop for the logged-out account. */
     suspend fun clearFcmToken() {
         val uid = auth.currentUser?.uid ?: return
-        // Present-but-blank in private/data means "cleared": the push
-        // backend must not fall back to any stale public copy.
-        writePrivateField(
-            uid, "fcmToken", "",
-            extraPublic = mapOf("isOnline" to false)
-        )
+        // Clear BOTH copies: blank in private/data and delete the
+        // legacy public field the backend reads, else pushes keep
+        // arriving for the signed-out account.
+        try {
+            val batch = db.batch()
+            batch.set(
+                privateRef(uid),
+                mapOf(
+                    "fcmToken" to "",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            )
+            batch.set(
+                db.collection("users").document(uid),
+                mapOf(
+                    "fcmToken" to FieldValue.delete(),
+                    "isOnline" to false,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            )
+            batch.commit().await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("UserRepo", "FCM token clear failed: ${e.message}")
+        }
     }
 
     // ---- Batch C privacy + backup pointer ----

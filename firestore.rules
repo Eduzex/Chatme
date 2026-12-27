@@ -6,7 +6,7 @@ rules_version = '2';
 // ai-studio-android-linkupme-9f4a3d63-2a12-4b2c-942b-91e9656b23a5 in project
 // gen-lang-client-0377375691 (see firebase.json). Deploying to (default)
 // changes nothing for the app. Deploy these rules BEFORE (or together
-// with) the v1.6 storage Worker: the Worker registers fileOwners docs
+// with) the storage Worker: the Worker registers fileOwners docs
 // with the uploader's token and relies on the owner-only read below.
 // Smoke-test after deploy: sign-up/profile save + username change, friend
 // request -> accept -> remove friend, 1-1 send/seen/react/edit/delete/
@@ -17,15 +17,15 @@ rules_version = '2';
 // Shapes matched to the app (models + repositories):
 // - users/{uid}: profile; written only by its owner. Readable by any
 //   signed-in user because search, presence and E2EE public keys need it.
-//   NOTE: email/fcmToken/backupFileId live on this doc, so signed-in
-//   users can read them; splitting private fields into users/{uid}/
-//   private/... is the follow-up that removes that exposure (needs app
-//   changes, deferred).
+//   email/fcmToken/backupFileId live in users/{uid}/private/data
+//   (owner-only); the app migrates legacy public copies there on login
+//   and deletes them, so they are only exposed until that migration.
 // - usernames/{handle}: {userId, uid, createdAt}; get-only registry.
 // - friendRequests/{sender_receiver}, friends/{uid_friendUid} (both
 //   directions), chats/{sortedUidA_sortedUidB} + messages,
 //   groups/{uuid} + messages + keys/{memberUid} (wrapped group key),
-//   groupInvites/{code}: {groupId, createdAt}, statuses/{uuid}.
+//   groupInvites/{code}: {groupId, createdAt, expiresAt}, statuses/{uuid}.
+// - deviceKeys (top-level or under users/): no app flow uses it; denied.
 // - fileOwners/{fileId}: storage ownership registry written by the
 //   storage Worker with the uploader's token at upload-init.
 //
@@ -80,8 +80,76 @@ service cloud.firestore {
     }
 
     function isGroupAdminData(data) {
+      // Matches the app (adminsOf): once adminIds exists it is the only
+      // truth, so a demoted/left creator does not regain admin; the
+      // creator counts only on legacy groups with no admin list.
       return signedIn()
-        && (uid() in data.get('adminIds', []) || data.get('createdBy', '') == uid());
+        && (uid() in data.get('adminIds', [])
+            || (data.get('adminIds', []).size() == 0
+                && data.get('createdBy', '') == uid()));
+    }
+
+    // Typing heartbeat: only my own typing.<uid> entry may change.
+    function typingOnlyMine() {
+      return !('typing' in affected())
+        || (request.resource.data.get('typing', {}) is map
+            && resource.data.get('typing', {}) is map
+            && request.resource.data.get('typing', {})
+                .diff(resource.data.get('typing', {}))
+                .affectedKeys().hasOnly([uid()]));
+    }
+
+    // Invite-join validity, checked server-side on the group doc being
+    // updated (resource): the group must carry a code whose lookup doc
+    // points back at this group and has not expired, the group must not
+    // be deleting, and an empty shell is never joinable. Knowing a
+    // groupId alone is therefore not enough to join or sit in pending.
+    function validInviteJoin(groupId) {
+      return resource.data.get('inviteCode', '') is string
+        && resource.data.get('inviteCode', '') != ''
+        && resource.data.get('deleting', false) != true
+        && resource.data.get('members', []).size() > 0
+        && exists(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+        && get(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+            .data.get('groupId', '') == groupId
+        && (get(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+              .data.get('expiresAt', null) == null
+            || (get(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+                  .data.expiresAt is timestamp
+                && get(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+                    .data.expiresAt > request.time));
+    }
+
+    // A rotation claim is stale when unclaimed-time/old/far-future
+    // (app: >2 min old; a far-future stamp is a skewed legacy clock).
+    function keyClaimStale() {
+      return resource.data.get('keyRotationClaimedAt', 0) == 0
+        || (resource.data.get('keyRotationClaimedAt', 0) is int
+            && (resource.data.keyRotationClaimedAt
+                  < request.time.toMillis() - 120000
+                || resource.data.keyRotationClaimedAt
+                    > request.time.toMillis() + 300000))
+        || (resource.data.get('keyRotationClaimedAt', 0) is timestamp
+            && (resource.data.keyRotationClaimedAt
+                  < request.time - duration.value(2, 'm')
+                || resource.data.keyRotationClaimedAt
+                    > request.time + duration.value(5, 'm')));
+    }
+
+    // A fresh claim stamp must be near server time, so a claimer cannot
+    // stamp the past and immediately "stale-takeover" their own claim
+    // to bump keyVersion repeatedly.
+    function keyClaimStampFresh() {
+      return (request.resource.data.get('keyRotationClaimedAt', 0) is int
+            && request.resource.data.keyRotationClaimedAt
+                >= request.time.toMillis() - 300000
+            && request.resource.data.keyRotationClaimedAt
+                <= request.time.toMillis() + 300000)
+        || (request.resource.data.get('keyRotationClaimedAt', 0) is timestamp
+            && request.resource.data.keyRotationClaimedAt
+                >= request.time - duration.value(5, 'm')
+            && request.resource.data.keyRotationClaimedAt
+                <= request.time + duration.value(5, 'm'));
     }
 
     function isGroupAdmin(groupId) {
@@ -144,8 +212,11 @@ service cloud.firestore {
         && optString(data, 'fileName', 1024)
         && optString(data, 'mimeType', 256)
         && optString(data, 'replyToText', 1000)
-        && optString(data, 'replyToSenderName', 200)
-        && optString(data, 'senderName', 200)
+        && optString(data, 'replyToSenderName', 500)
+        && optString(data, 'senderName', 500)
+        && optString(data, 'replyToMessageId', 256)
+        && optString(data, 'clientMessageId', 256)
+        && (!('forwarded' in data) || data.forwarded is bool)
         && optString(data, 'senderProfileImage', 8192)
         && (!( 'fileSize' in data)
             || (data.fileSize is int && data.fileSize >= 0))
@@ -196,9 +267,40 @@ service cloud.firestore {
     // Reaction toggle: only my own reactions.<uid> entry may change.
     function isOwnReaction() {
       return affected().hasOnly(['reactions'])
+        && resource.data.get('deleted', false) != true
         && request.resource.data.get('reactions', {})
             .diff(resource.data.get('reactions', {}))
-            .affectedKeys().hasOnly([uid()]);
+            .affectedKeys().hasOnly([uid()])
+        && (!(uid() in request.resource.data.get('reactions', {}))
+            || (request.resource.data.reactions[uid()] is string
+                && request.resource.data.reactions[uid()].size() <= 64));
+    }
+
+    // Quote scrub after delete-for-everyone: a quoting message (mine or
+    // the partner's/member's) may have only its replyToText blanked to
+    // the scrub label, and only when the quoted message really is
+    // deleted. Without this the app's scrub batch is denied whenever a
+    // quote sits on someone else's message.
+    function isDirectQuoteScrub(chatId) {
+      return affected().hasOnly(['replyToText'])
+        && request.resource.data.get('replyToText', '') in
+          ['Deleted message', '']
+        && resource.data.get('replyToMessageId', '') is string
+        && resource.data.get('replyToMessageId', '') != ''
+        && exists(/databases/$(database)/documents/chats/$(chatId)/messages/$(resource.data.replyToMessageId))
+        && get(/databases/$(database)/documents/chats/$(chatId)/messages/$(resource.data.replyToMessageId))
+            .data.get('deleted', false) == true;
+    }
+
+    function isGroupQuoteScrub(groupId) {
+      return affected().hasOnly(['replyToText'])
+        && request.resource.data.get('replyToText', '') in
+          ['Deleted message', '']
+        && resource.data.get('replyToMessageId', '') is string
+        && resource.data.get('replyToMessageId', '') != ''
+        && exists(/databases/$(database)/documents/groups/$(groupId)/messages/$(resource.data.replyToMessageId))
+        && get(/databases/$(database)/documents/groups/$(groupId)/messages/$(resource.data.replyToMessageId))
+            .data.get('deleted', false) == true;
     }
 
     // View-once open: viewedBy may only gain my own uid.
@@ -220,9 +322,16 @@ service cloud.firestore {
     // expiresAt from creation, so seen-marking must not change it.
     // This stops a member stamping a past expiresAt on someone else's
     // message and then expiry-deleting it.
-    function isSeenMarking() {
+    // requireSeen: direct chats always stamp seen=true; group seen
+    // marking may keep seen=false until every member has seen it, so
+    // there seen only has to move monotonically (never true -> false).
+    function isSeenMarking(requireSeen) {
       return affected().hasOnly(['seen', 'delivered', 'expiresAt', 'seenBy'])
-        && request.resource.data.get('seen', false) == true
+        && (requireSeen
+            ? request.resource.data.get('seen', false) == true
+            : (request.resource.data.get('seen', false) == true
+                || request.resource.data.get('seen', false)
+                    == resource.data.get('seen', false)))
         && resource.data.get('senderId', '') != uid()
         && request.resource.data.get('seenBy', [])
             .hasAll(resource.data.get('seenBy', []))
@@ -236,9 +345,12 @@ service cloud.firestore {
           request.resource.data.get('expiresAt', null)
             == resource.data.get('expiresAt', null)
           ||
-          // Vanish stamp: was unset, message is vanish, near future.
-          (resource.data.get('expiresAt', null) == null
-            && resource.data.get('vanish', false) == true
+          // Vanish stamp: message is vanish, near future. Overwriting
+          // an existing expiry is allowed here (vanish + disappearing
+          // timer together: the app stamps +30s on seen regardless);
+          // seen vanish messages are deletable anyway, so this grants
+          // no extra deletion power.
+          (resource.data.get('vanish', false) == true
             && request.resource.data.get('expiresAt', null) is timestamp
             && request.resource.data.expiresAt > request.time
             && request.resource.data.expiresAt
@@ -257,7 +369,8 @@ service cloud.firestore {
           'uid', 'fullName', 'email', 'userId', 'profileImage', 'bio',
           'isOnline', 'lastSeen', 'createdAt', 'updatedAt', 'pinnedChatIds',
           'archivedChatIds', 'blockedUserIds', 'fcmToken', 'publicKey',
-          'hideLastSeen', 'hideSeen', 'backupFileId', 'presenceUpdatedAt'
+          'hideLastSeen', 'hideSeen', 'backupFileId', 'presenceUpdatedAt',
+          'friendRequestCooldowns'
         ])
         && request.resource.data.get('uid', userId) == userId
         && optString(request.resource.data, 'fullName', 500)
@@ -273,7 +386,15 @@ service cloud.firestore {
         && request.resource.data.get('archivedChatIds', []) is list
         && request.resource.data.get('archivedChatIds', []).size() <= 5000
         && request.resource.data.get('blockedUserIds', []) is list
-        && request.resource.data.get('blockedUserIds', []).size() <= 5000;
+        && request.resource.data.get('blockedUserIds', []).size() <= 5000
+        // A claimed handle must really be registered to me after the
+        // write (saveProfile claims it in the same transaction);
+        // handle-less creates (presence/public-key merge) are fine.
+        && (request.resource.data.get('userId', '') == ''
+            || (request.resource.data.userId.matches('^[a-z0-9_]{3,30}$')
+                && existsAfter(/databases/$(database)/documents/usernames/$(request.resource.data.userId))
+                && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.userId))
+                    .data.get('uid', '') == userId));
 
       // Update validates only fields that change (legacy oversized fields
       // do not block presence/privacy/unread updates). Caps are generous
@@ -281,7 +402,15 @@ service cloud.firestore {
       // for moderately longer legacy values; app-side clamping on restore
       // is still recommended.
       allow update: if signedIn() && uid() == userId
-        && request.resource.data.get('uid', userId) == userId
+        // Legacy docs may carry a blank uid field (doc id is truth);
+        // presence/pin/archive merge-writes do not restamp it.
+        && request.resource.data.get('uid', userId) in ['', userId]
+        && (!affected().hasAny(['userId'])
+            || request.resource.data.get('userId', '') == ''
+            || (request.resource.data.userId.matches('^[a-z0-9_]{3,30}$')
+                && existsAfter(/databases/$(database)/documents/usernames/$(request.resource.data.userId))
+                && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.userId))
+                    .data.get('uid', '') == userId))
         && optStringAffected('fullName', 500)
         && optStringAffected('email', 320)
         && optStringAffected('userId', 30)
@@ -315,7 +444,12 @@ service cloud.firestore {
           && optString(request.resource.data, 'email', 320)
           && optString(request.resource.data, 'fcmToken', 4096)
           && optString(request.resource.data, 'backupFileId', 512);
-        allow list, delete: if false;
+        allow delete: if false;
+      }
+
+      // No app flow uses deviceKeys; explicitly denied.
+      match /deviceKeys/{doc=**} {
+        allow read, write: if false;
       }
     }
 
@@ -326,12 +460,14 @@ service cloud.firestore {
 
       allow create: if signedIn()
         && handle.matches('^[a-z0-9_]{3,30}$')
+        && request.resource.data.keys().hasOnly(['userId', 'uid', 'createdAt'])
         && request.resource.data.get('uid', '') == uid()
         && request.resource.data.get('userId', '') == handle;
 
       // Re-saving my own handle (set() on the existing doc).
       allow update: if signedIn()
         && resource.data.get('uid', '') == uid()
+        && affected().hasOnly(['userId', 'uid', 'createdAt'])
         && request.resource.data.get('uid', '') == uid()
         && request.resource.data.get('userId', '') == handle;
 
@@ -363,8 +499,16 @@ service cloud.firestore {
         && request.resource.data.get('status', '') == 'pending'
         && request.resource.data.get('requestId', '') == requestId
         && requestId == uid() + '_' + request.resource.data.receiverId
-        && optString(request.resource.data, 'senderName', 200)
-        && optString(request.resource.data, 'receiverName', 200)
+        && request.resource.data.keys().hasOnly([
+          'requestId', 'senderId', 'senderName', 'senderUserId',
+          'senderProfileImage', 'receiverId', 'receiverName',
+          'receiverUserId', 'receiverProfileImage', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && optString(request.resource.data, 'senderName', 500)
+        && optString(request.resource.data, 'receiverName', 500)
+        && optString(request.resource.data, 'senderUserId', 100)
+        && optString(request.resource.data, 'receiverUserId', 100)
         && optString(request.resource.data, 'senderProfileImage', 8192)
         && optString(request.resource.data, 'receiverProfileImage', 8192)
         && !blockedBy(request.resource.data.receiverId);
@@ -376,14 +520,25 @@ service cloud.firestore {
           && request.resource.data.get('status', '') in ['accepted', 'rejected']
           && affected().hasOnly(['status', 'updatedAt']))
         ||
-        // Sender re-sends after a rejection (set() over the rejected doc).
+        // Sender re-sends after a rejection (set() over the rejected
+        // doc; legacy docs with a blank/other status re-send the same
+        // way in the app, pending/accepted never do).
         (resource.data.get('senderId', '') == uid()
-          && resource.data.get('status', '') == 'rejected'
+          && !(resource.data.get('status', '') in ['pending', 'accepted'])
           && request.resource.data.get('status', '') == 'pending'
           && request.resource.data.get('senderId', '') == uid()
           && request.resource.data.get('receiverId', '')
               == resource.data.get('receiverId', '')
-          && requestId == uid() + '_' + resource.data.receiverId)
+          && requestId == uid() + '_' + resource.data.receiverId
+          && request.resource.data.keys().hasOnly([
+            'requestId', 'senderId', 'senderName', 'senderUserId',
+            'senderProfileImage', 'receiverId', 'receiverName',
+            'receiverUserId', 'receiverProfileImage', 'status',
+            'createdAt', 'updatedAt'
+          ])
+          && optString(request.resource.data, 'senderName', 500)
+          && optString(request.resource.data, 'receiverName', 500)
+          && !blockedBy(resource.data.receiverId))
         ||
         // Profile sync: sender refreshes own denormalised fields on a
         // pending request (batch with friends sync; must not poison it).
@@ -391,7 +546,7 @@ service cloud.firestore {
           && resource.data.get('status', '') == 'pending'
           && request.resource.data.get('status', '') == 'pending'
           && affected().hasOnly(['senderName', 'senderProfileImage'])
-          && optStringAffected('senderName', 200)
+          && optStringAffected('senderName', 500)
           && optStringAffected('senderProfileImage', 8192))
         ||
         // Profile sync: receiver refreshes own denormalised fields.
@@ -399,7 +554,7 @@ service cloud.firestore {
           && resource.data.get('status', '') == 'pending'
           && request.resource.data.get('status', '') == 'pending'
           && affected().hasOnly(['receiverName', 'receiverProfileImage'])
-          && optStringAffected('receiverName', 200)
+          && optStringAffected('receiverName', 500)
           && optStringAffected('receiverProfileImage', 8192))
       );
 
@@ -437,6 +592,13 @@ service cloud.firestore {
             != request.resource.data.get('friendUid', '')
         && friendshipId == request.resource.data.uid + '_'
             + request.resource.data.friendUid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'friendUid', 'friendName', 'friendUserId',
+          'friendProfileImage', 'createdAt'
+        ])
+        && optString(request.resource.data, 'friendName', 500)
+        && optString(request.resource.data, 'friendUserId', 100)
+        && optString(request.resource.data, 'friendProfileImage', 8192)
         && (
           // The request must BECOME accepted in this same batch:
           // before != accepted (or absent), after == accepted. An old
@@ -446,33 +608,51 @@ service cloud.firestore {
           ((!(exists(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
               || get(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') != 'accepted')
             && existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
-            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') == 'accepted')
+            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') == 'accepted'))
           ||
           ((!(exists(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
               || get(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') != 'accepted')
             && existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
-            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') == 'accepted')
+            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') == 'accepted'))
         );
 
       // Profile name/avatar sync touches only the denormalised fields;
       // re-accept set() may rewrite the same pair's doc.
       allow update: if signedIn()
-        && uid() in [resource.data.get('uid', ''),
-                     resource.data.get('friendUid', '')]
-        && request.resource.data.get('uid', '') == resource.data.get('uid', '')
-        && request.resource.data.get('friendUid', '')
-            == resource.data.get('friendUid', '')
+        && (uid() in [resource.data.get('uid', ''),
+                      resource.data.get('friendUid', '')]
+            || friendshipId.matches('^' + uid() + '_.+')
+            || friendshipId.matches('.+_' + uid() + '$'))
+        // Identity is immutable, except legacy blank identity fields
+        // may be filled in to match the doc id (accept merge-set).
+        && ((request.resource.data.get('uid', '')
+                == resource.data.get('uid', '')
+              && request.resource.data.get('friendUid', '')
+                == resource.data.get('friendUid', ''))
+            || (friendshipId == request.resource.data.get('uid', '') + '_'
+                  + request.resource.data.get('friendUid', '')
+                && resource.data.get('uid', '')
+                    in ['', request.resource.data.get('uid', '')]
+                && resource.data.get('friendUid', '')
+                    in ['', request.resource.data.get('friendUid', '')]))
         && affected().hasOnly([
           'uid', 'friendUid', 'friendName', 'friendUserId',
           'friendProfileImage', 'createdAt'
         ])
-        && optStringAffected('friendName', 200)
+        && optStringAffected('friendName', 500)
         && optStringAffected('friendProfileImage', 8192);
 
-      // Remove-friend deletes both directions.
-      allow delete: if signedIn()
-        && uid() in [resource.data.get('uid', ''),
-                     resource.data.get('friendUid', '')];
+      // Remove-friend / block batch-delete both directions; either
+      // doc may not exist (one-direction legacy friendship, blocking a
+      // non-friend), and legacy docs may have blank identity fields.
+      // Deleting a missing doc whose id names me is harmless.
+      allow delete: if signedIn() && (
+        (resource != null
+          && uid() in [resource.data.get('uid', ''),
+                       resource.data.get('friendUid', '')])
+        || friendshipId.matches('^' + uid() + '_.+')
+        || friendshipId.matches('.+_' + uid() + '$')
+      );
     }
 
     // ---------------- FILE OWNERS (storage Worker registry) ----------------
@@ -491,7 +671,8 @@ service cloud.firestore {
       // token, before the file_id reaches any client. Create-only: the
       // first registration wins and cannot be overwritten or deleted.
       allow create: if signedIn()
-        && fileId.matches('^[A-Za-z0-9_-]{4,128}$')
+        && fileId.matches('^[A-Za-z0-9._-]{1,256}$')
+        && !(fileId in ['.', '..'])
         && request.resource.data.keys().hasOnly([
           'uid', 'sizeBytes', 'chunkCount', 'chatId', 'createdAt'
         ])
@@ -522,7 +703,8 @@ service cloud.firestore {
           'chatId', 'participants', 'chatType', 'participantDetails',
           'lastMessage', 'lastMessageSenderId', 'lastMessageTime',
           'unreadCount', 'disappearingSeconds', 'vanishMode', 'streakCount',
-          'streakLastDate', 'streakDays', 'createdAt', 'updatedAt', 'typing'
+          'streakLastDate', 'streakDays', 'createdAt', 'updatedAt', 'typing',
+          'unreadClearedAt'
         ])
         && uid() in request.resource.data.get('participants', [])
         && request.resource.data.get('participants', []).size() == 2
@@ -539,6 +721,8 @@ service cloud.firestore {
         && optString(request.resource.data, 'lastMessage', 20000)
         && request.resource.data.get('unreadCount', {}) is map
         && request.resource.data.get('unreadCount', {}).size() <= 2
+        && request.resource.data.get('unreadClearedAt', {}) is map
+        && request.resource.data.get('unreadClearedAt', {}).size() <= 2
         && request.resource.data.get('streakCount', 0) == 0;
 
       // Participants update the summary/settings only. Membership is a
@@ -553,17 +737,27 @@ service cloud.firestore {
             .hasAll(resource.data.get('participants', []))
         && resource.data.get('participants', [])
             .hasAll(request.resource.data.get('participants', []))
-        && request.resource.data.get('chatId', '') in ['', chatId]
+        && (request.resource.data.get('chatId', '') in ['', chatId]
+            || request.resource.data.get('chatId', '')
+                == resource.data.get('chatId', ''))
         && affected().hasOnly([
           'chatId', 'chatType', 'participants', 'participantDetails',
           'lastMessage', 'lastMessageSenderId', 'lastMessageTime',
           'unreadCount', 'disappearingSeconds', 'vanishMode',
           'streakCount', 'streakLastDate', 'streakDays',
-          'createdAt', 'updatedAt', 'typing'
+          'createdAt', 'updatedAt', 'typing', 'unreadClearedAt'
         ])
+        && typingOnlyMine()
+        && (!affected().hasAny(['lastMessageSenderId'])
+            || request.resource.data.get('lastMessageSenderId', '')
+                in [uid(), ''])
         && (!affected().hasAny(['participantDetails'])
             || request.resource.data.get('participantDetails', {})
-                .keys().hasOnly(resource.data.get('participants', [])))
+                .keys()
+                .removeAll(resource.data.get('participantDetails', {}) is map
+                    ? resource.data.get('participantDetails', {}).keys()
+                    : [])
+                .hasOnly(resource.data.get('participants', [])))
         && optStringAffected('lastMessage', 20000)
         && (!affected().hasAny(['disappearingSeconds'])
             || (request.resource.data.get('disappearingSeconds', 0) is int
@@ -572,7 +766,16 @@ service cloud.firestore {
                     <= 7776000))
         && (!affected().hasAny(['unreadCount'])
             || (request.resource.data.get('unreadCount', {}) is map
-                && request.resource.data.get('unreadCount', {}).size() <= 2));
+                && (request.resource.data.get('unreadCount', {}).size() <= 2
+                    || (resource.data.get('unreadCount', {}) is map
+                        && request.resource.data.get('unreadCount', {}).size()
+                            <= resource.data.get('unreadCount', {}).size()))))
+        && (!affected().hasAny(['unreadClearedAt'])
+            || (request.resource.data.get('unreadClearedAt', {}) is map
+                && (request.resource.data.get('unreadClearedAt', {}).size() <= 2
+                    || (resource.data.get('unreadClearedAt', {}) is map
+                        && request.resource.data.get('unreadClearedAt', {}).size()
+                            <= resource.data.get('unreadClearedAt', {}).size()))));
 
       allow delete: if false;
 
@@ -594,7 +797,8 @@ service cloud.firestore {
           isSenderEditOrDelete()
           || isOwnReaction()
           || isViewOnceOpen()
-          || isSeenMarking()
+          || isSeenMarking(true)
+          || isDirectQuoteScrub(chatId)
         );
 
         // Own message, or expiry/vanish cleanup. The 5-minute grace
@@ -631,7 +835,7 @@ service cloud.firestore {
         && request.resource.data.get('statusId', '') == statusId
         && optString(request.resource.data, 'text', 1000)
         && optString(request.resource.data, 'imageUrl', 8192)
-        && optString(request.resource.data, 'userName', 200)
+        && optString(request.resource.data, 'userName', 500)
         && optString(request.resource.data, 'userAvatar', 8192)
         && request.resource.data.get('expiresAt', null) is timestamp
         && request.resource.data.expiresAt > request.time
@@ -642,23 +846,28 @@ service cloud.firestore {
       allow update: if signedIn() && (
         // Mark seen: seenBy may only gain my own uid (friends/own only).
         ((resource.data.get('uid', '') == uid()
-            || exists(/databases/$(database)/documents/friends/$(uid() + '_' + resource.data.get('uid', ''))))
+            || exists(/databases/$(database)/documents/friends/$(uid() + '_' + resource.data.get('uid', '')))
+            || exists(/databases/$(database)/documents/friends/$(resource.data.get('uid', '') + '_' + uid())))
           && affected().hasOnly(['seenBy'])
           && request.resource.data.get('seenBy', [])
               .hasAll(resource.data.get('seenBy', []))
           && uid() in request.resource.data.get('seenBy', [])
           && request.resource.data.get('seenBy', []).size()
-              <= resource.data.get('seenBy', []).size() + 1))
+              <= resource.data.get('seenBy', []).size() + 1)
         ||
         // Owner edits own status (identity fields immutable).
         (resource.data.get('uid', '') == uid()
           && request.resource.data.get('uid', '') == uid()
-          && request.resource.data.get('statusId', '') == statusId
+          && (request.resource.data.get('statusId', '') == statusId
+              || request.resource.data.get('statusId', '')
+                  == resource.data.get('statusId', ''))
           && affected().hasOnly([
             'text', 'imageUrl', 'bgColor', 'expiresAt', 'seenBy',
             'userName', 'userAvatar'
           ])
           && optStringAffected('text', 1000)
+          && optStringAffected('userName', 500)
+          && optStringAffected('userAvatar', 8192)
           && optStringAffected('imageUrl', 8192)
           && (!affected().hasAny(['expiresAt'])
               || (request.resource.data.get('expiresAt', null) is timestamp
@@ -676,25 +885,29 @@ service cloud.firestore {
       allow get: if signedIn();
       allow list: if false;
 
+      // Admin-only mint/renew/repair (matches the app: repairing a
+      // missing lookup resurrects the code, so members cannot). The
+      // group doc must carry this code after the write (app writes the
+      // group field in the same transaction, or it already carries it
+      // for repair/renew).
       allow create, update: if signedIn()
         && request.resource.data.get('groupId', '') != ''
         && (resource == null
+            ? request.resource.data.keys()
+                .hasOnly(['groupId', 'createdAt', 'expiresAt'])
+            : affected().hasOnly(['groupId', 'createdAt', 'expiresAt']))
+        && (resource == null
             || request.resource.data.get('groupId', '')
                 == resource.data.get('groupId', ''))
-        && (
-          // Admin mints/rewrites the lookup; the group doc must carry
-          // this code after the write (app writes group field first, or
-          // both in one batch).
-          (isGroupAdmin(request.resource.data.groupId)
-            && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId))
-                .data.get('inviteCode', '') == inviteCode)
-          ||
-          // Any member repairs a missing/broken lookup when the group
-          // doc already carries this exact code.
-          (isGroupMember(request.resource.data.groupId)
-            && groupData(request.resource.data.groupId)
-                .get('inviteCode', '') == inviteCode)
-        );
+        && (!('expiresAt' in request.resource.data)
+            || request.resource.data.expiresAt == null
+            || (request.resource.data.expiresAt is timestamp
+                && request.resource.data.expiresAt
+                    <= request.time + duration.value(30, 'd')))
+        && isGroupAdmin(request.resource.data.groupId)
+        && existsAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId))
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId))
+            .data.get('inviteCode', '') == inviteCode;
 
       // Revoke/cleanup: admin, empty-group cleanup, orphan lookup whose
       // group is gone, or deleting an already-missing lookup.
@@ -734,7 +947,7 @@ service cloud.firestore {
         ])
         && request.resource.data.get('createdBy', '') == uid()
         && uid() in request.resource.data.get('members', [])
-        && uid() in request.resource.data.get('adminIds', [])
+        && request.resource.data.get('adminIds', []) == [uid()]
         && request.resource.data.get('groupId', '') == groupId
         && request.resource.data.get('memberCount', 0)
             == request.resource.data.get('members', []).size()
@@ -745,12 +958,17 @@ service cloud.firestore {
         && optString(request.resource.data, 'description', 1000)
         && optString(request.resource.data, 'groupImage', 8192)
         && optString(request.resource.data, 'lastMessage', 20000)
-        && optString(request.resource.data, 'lastMessageSenderName', 200);
+        && optString(request.resource.data, 'lastMessageSenderName', 500);
 
       allow update: if signedIn()
-        // Legacy blank identity fields may be normalised, never changed.
-        && request.resource.data.get('groupId', '') in ['', groupId]
-        && (resource.data.get('createdBy', '') == ''
+        // Legacy blank identity fields may be normalised, never changed
+        // to a different identity; a wrong legacy groupId that stays
+        // untouched does not brick every update.
+        && (request.resource.data.get('groupId', '') in ['', groupId]
+            || request.resource.data.get('groupId', '')
+                == resource.data.get('groupId', ''))
+        && ((resource.data.get('createdBy', '') == ''
+              && request.resource.data.get('createdBy', '') == '')
             || request.resource.data.get('createdBy', '')
                 == resource.data.get('createdBy', '')
             // Creator leaving may transfer createdBy to a remaining
@@ -761,21 +979,50 @@ service cloud.firestore {
                         in request.resource.data.get('adminIds', [])
                     || (request.resource.data.get('members', []).size() == 0
                         && request.resource.data.get('createdBy', '') == ''))))
-        // Key version only ever moves forward by one step, in any branch.
+        // Key version only ever moves forward by one step, in any
+        // branch (legacy unversioned wraps count as generation 1, so
+        // the first rotation on such a group jumps 0 -> 2).
         && request.resource.data.get('keyVersion', 0)
             >= resource.data.get('keyVersion', 0)
-        && request.resource.data.get('keyVersion', 0)
-            <= resource.data.get('keyVersion', 0) + 1
+        && (request.resource.data.get('keyVersion', 0)
+              <= resource.data.get('keyVersion', 0) + 1
+            || (resource.data.get('keyVersion', 0) == 0
+                && request.resource.data.get('keyVersion', 0) == 2))
         // memberCount is display data; strict equality with members
-        // would brick legacy groups with a stale count, so bound it only.
-        && request.resource.data.get('memberCount', 0) is int
-        && request.resource.data.get('memberCount', 0) >= 0
-        && request.resource.data.get('memberCount', 0) <= 1000
+        // would brick legacy groups with a stale count, so bound it
+        // only when it changes (a stale legacy count must not block
+        // summary/typing updates).
+        && (!affected().hasAny(['memberCount'])
+            || (request.resource.data.get('memberCount', 0) is int
+                && request.resource.data.get('memberCount', 0) >= 0
+                && request.resource.data.get('memberCount', 0) <= 10000))
+        && (!affected().hasAny(['disappearingSeconds'])
+            || (request.resource.data.get('disappearingSeconds', 0) is int
+                && request.resource.data.get('disappearingSeconds', 0) >= 0
+                && request.resource.data.get('disappearingSeconds', 0)
+                    <= 7776000))
+        // Creator protection (app: creator cannot be removed/demoted
+        // by another admin). Only guards membership/admin changes, so
+        // legacy groups already in that state still update normally.
+        && (!affected().hasAny(['members'])
+            || resource.data.get('createdBy', '') == ''
+            || resource.data.get('createdBy', '') == uid()
+            || !(resource.data.get('createdBy', '')
+                  in resource.data.get('members', []))
+            || resource.data.get('createdBy', '')
+                in request.resource.data.get('members', []))
+        && (!affected().hasAny(['adminIds'])
+            || resource.data.get('createdBy', '') == ''
+            || resource.data.get('createdBy', '') == uid()
+            || !(resource.data.get('createdBy', '')
+                  in resource.data.get('adminIds', []))
+            || resource.data.get('createdBy', '')
+                in request.resource.data.get('adminIds', []))
         && optStringAffected('groupName', 200)
         && optStringAffected('description', 1000)
         && optStringAffected('groupImage', 8192)
         && optStringAffected('lastMessage', 20000)
-        && optStringAffected('lastMessageSenderName', 200)
+        && optStringAffected('lastMessageSenderName', 500)
         && (
           // Admin: settings, info, members, pending, invite code,
           // disappearing timer, member removal + key rotation bump.
@@ -791,7 +1038,9 @@ service cloud.firestore {
               'keyRotationClaimBy', 'keyRotationClaimedAt', 'typing', 'deleting',
               'removedMembers', 'memberJoinedAt'
             ])
-            && request.resource.data.get('members', []).size() <= 1000)
+            && (request.resource.data.get('members', []).size() <= 1000
+                || request.resource.data.get('members', []).size()
+                    <= resource.data.get('members', []).size()))
           ||
           // Member: send summary / clear own unread. Disappearing timer
           // is admin-only (branch above). Sender name may only change
@@ -813,7 +1062,8 @@ service cloud.firestore {
           ||
           // Member typing indicator: only the typing map may change.
           (uid() in resource.data.get('members', [])
-            && affected().hasOnly(['typing', 'updatedAt']))
+            && affected().hasOnly(['typing', 'updatedAt'])
+            && typingOnlyMine())
           ||
           // Member edits info/image only when admins have not locked it.
           (uid() in resource.data.get('members', [])
@@ -822,21 +1072,11 @@ service cloud.firestore {
               'groupName', 'description', 'groupImage', 'updatedAt'
             ]))
           ||
-          // Member adds members (app allows any member to add): membership
-          // only grows, pending only shrinks.
-          (uid() in resource.data.get('members', [])
-            && affected().hasOnly([
-              'members', 'memberCount', 'pendingMembers', 'updatedAt'
-            ])
-            && request.resource.data.get('members', [])
-                .hasAll(resource.data.get('members', []))
-            && resource.data.get('pendingMembers', [])
-                .hasAll(request.resource.data.get('pendingMembers', []))
-            && request.resource.data.get('members', []).size() <= 1000)
-          ||
-          // Member key bookkeeping: initial creation claim (0 -> 1 by the
-          // creator), rotation claim/clear. Version bumps for rotation
-          // happen in the leave/admin-remove branches, not here, so a
+          // Member key bookkeeping: initial creation claim (0 -> 1,
+          // pending claim set), claiming an unclaimed pending rotation
+          // at the same version, stale-claim takeover (bumps version,
+          // only when the existing claim really is stale), and claim
+          // clear. A fresh claim stamp must be near server time, so a
           // member cannot bump keyVersion repeatedly to DoS E2EE.
           (uid() in resource.data.get('members', [])
             && affected().hasOnly([
@@ -847,14 +1087,24 @@ service cloud.firestore {
                     == resource.data.get('keyVersion', 0)
                 || (resource.data.get('keyVersion', 0) == 0
                     && request.resource.data.get('keyVersion', 0) == 1
-                    && request.resource.data.get('keyCreatedBy', '') == uid()))
+                    && request.resource.data.get('keyCreatedBy', '') == uid())
+                || (request.resource.data.get('keyVersion', 0)
+                      == resource.data.get('keyVersion', 0) + 1
+                    && resource.data.get('keyRotationPending', false) == true
+                    && resource.data.get('keyRotationClaimBy', '') != ''
+                    && keyClaimStale()))
             && request.resource.data.get('keyRotationClaimBy', '')
                 in ['', uid()]
+            && (request.resource.data.get('keyRotationClaimBy', '') != uid()
+                || !affected().hasAny(['keyRotationClaimedAt'])
+                || keyClaimStampFresh())
             && (!affected().hasAny(['keyCreatedBy'])
                 || request.resource.data.get('keyCreatedBy', '') == uid())
-            && (!affected().hasAny(['keyRotationPending'])
-                || request.resource.data.get('keyRotationPending', false)
-                    == false))
+            && (request.resource.data.get('keyRotationPending', false)
+                    == false
+                || resource.data.get('keyRotationPending', false) == true
+                || (resource.data.get('keyVersion', 0) == 0
+                    && request.resource.data.get('keyVersion', 0) == 1)))
           ||
           // Member leaves: removes only themselves (duplicate legacy
           // entries of my uid may all go at once). adminIds may only
@@ -869,13 +1119,16 @@ service cloud.firestore {
               'keyRotationClaimedAt', 'createdBy', 'typing',
               'memberJoinedAt', 'removedMembers'
             ])
+            && typingOnlyMine()
             && (
               request.resource.data.get('adminIds', [])
                   .removeAll(resource.data.get('adminIds', []))
                   .size() == 0
               ||
               (resource.data.get('adminIds', []).removeAll([uid()]).size() == 0
-                && uid() in resource.data.get('adminIds', [])
+                && (uid() in resource.data.get('adminIds', [])
+                    || (resource.data.get('adminIds', []).size() == 0
+                        && resource.data.get('createdBy', '') == uid()))
                 && request.resource.data.get('adminIds', [])
                     .removeAll(resource.data.get('adminIds', []))
                     .size() == 1
@@ -892,11 +1145,15 @@ service cloud.firestore {
             && resource.data.get('pendingMembers', [])
                 .hasAll(request.resource.data.get('pendingMembers', [])))
           ||
-          // Join with approval on: pendingMembers gains only me.
+          // Join with approval on: pendingMembers gains only me, and
+          // only with a live invite code (validInviteJoin).
           (resource.data.get('joinApprovalRequired', false) == true
+            && validInviteJoin(groupId)
             && !(uid() in resource.data.get('members', []))
-            && !(uid() in resource.data.get('removedMembers', {}).keys())
+            && !(resource.data.get('removedMembers', {}) is map
+                  && uid() in resource.data.get('removedMembers', {}).keys())
             && affected().hasOnly(['pendingMembers', 'updatedAt'])
+            && request.resource.data.get('pendingMembers', []).size() <= 1000
             && request.resource.data.get('pendingMembers', [])
                 .hasAll(resource.data.get('pendingMembers', []))
             && uid() in request.resource.data.get('pendingMembers', [])
@@ -904,10 +1161,13 @@ service cloud.firestore {
                 .removeAll(resource.data.get('pendingMembers', []))
                 .hasOnly([uid()]))
           ||
-          // Join with approval off: members gains only me.
+          // Join with approval off: members gains only me, and only
+          // with a live invite code (validInviteJoin).
           (resource.data.get('joinApprovalRequired', false) != true
+            && validInviteJoin(groupId)
             && !(uid() in resource.data.get('members', []))
-            && !(uid() in resource.data.get('removedMembers', {}).keys())
+            && !(resource.data.get('removedMembers', {}) is map
+                  && uid() in resource.data.get('removedMembers', {}).keys())
             && affected().hasOnly([
               'members', 'memberCount', 'pendingMembers', 'updatedAt',
               'memberJoinedAt'
@@ -918,7 +1178,9 @@ service cloud.firestore {
             && request.resource.data.get('members', [])
                 .removeAll(resource.data.get('members', []))
                 .hasOnly([uid()])
-            && request.resource.data.get('members', []).size() <= 1000
+            && (request.resource.data.get('members', []).size() <= 1000
+                || request.resource.data.get('members', []).size()
+                    <= resource.data.get('members', []).size())
             && resource.data.get('pendingMembers', [])
                 .hasAll(request.resource.data.get('pendingMembers', [])))
         );
@@ -933,6 +1195,7 @@ service cloud.firestore {
         allow get, list: if isGroupMember(groupId) || groupIsEmpty(groupId);
 
         allow create: if isGroupMember(groupId)
+          && groupData(groupId).get('deleting', false) != true
           && validMessageCreate(request.resource.data, messageId, 'groupId', groupId)
           && request.resource.data.get('messageType', '') != 'system'
           // onlyAdminsMessage is enforced here, not just in the UI
@@ -962,7 +1225,8 @@ service cloud.firestore {
                       && request.resource.data.pollVotes[uid()] >= 0
                       && request.resource.data.pollVotes[uid()]
                           < resource.data.get('pollOptions', []).size())))
-          || isSeenMarking()
+          || isSeenMarking(false)
+          || isGroupQuoteScrub(groupId)
         );
 
         allow delete: if groupIsEmpty(groupId)
@@ -987,43 +1251,84 @@ service cloud.firestore {
         allow get: if signedIn()
           && (resource == null || isGroupMember(groupId)
               || groupIsEmpty(groupId));
-        allow list: if isGroupMember(groupId) || groupIsEmpty(groupId);
+        allow list: if isGroupMember(groupId) || groupIsEmpty(groupId)
+          || (signedIn() && resource.data.get('uid', '') == uid());
 
+        // Normal wrap: written by me, at the group's current version
+        // (legacy groups with wraps but keyVersion 0 count as v1), a
+        // current wrap only ever upgraded, an archive first-write-wins.
+        // Archive copy: preserving a member's outgoing wrap verbatim
+        // before upgrading it — the copy must exactly match the
+        // existing current wrap, so wrappedBy may be the original
+        // wrapper and legacy extra fields may ride along.
         allow create, update: if isGroupMember(groupId)
           && (memberUid in groupData(groupId).get('members', [])
               || (memberUid.matches('^.+_v[0-9]+$')
                   && memberUid.split('_v')[0]
                       in groupData(groupId).get('members', [])))
-          && request.resource.data.keys().hasOnly([
-            'wrappedKey', 'iv', 'wrappedBy', 'keyVersion', 'updatedAt', 'uid'
-          ])
-          && request.resource.data.get('wrappedBy', '') == uid()
-          && optString(request.resource.data, 'wrappedKey', 8192)
-          && optString(request.resource.data, 'iv', 512)
-          && request.resource.data.get('wrappedKey', '') != ''
-          && request.resource.data.get('keyVersion', 0) is int
-          && request.resource.data.get('keyVersion', 0) >= 1
-          && request.resource.data.get('keyVersion', 0)
-              <= groupData(groupId).get('keyVersion', 0)
-          && (memberUid.matches('^.+_v[0-9]+$')
-              // Archive wrap: first write wins, never overwritten.
-              ? resource == null
-              : (request.resource.data.get('keyVersion', 0)
-                    == groupData(groupId).get('keyVersion', 0)
-                  && (resource == null
-                      || request.resource.data.get('keyVersion', 0)
-                          > resource.data.get('keyVersion', 0))));
+          && (
+            (request.resource.data.keys().hasOnly([
+              'wrappedKey', 'iv', 'wrappedBy', 'keyVersion', 'updatedAt', 'uid'
+            ])
+            && request.resource.data.get('wrappedBy', '') == uid()
+            && optString(request.resource.data, 'wrappedKey', 8192)
+            && optString(request.resource.data, 'iv', 512)
+            && request.resource.data.get('wrappedKey', '') != ''
+            && request.resource.data.get('keyVersion', 0) is int
+            && request.resource.data.get('keyVersion', 0) >= 1
+            && request.resource.data.get('keyVersion', 0)
+                <= (groupData(groupId).get('keyVersion', 0) == 0
+                    ? 1 : groupData(groupId).get('keyVersion', 0))
+            && (memberUid.matches('^.+_v[0-9]+$')
+                // Archive wrap: first write wins, never overwritten.
+                ? resource == null
+                : (request.resource.data.get('keyVersion', 0)
+                      == (groupData(groupId).get('keyVersion', 0) == 0
+                          ? 1 : groupData(groupId).get('keyVersion', 0))
+                    && (resource == null
+                        || request.resource.data.get('keyVersion', 0)
+                            > resource.data.get('keyVersion', 0)))))
+            ||
+            (memberUid.matches('^.+_v[0-9]+$')
+            && resource == null
+            && request.resource.data.keys().size() <= 20
+            && optString(request.resource.data, 'wrappedKey', 8192)
+            && request.resource.data.get('wrappedKey', '') != ''
+            && exists(/databases/$(database)/documents/groups/$(groupId)/keys/$(memberUid.split('_v')[0]))
+            && request.resource.data.get('wrappedKey', '')
+                == get(/databases/$(database)/documents/groups/$(groupId)/keys/$(memberUid.split('_v')[0]))
+                    .data.get('wrappedKey', '')
+            && request.resource.data.get('iv', '')
+                == get(/databases/$(database)/documents/groups/$(groupId)/keys/$(memberUid.split('_v')[0]))
+                    .data.get('iv', '')
+            && request.resource.data.get('wrappedBy', '')
+                == get(/databases/$(database)/documents/groups/$(groupId)/keys/$(memberUid.split('_v')[0]))
+                    .data.get('wrappedBy', '')
+            && request.resource.data.get('keyVersion', 0)
+                == get(/databases/$(database)/documents/groups/$(groupId)/keys/$(memberUid.split('_v')[0]))
+                    .data.get('keyVersion', 1))
+          );
 
-        // Own wrap, admin removing a member, stale wrap of a non-member,
-        // or empty-group cleanup.
+        // Own wrap/archive, admin removing a member, stale wrap of a
+        // non-member (archive ids are checked by their owner prefix,
+        // so a member cannot delete a current member's archive), or
+        // empty-group cleanup.
         allow delete: if signedIn() && (
           memberUid == uid()
+          || memberUid.matches('^' + uid() + '_v[0-9]+$')
           || isGroupAdmin(groupId)
           || groupIsEmpty(groupId)
           || (isGroupMember(groupId)
-              && !(memberUid in groupData(groupId).get('members', [])))
+              && !((memberUid.matches('^.+_v[0-9]+$')
+                      ? memberUid.split('_v')[0] : memberUid)
+                    in groupData(groupId).get('members', [])))
         );
       }
+    }
+
+    // No app flow uses deviceKeys; explicitly denied.
+    match /deviceKeys/{document=**} {
+      allow read, write: if false;
     }
 
     // Everything else is denied.

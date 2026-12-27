@@ -977,7 +977,9 @@ class ChatRepository(
                             data = mapOf(
                                 "type" to "message_received",
                                 "chatId" to chatId,
+                                "messageId" to messageId,
                                 "senderId" to uid,
+                                "senderName" to senderName,
                                 "senderImage" to (senderInfo?.get("profileImage")?.toString() ?: ""),
                                 "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_CHAT
                             )
@@ -1102,7 +1104,9 @@ class ChatRepository(
                             data = mapOf(
                                 "type" to "message_received",
                                 "chatId" to chatId,
+                                "messageId" to messageId,
                                 "senderId" to uid,
+                                "senderName" to senderName,
                                 "senderImage" to (senderInfo?.get("profileImage")?.toString() ?: ""),
                                 "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_CHAT
                             )
@@ -1251,7 +1255,9 @@ class ChatRepository(
                             data = mapOf(
                                 "type" to "message_received",
                                 "chatId" to chatId,
+                                "messageId" to messageId,
                                 "senderId" to uid,
+                                "senderName" to senderName,
                                 "senderImage" to (senderInfo?.get("profileImage")?.toString() ?: ""),
                                 "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_CHAT
                             )

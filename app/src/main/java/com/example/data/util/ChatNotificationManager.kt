@@ -8,8 +8,29 @@ import android.content.Intent
 import android.media.RingtoneManager
 import android.os.Build
 import android.util.Log
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.RectF
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import com.example.MainActivity
 import com.example.R
 import com.example.data.model.Chat
@@ -190,6 +211,187 @@ object ChatNotificationManager {
             return "🔒 New message"
         }
         return preview
+    }
+
+
+    // ---- Sender avatar (profile pic in notification) ----
+
+    private val avatarScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val MAX_ICON_BYTES = 512 * 1024
+    private const val AVATAR_PX = 192
+
+    /**
+     * Person for MessagingStyle: cached profile pic when available,
+     * initials bitmap otherwise, so the notification always shows who
+     * sent it (Kuldeep: "notification sender profile pic ke saath
+     * aaye"). Never blocks on network.
+     */
+    fun senderPerson(
+        context: Context,
+        name: String,
+        imageUrl: String?,
+        senderId: String? = null
+    ): Person {
+        val bitmap = cachedAvatarBitmap(context, imageUrl)
+            ?: initialsBitmap(name)
+        return Person.Builder()
+            .setName(name.ifBlank { "ChatMe" })
+            .setKey(senderId?.ifBlank { null } ?: name)
+            .setIcon(IconCompat.createWithBitmap(circularBitmap(bitmap)))
+            .build()
+    }
+
+    /** MessagingStyle with the sender's avatar; group = conversation title. */
+    fun messagingStyle(
+        context: Context,
+        senderName: String,
+        senderImage: String?,
+        senderId: String?,
+        body: String,
+        conversationTitle: String? = null,
+        isGroup: Boolean = false
+    ): NotificationCompat.MessagingStyle {
+        val person = senderPerson(context, senderName, senderImage, senderId)
+        return NotificationCompat.MessagingStyle(person)
+            .setConversationTitle(conversationTitle)
+            .setGroupConversation(isGroup)
+            .addMessage(body, System.currentTimeMillis(), person)
+    }
+
+    private fun avatarCacheFile(context: Context, imageUrl: String): File {
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(imageUrl.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val dir = File(context.filesDir, "notif_avatars")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$hash.png")
+    }
+
+    /** Cached avatar only (no network); null when not downloaded yet. */
+    fun cachedAvatarBitmap(context: Context, imageUrl: String?): Bitmap? {
+        if (imageUrl.isNullOrBlank() || !imageUrl.startsWith("https://")) return null
+        return try {
+            val file = avatarCacheFile(context, imageUrl)
+            if (!file.exists() || file.length() == 0L) return null
+            BitmapFactory.decodeFile(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Downloads (bounded, https only) and caches the sender avatar.
+     * Call from a background thread; returns null on any failure so
+     * the initials fallback stays. The Firebase token is attached
+     * only for the exact storage host and redirects are not followed,
+     * so it can never leak to another host.
+     */
+    fun fetchAvatarBitmap(context: Context, imageUrl: String?): Bitmap? {
+        if (imageUrl.isNullOrBlank() || !imageUrl.startsWith("https://")) return null
+        cachedAvatarBitmap(context, imageUrl)?.let { return it }
+        return try {
+            val connection = URL(imageUrl).openConnection() as HttpURLConnection
+            connection.doInput = true
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 5_000
+            if (ChatMeCloudClient.isStorageUrl(imageUrl)) {
+                ChatMeCloudClient.getFirebaseTokenBlocking()?.let { token ->
+                    connection.setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            connection.connect()
+            if (connection.responseCode !in 200..299) {
+                connection.disconnect()
+                return null
+            }
+            val bytes = connection.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (total < MAX_ICON_BYTES) {
+                    val n = input.read(
+                        buffer, 0, minOf(buffer.size, MAX_ICON_BYTES - total)
+                    )
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    total += n
+                }
+                out.toByteArray()
+            }
+            connection.disconnect()
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sampleSize = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >= AVATAR_PX) {
+                sampleSize *= 2
+            }
+            val bitmap = BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            ) ?: return null
+            // Cache for the next notification from this sender.
+            runCatching {
+                FileOutputStream(avatarCacheFile(context, imageUrl)).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            bitmap
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Avatar fetch failed")
+            null
+        }
+    }
+
+    /** Circular crop so the avatar renders round like WhatsApp. */
+    fun circularBitmap(source: Bitmap): Bitmap {
+        val size = minOf(source.width, source.height)
+        if (size <= 0) return source
+        val squared = Bitmap.createBitmap(
+            source,
+            (source.width - size) / 2,
+            (source.height - size) / 2,
+            size, size
+        )
+        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        canvas.drawOval(RectF(0f, 0f, size.toFloat(), size.toFloat()), paint)
+        paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        canvas.drawBitmap(squared, Rect(0, 0, size, size), Rect(0, 0, size, size), paint)
+        return output
+    }
+
+    /** Initials avatar when the sender has no (cached) profile pic. */
+    fun initialsBitmap(name: String): Bitmap {
+        val initials = name.trim().split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifBlank { "C" }
+        val colors = intArrayOf(
+            0xFFEF6C00.toInt(), 0xFF00897B.toInt(), 0xFF3949AB.toInt(),
+            0xFF8E24AA.toInt(), 0xFFC62828.toInt(), 0xFF2E7D32.toInt()
+        )
+        val bitmap = Bitmap.createBitmap(AVATAR_PX, AVATAR_PX, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colors[Math.floorMod(name.hashCode(), colors.size)]
+        }
+        canvas.drawCircle(AVATAR_PX / 2f, AVATAR_PX / 2f, AVATAR_PX / 2f, bg)
+        val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = AVATAR_PX * 0.42f
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        val y = AVATAR_PX / 2f - (text.descent() + text.ascent()) / 2f
+        canvas.drawText(initials, AVATAR_PX / 2f, y, text)
+        return bitmap
     }
 
     fun init(context: Context) {
@@ -423,15 +625,12 @@ object ChatNotificationManager {
         val locked = isConversationLocked(context, gid)
         val groupTitle = if (locked) "ChatMe"
             else group.groupName.ifBlank { "Group Message" }
-        val senderLabel = if (!locked && group.lastMessageSenderName.isNotBlank()) {
-            "${group.lastMessageSenderName}: "
-        } else {
-            ""
-        }
+        // MessagingStyle shows the sender name itself; no "Name: "
+        // prefix needed in the preview any more.
         val preview = if (locked) {
             "🔒 New message"
         } else {
-            senderLabel + notificationPreview(
+            notificationPreview(
                 context, gid, group.lastMessage.ifBlank { "New message in group" }
             )
         }
@@ -442,6 +641,12 @@ object ChatNotificationManager {
             channelId = CHANNEL_GROUPS,
             title = groupTitle,
             message = preview,
+            senderName = if (locked) "ChatMe"
+                else group.lastMessageSenderName.ifBlank { groupTitle },
+            senderImage = null,
+            senderId = group.lastMessageSenderId,
+            conversationTitle = groupTitle,
+            isGroup = true,
             intentExtras = mapOf(
                 "groupId" to gid,
                 "groupName" to if (locked) "" else group.groupName,
@@ -496,6 +701,9 @@ object ChatNotificationManager {
             channelId = CHANNEL_CHATS,
             title = partnerName,
             message = preview,
+            senderName = partnerName,
+            senderImage = partnerAvatar.ifBlank { null },
+            senderId = partnerUid,
             intentExtras = mapOf(
                 "chatId" to cid,
                 "senderId" to partnerUid,
@@ -521,6 +729,9 @@ object ChatNotificationManager {
             channelId = CHANNEL_FRIENDS,
             title = title,
             message = body,
+            senderName = sender,
+            senderImage = req.senderProfileImage.ifBlank { null },
+            senderId = req.senderId,
             intentExtras = mapOf(
                 "type" to "friend_request"
             )
@@ -533,7 +744,12 @@ object ChatNotificationManager {
         channelId: String,
         title: String,
         message: String,
-        intentExtras: Map<String, String>
+        intentExtras: Map<String, String>,
+        senderName: String? = null,
+        senderImage: String? = null,
+        senderId: String? = null,
+        conversationTitle: String? = null,
+        isGroup: Boolean = false
     ) {
         val notifEnabled = context.getSharedPreferences("chatme_batchc_prefs", Context.MODE_PRIVATE)
             .getBoolean("notifications_enabled", true)
@@ -553,22 +769,59 @@ object ChatNotificationManager {
 
             val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
-            val builder = NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(R.drawable.ic_launcher_foreground)
-                .setContentTitle(title)
-                .setContentText(message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-                .setAutoCancel(true)
-                .setSound(soundUri)
-                .setVibrate(longArrayOf(0, 250, 150, 250))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(pendingIntent)
+            fun buildBuilder(onlyAlertOnce: Boolean): NotificationCompat.Builder {
+                val builder = NotificationCompat.Builder(context, channelId)
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .setContentTitle(title)
+                    .setContentText(message)
+                    .setAutoCancel(true)
+                    .setSound(soundUri)
+                    .setVibrate(longArrayOf(0, 250, 150, 250))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setOnlyAlertOnce(onlyAlertOnce)
+                    .setContentIntent(pendingIntent)
+                if (!senderName.isNullOrBlank()) {
+                    // Sender profile pic + name (MessagingStyle/Person);
+                    // cached pic or initials, never blocks on network.
+                    builder.setStyle(
+                        messagingStyle(
+                            context, senderName, senderImage, senderId,
+                            message, conversationTitle, isGroup
+                        )
+                    )
+                    cachedAvatarBitmap(context, senderImage)?.let {
+                        builder.setLargeIcon(circularBitmap(it))
+                    }
+                } else {
+                    builder.setStyle(
+                        NotificationCompat.BigTextStyle().bigText(message)
+                    )
+                }
+                return builder
+            }
 
             val notificationManager = NotificationManagerCompat.from(context)
-            notificationManager.notify(notificationId, builder.build())
+            notificationManager.notify(notificationId, buildBuilder(false).build())
             Log.d(TAG, "Notification delivered on channel $channelId")
+            // First notification from this sender: download + cache the
+            // profile pic, then update the same notification silently.
+            if (!senderName.isNullOrBlank() &&
+                !senderImage.isNullOrBlank() &&
+                cachedAvatarBitmap(context, senderImage) == null
+            ) {
+                val appContext = context.applicationContext
+                avatarScope.launch {
+                    if (fetchAvatarBitmap(appContext, senderImage) != null) {
+                        try {
+                            NotificationManagerCompat.from(appContext)
+                                .notify(notificationId, buildBuilder(true).build())
+                        } catch (_: SecurityException) {
+                        }
+                    }
+                }
+            }
         } catch (e: SecurityException) {
             Log.w(TAG, "Notification permission not granted yet: ${e.message}")
         } catch (e: Exception) {

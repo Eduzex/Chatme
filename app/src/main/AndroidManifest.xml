@@ -39,6 +39,22 @@
             </intent-filter>
         </service>
 
+        <!-- If the push backend sends a notification payload, Android
+             renders it itself while the app is background/killed and
+             ChatMeMessagingService never runs. Without these, that
+             tray notification lands on FCM's low-importance default
+             channel (silent, no heads-up) with a generic icon. Point
+             it at the high-importance chat channel + app icon. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="channel_direct_messages" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_launcher_foreground" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/purple_500" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale|uiMode"

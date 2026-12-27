@@ -589,13 +589,21 @@ object ChatMeCloudClient {
 
     /**
      * Push by recipient uid only: the sender never reads the
-     * recipient's FCM token (it lives in the owner-only
-     * users/{uid}/private/data, unreadable to senders). The backend
-     * must resolve targetUserId(s) -> token server-side, reading
-     * users/{uid}/private/data.fcmToken first and falling back to the
-     * legacy public users/{uid}.fcmToken only while that field is
-     * still present during migration; a present-but-blank private
-     * token means signed out and must not fall back.
+     * recipient's FCM token. The external backend (appmedo) resolves
+     * targetUserId(s) -> token server-side from the legacy public
+     * users/{uid}.fcmToken (dual-written by
+     * UserRepository.updateFcmToken; private/data alone is unreadable
+     * to it and pushes silently never arrived).
+     *
+     * Backend contract (cannot be changed from the client): relay
+     * [data] verbatim as FCM data fields, send with Android HIGH
+     * priority, and prefer a data-only message (or notification+data)
+     * so ChatMeMessagingService can render sender name + profile pic
+     * via MessagingStyle even when the app is killed. To make that
+     * possible regardless of how the backend maps fields, title/body
+     * and the sender fields are duplicated inside data, and explicit
+     * priority/channel hints ride at the top level; unknown fields
+     * are ignored by a backend that does not use them.
      */
     suspend fun sendPushNotification(
         targetUserId: String? = null,
@@ -607,12 +615,28 @@ object ChatMeCloudClient {
         if (targetUserId == null && targetUserIds.isNullOrEmpty()) return@withContext false
         try {
             val token = getFirebaseToken() ?: return@withContext false
+            val enrichedData = LinkedHashMap(data).apply {
+                putIfAbsent("title", title)
+                putIfAbsent("body", body)
+                // Recipient binding lets the receiving service drop a
+                // push delivered after an account switch.
+                if (targetUserId != null) putIfAbsent("recipientId", targetUserId)
+            }
             val jsonBody = JSONObject().apply {
                 if (targetUserId != null) put("targetUserId", targetUserId)
                 if (targetUserIds != null) put("targetUserIds", org.json.JSONArray(targetUserIds))
                 put("title", title)
                 put("body", body)
-                put("data", JSONObject(data))
+                // Hints for the backend's FCM payload: without HIGH
+                // priority Android may defer/drop data messages for a
+                // killed app; channelId keeps tray-rendered pushes on
+                // the high-importance chat channel.
+                put("priority", "high")
+                put("androidPriority", "high")
+                data["channelId"]?.let { put("channelId", it) }
+                data["senderName"]?.let { put("senderName", it) }
+                data["senderImage"]?.let { put("senderImage", it) }
+                put("data", JSONObject(enrichedData as Map<*, *>))
             }
             val request = Request.Builder()
                 .url("$PUSH_BASE_URL/api/v1/notifications/send")
@@ -621,6 +645,11 @@ object ChatMeCloudClient {
                 .build()
             executeCancellable(httpClient.newCall(request)).use { response ->
                 readBodyLimited(response.body, 16 * 1024)
+                if (!response.isSuccessful) {
+                    // Status only, never payload: a silent push failure
+                    // here is exactly "app band = no notification".
+                    Log.w(TAG, "Push backend rejected send: HTTP ${response.code}")
+                }
                 response.isSuccessful
             }
         } catch (e: CancellationException) {
