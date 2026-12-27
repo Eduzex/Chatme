@@ -20,7 +20,11 @@ data class User(
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val pinnedChatIds: List<String> = emptyList(),
     val fcmToken: String = "",
-    val publicKey: String = ""
+    val publicKey: String = "",
+    // Batch C privacy + backup pointer (fileId only, never a link)
+    val hideLastSeen: Boolean = false,
+    val hideSeen: Boolean = false,
+    val backupFileId: String = ""
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "uid" to uid,
@@ -35,6 +39,9 @@ data class User(
         "updatedAt" to updatedAt,
         "pinnedChatIds" to pinnedChatIds,
         "fcmToken" to fcmToken,
-        "publicKey" to publicKey
+        "publicKey" to publicKey,
+        "hideLastSeen" to hideLastSeen,
+        "hideSeen" to hideSeen,
+        "backupFileId" to backupFileId
     ).filterValues { it != null }
 }

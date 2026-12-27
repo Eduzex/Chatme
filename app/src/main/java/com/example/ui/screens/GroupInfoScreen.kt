@@ -277,7 +277,17 @@ fun GroupInfoScreen(
                                     if (isAdmin) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         IconButton(
-                                            onClick = { showEditDialog = true },
+                                            onClick = {
+                                                if (currentGroup.onlyAdminsEditInfo && !isAdmin) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Sirf admin group info badal sakta hai",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                } else {
+                                                    showEditDialog = true
+                                                }
+                                            },
                                             modifier = Modifier.size(28.dp)
                                         ) {
                                             Icon(
@@ -317,6 +327,15 @@ fun GroupInfoScreen(
                             }
                         }
 
+                        Spacer(modifier = Modifier.height(18.dp))
+                    }
+
+                    item {
+                        com.example.ui.components.GroupBatchCSection(
+                            group = currentGroup,
+                            currentUser = currentUser,
+                            groupRepository = groupRepository
+                        )
                         Spacer(modifier = Modifier.height(18.dp))
                     }
 

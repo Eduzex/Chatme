@@ -57,7 +57,7 @@ class UserRepository(
             db.collection("users").document(uid)
                 .snapshots()
                 .map { snapshot ->
-                    if (snapshot.exists()) snapshot.toObject(User::class.java) else null
+                    if (snapshot.exists()) runCatching { snapshot.toObject(User::class.java) }.getOrNull() else null
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.GET, path)
@@ -70,7 +70,7 @@ class UserRepository(
         val path = "users/$uid"
         return try {
             val doc = db.collection("users").document(uid).get().await()
-            if (doc.exists()) doc.toObject(User::class.java) else null
+            if (doc.exists()) runCatching { doc.toObject(User::class.java) }.getOrNull() else null
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
             null
@@ -176,6 +176,14 @@ class UserRepository(
 
     suspend fun updatePresence(isOnline: Boolean) {
         val uid = auth.currentUser?.uid ?: return
+        // Batch C: hide last-seen/online -> never publish presence.
+        if (appContext?.let { com.example.data.util.BatchCPrefs.hideLastSeen(it) } == true) {
+            try {
+                db.collection("users").document(uid)
+                    .update("isOnline", false).await()
+            } catch (e: Exception) { /* best effort */ }
+            return
+        }
         val path = "users/$uid"
         try {
             db.collection("users").document(uid).update(
@@ -261,7 +269,7 @@ class UserRepository(
                     .whereIn("uid", chunk)
                     .get()
                     .await()
-                result.addAll(snapshot.toObjects(User::class.java))
+                result.addAll(snapshot.documents.mapNotNull { doc -> runCatching { runCatching { doc.toObject(User::class.java) }.getOrNull() }.getOrNull() })
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "users")
             }
@@ -283,5 +291,24 @@ class UserRepository(
             handleFirestoreError(e, OperationType.UPDATE, path)
         }
     }
-}
 
+    // ---- Batch C privacy + backup pointer ----
+    suspend fun updatePrivacy(hideLastSeen: Boolean, hideSeen: Boolean): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Login required"))
+        return try {
+            db.collection("users").document(uid).update(
+                mapOf("hideLastSeen" to hideLastSeen, "hideSeen" to hideSeen)
+            ).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun setBackupFileId(fileId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Login required"))
+        return try {
+            db.collection("users").document(uid).update("backupFileId", fileId).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+}

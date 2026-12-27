@@ -195,11 +195,11 @@ class GroupRepository(
                 .whereArrayContains("members", uid)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(Group::class.java).sortedByDescending { it.lastMessageTime }
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Group::class.java) }.getOrNull() }.sortedByDescending { it.lastMessageTime }
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
+                    emit(emptyList())
                 }
         )
     }
@@ -210,11 +210,11 @@ class GroupRepository(
             db.collection("groups").document(groupId)
                 .snapshots()
                 .map { snapshot ->
-                    if (snapshot.exists()) snapshot.toObject(Group::class.java) else null
+                    if (snapshot.exists()) runCatching { snapshot.toObject(Group::class.java) }.getOrNull() else null
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.GET, path)
-                    throw error
+                    emit(null)
                 }
         )
     }
@@ -229,7 +229,7 @@ class GroupRepository(
                 .map { snapshot ->
                     val now = com.google.firebase.Timestamp.now()
                     val key = groupKey(groupId, createIfMissing = false)
-                    snapshot.toObjects(GroupMessage::class.java)
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(GroupMessage::class.java) }.getOrNull() }
                         .filter { it.expiresAt == null || it.expiresAt > now }
                         .map { msg ->
                             if (msg.encrypted && msg.encText.isNotBlank()) {
@@ -243,7 +243,7 @@ class GroupRepository(
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
+                    emit(emptyList())
                 }
         )
     }
@@ -742,4 +742,128 @@ class GroupRepository(
             android.util.Log.w("GroupRepo", "Expiry cleanup skipped: ${e.message}")
         }
     }
+
+    // ---- Batch C: polls, admin permissions, invite/join approval ----
+
+    suspend fun createPoll(groupId: String, question: String, options: List<String>): Result<Unit> {
+        val uid = requireUserId()
+        val clean = options.map { it.trim() }.filter { it.isNotEmpty() }.take(6)
+        if (question.isBlank() || clean.size < 2) {
+            return Result.failure(IllegalStateException("Poll me question aur kam se kam 2 options chahiye"))
+        }
+        return try {
+            val me = db.collection("users").document(uid).get().await()
+            val messageId = UUID.randomUUID().toString()
+            db.collection("groups").document(groupId).collection("messages")
+                .document(messageId).set(
+                    mapOf(
+                        "messageId" to messageId, "groupId" to groupId,
+                        "senderId" to uid,
+                        "senderName" to (me.getString("fullName") ?: ""),
+                        "senderProfileImage" to (me.getString("profileImage") ?: ""),
+                        "text" to question.trim(), "messageType" to "poll",
+                        "pollQuestion" to question.trim(), "pollOptions" to clean,
+                        "pollVotes" to emptyMap<String, Long>(),
+                        "timestamp" to FieldValue.serverTimestamp(),
+                        "seen" to false, "delivered" to true
+                    )
+                ).await()
+            db.collection("groups").document(groupId).update(
+                mapOf(
+                    "lastMessage" to "📊 " + question.trim(),
+                    "lastMessageSenderId" to uid,
+                    "lastMessageTime" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun votePoll(groupId: String, message: GroupMessage, optionIndex: Int) {
+        val uid = requireUserId()
+        try {
+            db.collection("groups").document(groupId).collection("messages")
+                .document(message.messageId)
+                .update("pollVotes.$uid", optionIndex.toLong()).await()
+        } catch (e: Exception) {
+            android.util.Log.w("GroupRepo", "Poll vote failed: ${e.message}")
+        }
+    }
+
+    suspend fun setGroupAdminSettings(
+        groupId: String, onlyAdminsMessage: Boolean,
+        onlyAdminsEditInfo: Boolean, joinApprovalRequired: Boolean
+    ): Result<Unit> = try {
+        db.collection("groups").document(groupId).update(
+            mapOf(
+                "onlyAdminsMessage" to onlyAdminsMessage,
+                "onlyAdminsEditInfo" to onlyAdminsEditInfo,
+                "joinApprovalRequired" to joinApprovalRequired
+            )
+        ).await()
+        Result.success(Unit)
+    } catch (e: Exception) { Result.failure(e) }
+
+    /** Returns existing invite code or creates one + groupInvites lookup doc. */
+    suspend fun ensureInviteCode(groupId: String): Result<String> = try {
+        val doc = db.collection("groups").document(groupId).get().await()
+        val existing = doc.getString("inviteCode").orEmpty()
+        if (existing.isNotBlank()) {
+            Result.success(existing)
+        } else {
+            val code = UUID.randomUUID().toString().replace("-", "").take(10).uppercase()
+            db.collection("groups").document(groupId).update("inviteCode", code).await()
+            db.collection("groupInvites").document(code).set(
+                mapOf("groupId" to groupId, "createdAt" to FieldValue.serverTimestamp())
+            ).await()
+            Result.success(code)
+        }
+    } catch (e: Exception) { Result.failure(e) }
+
+    /** Join by invite code; returns "joined" or "pending" (approval on). */
+    suspend fun joinGroupByInvite(code: String): Result<String> {
+        val uid = requireUserId()
+        return try {
+            val invite = db.collection("groupInvites")
+                .document(code.trim().uppercase()).get().await()
+            val groupId = invite.getString("groupId")
+                ?: return Result.failure(IllegalStateException("Invite code galat hai"))
+            val ref = db.collection("groups").document(groupId)
+            val group = ref.get().await()
+            val members = (group.get("members") as? List<*>)
+                ?.mapNotNull { it?.toString() } ?: emptyList()
+            if (uid in members) return Result.success("joined")
+            if (group.getBoolean("joinApprovalRequired") == true) {
+                ref.update("pendingMembers", FieldValue.arrayUnion(uid)).await()
+                Result.success("pending")
+            } else {
+                ref.update(
+                    mapOf(
+                        "members" to FieldValue.arrayUnion(uid),
+                        "memberCount" to (members.size + 1).toLong()
+                    )
+                ).await()
+                Result.success("joined")
+            }
+        } catch (e: Exception) { Result.failure(e) }
+    }
+
+    suspend fun approvePendingMember(groupId: String, memberUid: String, approve: Boolean): Result<Unit> = try {
+        val ref = db.collection("groups").document(groupId)
+        if (approve) {
+            val members = (ref.get().await().get("members") as? List<*>)
+                ?.mapNotNull { it?.toString() } ?: emptyList()
+            ref.update(
+                mapOf(
+                    "pendingMembers" to FieldValue.arrayRemove(memberUid),
+                    "members" to FieldValue.arrayUnion(memberUid),
+                    "memberCount" to (members.size + 1).toLong()
+                )
+            ).await()
+        } else {
+            ref.update("pendingMembers", FieldValue.arrayRemove(memberUid)).await()
+        }
+        Result.success(Unit)
+    } catch (e: Exception) { Result.failure(e) }
+
 }

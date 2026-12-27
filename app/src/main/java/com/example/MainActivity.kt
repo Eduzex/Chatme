@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,7 +86,7 @@ sealed class AppDestination {
     object Settings : AppDestination()
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     private lateinit var userRepository: UserRepository
     private var externalDestination by mutableStateOf<AppDestination?>(null)
@@ -135,9 +136,24 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(AppThemeMode.valueOf(saved ?: AppThemeMode.SYSTEM.name))
             }
 
+            var appearanceTick by remember { mutableIntStateOf(0) }
+            val wallpaper = remember(appearanceTick) {
+                com.example.data.util.BatchCPrefs.wallpaper(this@MainActivity)
+            }
+            val fontScale = remember(appearanceTick) {
+                com.example.data.util.BatchCPrefs.fontScale(this@MainActivity)
+            }
             LinkUpMessengerTheme(themeMode = themeMode) {
+              androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides
+                    androidx.compose.ui.unit.Density(
+                        density = androidx.compose.ui.platform.LocalDensity.current.density,
+                        fontScale = fontScale
+                    )
+              ) {
                 GlassBackground(
-                    modifier = Modifier.safeDrawingPadding()
+                    modifier = Modifier.safeDrawingPadding(),
+                    wallpaper = wallpaper
                 ) {
                     LinkUpMessengerApp(
                         userRepository = userRepository,
@@ -147,9 +163,11 @@ class MainActivity : ComponentActivity() {
                         onThemeModeChanged = { newMode ->
                             themeMode = newMode
                             sharedPreferences.edit().putString("theme_mode", newMode.name).apply()
-                        }
+                        },
+                        onAppearanceChanged = { appearanceTick++ }
                     )
                 }
+              }
             }
         }
     }
@@ -213,7 +231,8 @@ fun LinkUpMessengerApp(
     currentThemeMode: AppThemeMode,
     externalDestination: AppDestination? = null,
     onConsumedExternalDestination: () -> Unit,
-    onThemeModeChanged: (AppThemeMode) -> Unit
+    onThemeModeChanged: (AppThemeMode) -> Unit,
+    onAppearanceChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -361,6 +380,17 @@ fun LinkUpMessengerApp(
         }
     }
 
+    // Batch C app lock gate (only once signed in and past splash/auth).
+    val appLockActive = currentAuthUser != null &&
+        destination != AppDestination.Splash &&
+        destination != AppDestination.Auth &&
+        com.example.data.util.BatchCPrefs.appLockEnabled(context) &&
+        com.example.data.util.BatchCPrefs.hasPin(context)
+    com.example.ui.components.LockGate(
+        locked = appLockActive,
+        title = "ChatMe locked hai",
+        onBack = { }
+    ) {
     AnimatedContent(
         targetState = destination,
         transitionSpec = { fadeIn() togetherWith fadeOut() },
@@ -442,7 +472,10 @@ fun LinkUpMessengerApp(
                         },
                         onNavigateToSettings = {
                             destination = AppDestination.Settings
-                        }
+                        },
+                        currentThemeMode = currentThemeMode,
+                        onThemeModeChanged = onThemeModeChanged,
+                        onAppearanceChanged = onAppearanceChanged
                     )
                 }
             }
@@ -536,12 +569,14 @@ fun LinkUpMessengerApp(
                         onLogout = {
                             destination = AppDestination.Auth
                         },
-                        onBack = { destination = AppDestination.Home }
+                        onBack = { destination = AppDestination.Home },
+                        onAppearanceChanged = onAppearanceChanged
                     )
                 } else {
                     destination = AppDestination.Home
                 }
             }
         }
+    }
     }
 }

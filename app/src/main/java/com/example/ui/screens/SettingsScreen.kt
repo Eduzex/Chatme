@@ -78,7 +78,8 @@ fun SettingsScreen(
     onThemeModeChanged: (AppThemeMode) -> Unit,
     userRepository: UserRepository,
     onLogout: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onAppearanceChanged: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -377,6 +378,12 @@ fun SettingsScreen(
                 }
             }
 
+            com.example.ui.components.BatchCSettingsSection(
+                currentUser = currentUser,
+                userRepository = userRepository,
+                onAppearanceChanged = onAppearanceChanged
+            )
+
             Spacer(modifier = Modifier.height(24.dp))
 
             // Account & Logout
@@ -439,7 +446,7 @@ fun SettingsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "ChatMe Pro v2.0",
+                    text = "ChatMe Pro v1.4",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

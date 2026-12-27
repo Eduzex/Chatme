@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 
 /**
  * Cream Honey glassmorphism backdrop: soft cream-yellow gradient with warm
@@ -16,13 +17,23 @@ import androidx.compose.ui.graphics.Color
  * expensive real-time blur (safe on low-end phones).
  */
 @Composable
-fun GlassBackground(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+fun GlassBackground(
+    modifier: Modifier = Modifier,
+    wallpaper: String = "cream",
+    content: @Composable () -> Unit
+) {
+    val gradient = when (wallpaper) {
+        "mint" -> listOf(Color(0xFFF2FBF7), Color(0xFFD9F2E6), Color(0xFFF2FBF7))
+        "peach" -> listOf(Color(0xFFFFF6F0), Color(0xFFFFE3D3), Color(0xFFFFF6F0))
+        "pattern" -> listOf(Color(0xFFFFF9EC), Color(0xFFFFEFC4), Color(0xFFFFF9EC))
+        else -> listOf(Color(0xFFFFF9EC), Color(0xFFFFF1CF), Color(0xFFFFF9EC))
+    }
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFFFFF9EC), Color(0xFFFFF1CF), Color(0xFFFFF9EC))
+                    colors = gradient
                 )
             )
     ) {
@@ -54,6 +65,20 @@ fun GlassBackground(modifier: Modifier = Modifier, content: @Composable () -> Un
                 radius = size.width * 0.55f,
                 center = Offset(size.width * 0.15f, size.height * 0.38f)
             )
+        }
+        if (wallpaper == "pattern") {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val step = 56.dp.toPx()
+                var y = step / 2
+                while (y < size.height) {
+                    var x = step / 2
+                    while (x < size.width) {
+                        drawCircle(Color(0xFFF2B705).copy(alpha = 0.12f), 4.dp.toPx(), Offset(x, y))
+                        x += step
+                    }
+                    y += step
+                }
+            }
         }
         content()
     }

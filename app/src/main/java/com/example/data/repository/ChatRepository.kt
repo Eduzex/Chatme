@@ -141,11 +141,11 @@ class ChatRepository(
                 .whereArrayContains("participants", uid)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(Chat::class.java).sortedByDescending { it.lastMessageTime }
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Chat::class.java) }.getOrNull() }.sortedByDescending { it.lastMessageTime }
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
+                    emit(emptyList())
                 }
         )
     }
@@ -203,7 +203,7 @@ class ChatRepository(
                 .map { snapshot ->
                     val now = com.google.firebase.Timestamp.now()
                     val key = partnerSharedKey(chatId)
-                    snapshot.toObjects(Message::class.java)
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Message::class.java) }.getOrNull() }
                         .filter { it.expiresAt == null || it.expiresAt > now }
                         .map { msg ->
                             if (msg.encrypted && msg.encText.isNotBlank()) {
@@ -217,7 +217,7 @@ class ChatRepository(
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
+                    emit(emptyList())
                 }
         )
     }
@@ -233,6 +233,8 @@ class ChatRepository(
     }
 
     suspend fun markAllIncomingSeen(chatId: String, currentUserId: String) {
+        // Batch C: hide-seen -> do not send blue ticks.
+        if (appContext?.let { com.example.data.util.BatchCPrefs.hideSeen(it) } == true) return
         try {
             val unreadDocs = db.collection("chats").document(chatId)
                 .collection("messages")
@@ -561,6 +563,7 @@ class ChatRepository(
     }
 
     suspend fun markMessageSeen(chatId: String, messageId: String) {
+        if (appContext?.let { com.example.data.util.BatchCPrefs.hideSeen(it) } == true) return
         val path = "chats/$chatId/messages/$messageId"
         try {
             db.collection("chats").document(chatId)
@@ -577,7 +580,7 @@ class ChatRepository(
     fun observeChat(chatId: String): Flow<Chat?> = flow {
         emitAll(
             db.collection("chats").document(chatId).snapshots()
-                .map { it.toObject(Chat::class.java) }
+                .map { runCatching { it.toObject(Chat::class.java) }.getOrNull() }
                 .catch { throw it }
         )
     }
@@ -796,7 +799,7 @@ class ChatRepository(
                 .snapshots()
                 .map { snapshot ->
                     val now = com.google.firebase.Timestamp.now()
-                    snapshot.toObjects(Status::class.java)
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Status::class.java) }.getOrNull() }
                         .filter { it.expiresAt == null || it.expiresAt > now }
                 }
                 .catch { throw it }

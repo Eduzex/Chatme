@@ -171,7 +171,11 @@ fun ChatsScreen(
     }
 
     val pinnedList = filteredChats.filter { pinnedChatIds.contains(it.chatId) }
-    val regularDirectList = filteredChats.filter { !pinnedChatIds.contains(it.chatId) }
+    val regularDirectList = when (selectedFilterIndex) {
+        3 -> filteredChats.filter { (it.unreadCount[currentUser.uid] ?: 0L) > 0L }
+        4 -> pinnedList
+        else -> filteredChats.filter { !pinnedChatIds.contains(it.chatId) }
+    }
 
     Box(
         modifier = Modifier
@@ -276,6 +280,26 @@ fun ChatsScreen(
                     shape = RoundedCornerShape(14.dp)
                 )
                 FilterChip(
+                    selected = selectedFilterIndex == 3,
+                    onClick = { selectedFilterIndex = 3 },
+                    label = { Text("Unread") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                FilterChip(
+                    selected = selectedFilterIndex == 4,
+                    onClick = { selectedFilterIndex = 4 },
+                    label = { Text("Favourites") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                FilterChip(
                     selected = selectedFilterIndex == 1,
                     onClick = { selectedFilterIndex = 1 },
                     label = { Text("Direct (${chats.size})") },
@@ -364,8 +388,23 @@ fun ChatsScreen(
                 }
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("🗄️", modifier = Modifier.padding(end = 14.dp))
+                            Text(
+                                "Archived",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                    }
                     // Pinned Direct Chats
-                    if (selectedFilterIndex != 2 && pinnedList.isNotEmpty()) {
+                    if (selectedFilterIndex != 2 && selectedFilterIndex != 3 && selectedFilterIndex != 4 && pinnedList.isNotEmpty()) {
                         item {
                             Row(
                                 modifier = Modifier
@@ -409,7 +448,7 @@ fun ChatsScreen(
                     }
 
                     // Group Chats Section
-                    if (selectedFilterIndex != 1 && filteredGroups.isNotEmpty()) {
+                    if (selectedFilterIndex != 1 && selectedFilterIndex != 3 && selectedFilterIndex != 4 && filteredGroups.isNotEmpty()) {
                         if (selectedFilterIndex == 0) {
                             item {
                                 Row(

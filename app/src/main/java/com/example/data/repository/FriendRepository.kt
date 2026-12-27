@@ -126,7 +126,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 .whereEqualTo("receiverId", uid)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(FriendRequest::class.java).filter { it.status == "pending" }
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(FriendRequest::class.java) }.getOrNull() }.filter { it.status == "pending" }
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
@@ -142,7 +142,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 .whereEqualTo("senderId", uid)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(FriendRequest::class.java)
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(FriendRequest::class.java) }.getOrNull() }
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
@@ -289,7 +289,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 .whereEqualTo("uid", uid)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(Friend::class.java)
+                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Friend::class.java) }.getOrNull() }
                 }
                 .catch { error ->
                     if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)

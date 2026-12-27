@@ -160,6 +160,7 @@ fun ChatConversationScreen(
     val prefs = remember {
         context.getSharedPreferences("chatme_chat_prefs", android.content.Context.MODE_PRIVATE)
     }
+    var chatUnlocked by remember(chatId) { mutableStateOf(false) }
     var screenshotBlock by remember {
         mutableStateOf(prefs.getBoolean("screenshot_block_$chatId", false))
     }
@@ -400,13 +401,16 @@ fun ChatConversationScreen(
                     )
                 }
             }
-            activity.registerScreenCaptureCallback(context.mainExecutor, callback)
+            // Guarded: missing DETECT_SCREEN_CAPTURE used to crash chat open.
+            runCatching {
+                activity.registerScreenCaptureCallback(context.mainExecutor, callback)
+            }.onFailure { callback = null }
         }
         onDispose {
             if (activity != null && callback != null &&
                 android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
             ) {
-                activity.unregisterScreenCaptureCallback(callback)
+                runCatching { activity.unregisterScreenCaptureCallback(callback) }
             }
             activity?.window?.clearFlags(
                 android.view.WindowManager.LayoutParams.FLAG_SECURE
@@ -425,6 +429,21 @@ fun ChatConversationScreen(
         isPartnerOnline -> "Online"
         partnerUser?.lastSeen != null -> "Last seen ${formatTimestamp(partnerUser?.lastSeen)}"
         else -> "Offline"
+    }
+
+    // Batch C chat lock: PIN/biometric gate before showing the chat.
+    if (!chatUnlocked &&
+        com.example.data.util.BatchCPrefs.chatLocked(context, chatId) &&
+        com.example.data.util.BatchCPrefs.hasPin(context)
+    ) {
+        com.example.ui.components.LockGate(
+            locked = true,
+            title = "Ye chat locked hai",
+            onBack = onBack
+        ) {
+            androidx.compose.runtime.SideEffect { chatUnlocked = true }
+        }
+        return
     }
 
     Scaffold(
@@ -521,6 +540,35 @@ fun ChatConversationScreen(
                                         .putBoolean(
                                             "screenshot_block_$chatId", screenshotBlock
                                         ).apply()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (com.example.data.util.BatchCPrefs
+                                                .chatLocked(context, chatId)
+                                        ) "✓ Chat lock ON" else "Chat lock"
+                                    )
+                                },
+                                onClick = {
+                                    showChatMenu = false
+                                    if (!com.example.data.util.BatchCPrefs.hasPin(context)) {
+                                        Toast.makeText(
+                                            context,
+                                            "Pehle Settings me PIN set karo",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } else {
+                                        val nowLocked = !com.example.data.util.BatchCPrefs
+                                            .chatLocked(context, chatId)
+                                        com.example.data.util.BatchCPrefs
+                                            .setChatLocked(context, chatId, nowLocked)
+                                        Toast.makeText(
+                                            context,
+                                            if (nowLocked) "Chat lock ON 🔒" else "Chat lock OFF",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 }
                             )
                         }

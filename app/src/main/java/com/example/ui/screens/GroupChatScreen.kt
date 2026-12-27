@@ -136,6 +136,7 @@ fun GroupChatScreen(
     var forwardTarget by remember { mutableStateOf<GroupMessage?>(null) }
     var viewOnceToggle by remember { mutableStateOf(false) }
     var showGroupMenu by remember { mutableStateOf(false) }
+    var showPollDialog by remember { mutableStateOf(false) }
     var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val chatRepository = remember { com.example.data.repository.ChatRepository(context) }
 
@@ -300,6 +301,13 @@ fun GroupChatScreen(
                             expanded = showGroupMenu,
                             onDismissRequest = { showGroupMenu = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("📊 Poll banao") },
+                                onClick = {
+                                    showGroupMenu = false
+                                    showPollDialog = true
+                                }
+                            )
                             Text(
                                 "Disappearing messages",
                                 style = MaterialTheme.typography.labelMedium,
@@ -507,8 +515,20 @@ fun GroupChatScreen(
                         value = inputText,
                         onValueChange = { inputText = it },
                         placeholder = {
-                            Text(if (selectedImageUri != null) "Add a caption..." else "Message group...")
+                            Text(
+                                when {
+                                    groupDetails?.onlyAdminsMessage == true &&
+                                        !(groupDetails?.adminIds?.contains(currentUser.uid) == true ||
+                                            groupDetails?.createdBy == currentUser.uid) ->
+                                        "Sirf admins message bhej sakte hain"
+                                    selectedImageUri != null -> "Add a caption..."
+                                    else -> "Message group..."
+                                }
+                            )
                         },
+                        enabled = !(groupDetails?.onlyAdminsMessage == true &&
+                            !(groupDetails?.adminIds?.contains(currentUser.uid) == true ||
+                                groupDetails?.createdBy == currentUser.uid)),
                         shape = RoundedCornerShape(24.dp),
                         maxLines = 4,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -547,7 +567,11 @@ fun GroupChatScreen(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val canSend = (inputText.isNotBlank() || selectedImageUri != null) && !isSending
+                    val isGroupAdmin = groupDetails?.adminIds?.contains(currentUser.uid) == true ||
+                        groupDetails?.createdBy == currentUser.uid
+                    val messagingBlocked = groupDetails?.onlyAdminsMessage == true && !isGroupAdmin
+                    val canSend = (inputText.isNotBlank() || selectedImageUri != null) &&
+                        !isSending && !messagingBlocked
 
                     FloatingActionButton(
                         onClick = {
@@ -659,7 +683,45 @@ fun GroupChatScreen(
                             GroupUnreadMessagesDivider()
                         }
                         val isMine = message.senderId == currentUser.uid
-                        GroupMessageBubble(
+                        if (message.messageType == "poll" && !message.deleted) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = if (isMine) Alignment.CenterEnd else Alignment.CenterStart
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.85f)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(
+                                            if (isMine) Color(0xFFFFE9A8)
+                                            else MaterialTheme.colorScheme.surface
+                                        )
+                                        .padding(12.dp)
+                                ) {
+                                    Column {
+                                        if (!isMine && message.senderName.isNotBlank()) {
+                                            Text(
+                                                message.senderName,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                        }
+                                        com.example.ui.components.PollBubble(
+                                            message = message,
+                                            currentUid = currentUser.uid,
+                                            onVote = { index ->
+                                                scope.launch {
+                                                    groupRepository.votePoll(groupId, message, index)
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                        } else GroupMessageBubble(
                             message = message,
                             isMine = isMine,
                             currentUserId = currentUser.uid,
@@ -717,6 +779,25 @@ fun GroupChatScreen(
                         )
                     }
                 }
+            }
+
+            if (showPollDialog) {
+                com.example.ui.components.CreatePollDialog(
+                    onDismiss = { showPollDialog = false },
+                    onCreate = { question, options ->
+                        showPollDialog = false
+                        scope.launch {
+                            val res = groupRepository.createPoll(groupId, question, options)
+                            if (res.isFailure) {
+                                Toast.makeText(
+                                    context,
+                                    res.exceptionOrNull()?.message ?: "Poll nahi bana",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                )
             }
 
             actionMessage?.let { msg ->

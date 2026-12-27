@@ -53,7 +53,8 @@ import com.example.ui.theme.OnlineGreen
 fun ProfileScreen(
     currentUser: User,
     onNavigateToEditProfile: () -> Unit,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    onScanResult: (String) -> Unit = {}
 ) {
     Box(
         modifier = Modifier
@@ -200,6 +201,11 @@ fun ProfileScreen(
                     )
                 }
             }
+
+            com.example.ui.components.ProfileQrCard(
+                currentUser = currentUser,
+                onScanResult = onScanResult
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 

@@ -21,6 +21,12 @@ data class Group(
     val lastMessageSenderName: String = "",
     val unreadCount: Map<String, Long> = emptyMap(),
     val disappearingSeconds: Long = 0L,
+    // Batch C: admin permissions + invite/join approval
+    val onlyAdminsMessage: Boolean = false,
+    val onlyAdminsEditInfo: Boolean = false,
+    val inviteCode: String = "",
+    val joinApprovalRequired: Boolean = false,
+    val pendingMembers: List<String> = emptyList(),
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -60,5 +66,9 @@ data class GroupMessage(
     val deleted: Boolean = false,
     val viewOnce: Boolean = false,
     val viewedBy: List<String> = emptyList(),
-    val expiresAt: Timestamp? = null
+    val expiresAt: Timestamp? = null,
+    // Batch C poll (messageType == "poll")
+    val pollQuestion: String = "",
+    val pollOptions: List<String> = emptyList(),
+    val pollVotes: Map<String, Long> = emptyMap()
 )

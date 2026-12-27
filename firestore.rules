@@ -50,6 +50,15 @@ service cloud.firestore {
       allow create, update, delete: if isSignedIn();
     }
 
+    // Batch C: group docs may carry onlyAdminsMessage, onlyAdminsEditInfo,
+    // inviteCode, joinApprovalRequired, pendingMembers; group messages may
+    // be polls (pollQuestion/pollOptions/pollVotes). User docs may carry
+    // hideLastSeen, hideSeen, backupFileId. Invite lookup by code:
+    match /groupInvites/{inviteCode} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isSignedIn();
+    }
+
     // GROUPS COLLECTION & MESSAGES
     match /groups/{groupId} {
       allow get, list: if isSignedIn();
