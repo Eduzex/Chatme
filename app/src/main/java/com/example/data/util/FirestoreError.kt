@@ -23,7 +23,8 @@ enum class OperationType(val value: String) {
  * same shape as before for any caller that inspects it.
  */
 fun handleFirestoreError(
-    exception: Exception,
+    // Throwable, not Exception: Flow.catch hands callers a Throwable.
+    exception: Throwable,
     operationType: OperationType,
     path: String?
 ): String {
