@@ -227,6 +227,21 @@ fun SettingsScreen(
             // No theme picker: ChatMe is Cream Honey light only, so a
             // System/Light/Dark choice that changes nothing would lie.
 
+            // Error / crash log (share/copy/clear)
+            Text(
+                text = "DIAGNOSTICS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                ),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            com.example.ui.components.ErrorLogSection()
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+
             // Privacy Section
             Text(
                 text = "PRIVACY & VISIBILITY",
@@ -420,20 +435,6 @@ fun SettingsScreen(
                     onAppearanceChanged = onAppearanceChanged
                 )
             }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Error / crash log (share/copy/clear)
-            Text(
-                text = "DIAGNOSTICS",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                ),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(bottom = 8.dp)
-            )
-            com.example.ui.components.ErrorLogSection()
 
             Spacer(modifier = Modifier.height(24.dp))
 

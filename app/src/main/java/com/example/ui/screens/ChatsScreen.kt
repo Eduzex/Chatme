@@ -54,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -978,7 +979,11 @@ fun ChatCard(
         .chatLocked(cardContext, chat.chatId)
     val displayName = if (isLockedChat) "🔒 Locked" else partnerName
     val displayAvatar = if (isLockedChat) "" else partnerAvatar
+    var typingNow by remember(chat.chatId) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(chat.chatId) { while (true) { typingNow = System.currentTimeMillis(); kotlinx.coroutines.delay(1_000) } }
+    val partnerTyping = !isLockedChat && com.example.ui.components.isTypingFresh(chat.typing[partnerUid] ?: 0L, typingNow)
     val lastMsgText = if (isLockedChat) "🔒 Locked"
+        else if (partnerTyping) "typing…"
         else chat.lastMessage.ifBlank { "Started a conversation" }
     // Streak flame only while the streak is alive (today/yesterday).
     // Calendar instead of java.time: minSdk 24 has no java.time without
@@ -1130,7 +1135,11 @@ fun GroupCard(
     val unread = if (isLockedGroup) 0L
         else (group.unreadCount[currentUserId] ?: 0L).coerceAtLeast(0L)
     val displayName = if (isLockedGroup) "🔒 Locked" else group.groupName
+    var typingNow by remember(group.groupId) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(group.groupId) { while (true) { typingNow = System.currentTimeMillis(); kotlinx.coroutines.delay(1_000) } }
+    val groupTyping = !isLockedGroup && group.typing.any { (u, at) -> u != currentUserId && com.example.ui.components.isTypingFresh(at, typingNow) }
     val lastMsgText = if (isLockedGroup) "🔒 Locked"
+        else if (groupTyping) "typing…"
         else if (group.lastMessageSenderName.isNotEmpty() && group.lastMessage.isNotEmpty()) {
             "${group.lastMessageSenderName}: ${group.lastMessage}"
         } else group.lastMessage.ifBlank { "Group created" }

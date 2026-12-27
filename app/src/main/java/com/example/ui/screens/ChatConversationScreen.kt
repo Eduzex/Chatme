@@ -636,7 +636,7 @@ private fun ChatConversationContent(
 
     // Typing heartbeat send: debounced, repeats while text stays,
     // cleared when the composer empties / blocks / gates.
-    LaunchedEffect(inputText, gated, chatBlocked) {
+    LaunchedEffect(inputText.isNotBlank(), gated, chatBlocked) {
         if (gated || chatBlocked || inputText.isBlank()) {
             if (!gated && stillSameAccount()) {
                 runCatching { chatRepository.setTyping(chatId, false) }

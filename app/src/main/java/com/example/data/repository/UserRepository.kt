@@ -406,8 +406,6 @@ class UserRepository(
                     )
                 }
                 val existingDoc = tx.get(userRef)
-                // Read now: transaction reads must precede all writes.
-                val privateDoc = tx.get(privateRef(uid))
                 val oldHandle = existingDoc.getString("userId")
                     ?.trim()?.removePrefix("@")?.lowercase().orEmpty()
                 if (oldHandle.isNotBlank() && oldHandle != cleanHandle &&
@@ -428,32 +426,9 @@ class UserRepository(
                     ),
                     SetOptions.merge()
                 )
-                val privatePayload = mutableMapOf<String, Any>(
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                val privNow = parsePrivate(privateDoc)
-                val privValues = mapOf(
-                    "email" to privNow.email,
-                    "fcmToken" to privNow.fcmToken,
-                    "backupFileId" to privNow.backupFileId
-                )
-                for (field in PRIVATE_FIELDS) {
-                    val legacyValue = existingDoc.getString(field).orEmpty()
-                    if (legacyValue.isNotBlank() &&
-                        privValues[field].isNullOrBlank()
-                    ) {
-                        privatePayload[field] = legacyValue
-                    }
-                }
-                // Fresh auth email wins over any migrated copy.
-                if (email.isNotBlank()) privatePayload["email"] = email
-                tx.set(privateRef(uid), privatePayload, SetOptions.merge())
                 val payload = mutableMapOf<String, Any>(
                     "uid" to uid,
                     "fullName" to fullName.trim().take(50),
-                    "email" to FieldValue.delete(),
-                    "fcmToken" to FieldValue.delete(),
-                    "backupFileId" to FieldValue.delete(),
                     "userId" to cleanHandle,
                     "bio" to bio.trim().take(300),
                     "profileImage" to profileImage,
@@ -475,6 +450,16 @@ class UserRepository(
                 null
             }.await()
 
+            // Private-data migration best-effort AFTER profile save, so
+            // undeployed/strict rules on private/data can never block
+            // saving name/photo/bio.
+            runCatching {
+                val priv = mutableMapOf<String, Any>(
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (email.isNotBlank()) priv["email"] = email
+                privateRef(uid).set(priv, SetOptions.merge()).await()
+            }
             // Synchronize updated avatar/name to friends + pending requests,
             // chunked under the 500-write batch limit. Best effort.
             syncProfileEverywhere(uid, fullName.trim().take(50), profileImage)
@@ -508,6 +493,13 @@ class UserRepository(
                 .forEach { doc ->
                     updates += doc.reference to mapOf(
                         "receiverName" to name, "receiverProfileImage" to image
+                    )
+                }
+            db.collection("chats").whereArrayContains("participants", uid).get().await()
+                .documents.forEach { doc ->
+                    updates += doc.reference to mapOf(
+                        "participantDetails.$uid.name" to name,
+                        "participantDetails.$uid.profileImage" to image
                     )
                 }
             for (chunk in updates.chunked(450)) {

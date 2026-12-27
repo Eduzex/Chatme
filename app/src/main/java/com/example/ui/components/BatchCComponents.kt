@@ -105,7 +105,7 @@ internal fun attemptClientMessageId(
 internal fun isTypingFresh(heartbeatMs: Long, nowMs: Long): Boolean {
     if (heartbeatMs <= 0L) return false
     val age = nowMs - heartbeatMs
-    return age in -6_000L..6_000L
+    return age in -10_000L..10_000L
 }
 
 /**
@@ -243,6 +243,7 @@ fun EmptyDetailPane(title: String = "No chat selected", subtitle: String = "Left
 fun PollBubble(
     message: GroupMessage,
     currentUid: String,
+    pendingVote: Int? = null,
     onVote: (Int) -> Unit
 ) {
     // Only votes for real options count toward the total.
@@ -250,7 +251,7 @@ fun PollBubble(
         it >= 0 && it < message.pollOptions.size
     }
     val total = validVotes.coerceAtLeast(1)
-    val myVote = message.pollVotes[currentUid]
+    val myVote = pendingVote?.toLong() ?: message.pollVotes[currentUid]
     Column(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
         if (message.deleted) {
             Text("📊 Poll delete ho gaya hai", fontWeight = FontWeight.Bold)
@@ -313,7 +314,7 @@ fun CreatePollDialog(
     var question by remember { mutableStateOf("") }
     var options by remember { mutableStateOf(listOf("", "")) }
     val cleanOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
-    val hasDuplicates = cleanOptions.size != cleanOptions.distinct().size
+    val hasDuplicates = cleanOptions.size != cleanOptions.distinctBy { it.lowercase() }.size
     val isValid = question.isNotBlank() && cleanOptions.size >= 2 && !hasDuplicates
     AlertDialog(
         onDismissRequest = onDismiss,

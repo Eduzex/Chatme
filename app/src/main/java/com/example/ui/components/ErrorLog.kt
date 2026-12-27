@@ -66,8 +66,8 @@ object ErrorLog {
     fun install(context: Context) {
         appContext = context.applicationContext
         if (installed) return
-        installed = true
         val previous = Thread.getDefaultUncaughtExceptionHandler()
+        installed = true
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             // Record first (commit, synchronous), then hand over to the
             // previous handler so the system crash behaviour is unchanged.

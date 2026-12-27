@@ -2318,33 +2318,15 @@ class GroupRepository(
             ) {
                 return Result.failure(IllegalStateException("Poll nahi mila"))
             }
-            val groupDoc = groupDocOrThrow(groupId)
-            requireMember(groupDoc, uid)
-            val ref = db.collection("groups").document(groupId)
+            if (optionIndex !in message.pollOptions.indices) {
+                return Result.failure(IllegalArgumentException("Galat option"))
+            }
+            // Single-field update: queues offline, last-write-wins on
+            // own uid key only. No transaction (fails offline) and no
+            // retract-on-retap (double tap used to un-vote).
+            db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
-            // Bounds/type/deleted checked on the server copy; tapping the
-            // same option again retracts the vote.
-            db.runTransaction { tx ->
-                val doc = tx.get(ref)
-                if (!doc.exists() || doc.getBoolean("deleted") == true ||
-                    doc.getString("messageType") != "poll"
-                ) {
-                    throw IllegalStateException("Poll nahi mila")
-                }
-                @Suppress("UNCHECKED_CAST")
-                val options = (doc.get("pollOptions") as? List<String>) ?: emptyList()
-                if (optionIndex !in options.indices) {
-                    throw IllegalArgumentException("Galat option")
-                }
-                @Suppress("UNCHECKED_CAST")
-                val votes = (doc.get("pollVotes") as? Map<String, Long>) ?: emptyMap()
-                if (votes[uid] == optionIndex.toLong()) {
-                    tx.update(ref, "pollVotes.$uid", FieldValue.delete())
-                } else {
-                    tx.update(ref, "pollVotes.$uid", optionIndex.toLong())
-                }
-                null
-            }.await()
+                .update("pollVotes.$uid", optionIndex.toLong()).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2358,6 +2340,37 @@ class GroupRepository(
         result.exceptionOrNull()?.let {
             android.util.Log.w("GroupRepo", "Poll vote failed: ${it.message}")
         }
+    }
+
+    suspend fun setMemberAdmin(
+        groupId: String, memberUid: String, makeAdmin: Boolean
+    ): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("groups").document(groupId)
+            db.runTransaction { tx ->
+                val doc = tx.get(ref)
+                if (!doc.exists()) throw IllegalStateException("Group nahi mila")
+                if (!isAdmin(doc, uid)) throw IllegalStateException("Sirf group admin ye kar sakta hai")
+                val members = membersOf(doc)
+                if (memberUid !in members) throw IllegalStateException("Member group me nahi hai")
+                val creator = doc.getString("createdBy").orEmpty()
+                if (!makeAdmin && memberUid == creator) {
+                    throw IllegalStateException("Group banane wale ko admin se nahi hata sakte")
+                }
+                val admins = adminsOf(doc)
+                val newAdmins = if (makeAdmin) (admins + memberUid).distinct()
+                    else admins - memberUid
+                if (newAdmins.isEmpty()) throw IllegalStateException("Kam se kam ek admin chahiye")
+                tx.update(ref, mapOf(
+                    "adminIds" to newAdmins.filter { it in members },
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ))
+                null
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
     }
 
     suspend fun setGroupAdminSettings(

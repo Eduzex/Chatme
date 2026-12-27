@@ -167,6 +167,7 @@ private fun GroupChatContent(
     var viewOnceToggle by remember { mutableStateOf(false) }
     var showGroupMenu by remember { mutableStateOf(false) }
     var showPollDialog by remember { mutableStateOf(false) }
+    var pendingVotes by remember(groupId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val chatRepository = remember { com.example.data.repository.ChatRepository(context) }
 
@@ -461,7 +462,7 @@ private fun GroupChatContent(
 
     // Typing heartbeat send: debounced, repeats while text stays,
     // cleared when composer empties or messaging is blocked.
-    LaunchedEffect(inputText, messagingBlocked) {
+    LaunchedEffect(inputText.isNotBlank(), messagingBlocked) {
         if (messagingBlocked || inputText.isBlank()) {
             if (stillSameAccount()) {
                 runCatching { groupRepository.setGroupTyping(groupId, false) }
@@ -1157,10 +1158,14 @@ private fun GroupChatContent(
                                         com.example.ui.components.PollBubble(
                                             message = message,
                                             currentUid = currentUser.uid,
+                                            pendingVote = pendingVotes[message.messageId.ifBlank { message.id }],
                                             onVote = { index ->
+                                                val pollKey = message.messageId.ifBlank { message.id }
                                                 if (index in message.pollOptions.indices &&
-                                                    !message.deleted
+                                                    !message.deleted &&
+                                                    pollKey !in pendingVotes
                                                 ) {
+                                                    pendingVotes = pendingVotes + (pollKey to index)
                                                     scope.launch {
                                                         // votePollResult:
                                                         // votePoll swallows
@@ -1179,6 +1184,7 @@ private fun GroupChatContent(
                                                             Result.failure(it)
                                                         }
                                                         if (res.isFailure) {
+                                                            pendingVotes = pendingVotes - pollKey
                                                             Toast.makeText(
                                                                 context, "Vote nahi laga",
                                                                 Toast.LENGTH_SHORT

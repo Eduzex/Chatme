@@ -567,6 +567,29 @@ private fun GroupInfoContent(
                                     }
                                 }
 
+                                if (isAdmin && !isSelf &&
+                                    member.fullName != "Unknown user"
+                                ) {
+                                    TextButton(onClick = {
+                                        scope.launch {
+                                            val res = groupRepository.setMemberAdmin(
+                                                groupId, member.uid, !isMemberAdmin
+                                            )
+                                            Toast.makeText(
+                                                context,
+                                                if (res.isSuccess) {
+                                                    if (!isMemberAdmin) "Admin ban gaya ✅"
+                                                    else "Admin hata diya"
+                                                } else res.exceptionOrNull()?.message
+                                                    ?: "Admin change nahi hua",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }) {
+                                        Text(if (isMemberAdmin) "Admin hatao" else "Admin banao")
+                                    }
+                                }
+
                                 if (isAdmin && !isSelf && !isMemberAdmin &&
                                     member.fullName != "Unknown user"
                                 ) {

@@ -2212,7 +2212,7 @@ class ChatRepository(
             val uid = requireUserId()
             // Identity must be the signed-in user: a stale/forged User
             // object must not post under someone else's name/avatar.
-            if (user.uid != uid) {
+            if (user.uid.isNotBlank() && user.uid != uid) {
                 return Result.failure(
                     IllegalArgumentException("Galat user, dobara login karo")
                 )
