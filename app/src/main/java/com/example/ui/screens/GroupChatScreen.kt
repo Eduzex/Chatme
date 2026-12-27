@@ -104,6 +104,8 @@ import com.example.ui.components.MessageActionsDialog
 import com.example.ui.components.ReactionsRow
 import com.example.ui.components.downloadMediaToPhone
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.attemptClientMessageId
+import com.example.ui.components.isTypingFresh
 import com.example.ui.theme.ReceiverBubbleLight
 import com.example.ui.theme.SeenCyan
 import com.example.ui.theme.SenderBubbleLight
@@ -137,7 +139,7 @@ fun GroupChatScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun GroupChatContent(
     groupId: String,
@@ -181,13 +183,30 @@ private fun GroupChatContent(
     var deleteTarget by remember { mutableStateOf<GroupMessage?>(null) }
     var isCreatingPoll by remember { mutableStateOf(false) }
     // Application-scoped send scope: leaving the group must not cancel
-    // an in-flight upload/send.
-    val appScope = remember {
+    // an in-flight upload/send. Keyed by account: on account switch
+    // the old scope is cancelled so no send executes under the NEW
+    // auth uid into the old group; performSendGroupMessage also
+    // re-checks the uid before every repo call.
+    val appScope = remember(currentUser.uid) {
         kotlinx.coroutines.CoroutineScope(
             kotlinx.coroutines.SupervisorJob() +
                 kotlinx.coroutines.Dispatchers.Main.immediate
         )
     }
+    DisposableEffect(currentUser.uid, appScope) {
+        onDispose {
+            val authUid = com.google.firebase.auth.FirebaseAuth
+                .getInstance().currentUser?.uid
+            if (authUid != currentUser.uid) {
+                appScope.coroutineContext[
+                    kotlinx.coroutines.Job
+                ]?.cancel()
+            }
+        }
+    }
+    fun stillSameAccount(): Boolean =
+        com.google.firebase.auth.FirebaseAuth.getInstance()
+            .currentUser?.uid == currentUser.uid
     var uploadProgress by remember(groupId) { mutableStateOf<Float?>(null) }
     var sendFailed by remember(groupId) { mutableStateOf(false) }
     var sendJob by remember(groupId) {
@@ -205,6 +224,20 @@ private fun GroupChatContent(
             com.example.data.util.AttachmentUploadResult>?>(null)
     }
     var viewingImageViewOnce by remember(groupId) { mutableStateOf(false) }
+    var forwardAttemptKey by remember(groupId) {
+        mutableStateOf<String?>(null)
+    }
+    var forwardClientMessageId by remember(groupId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var forwardInFlight by remember(groupId) { mutableStateOf(false) }
+    var pollAttemptKey by remember(groupId) { mutableStateOf<String?>(null) }
+    var pollClientMessageId by remember(groupId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var typingTick by remember(groupId) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
 
     val listState = rememberLazyListState()
 
@@ -241,13 +274,23 @@ private fun GroupChatContent(
         }
     }
 
-    // Clear group unread count for current user upon opening
+    // Clear group unread + mark messages seen (seenBy) upon opening,
+    // and clean expired. markGroupMessagesSeen also clears unread and
+    // respects hide-seen.
     LaunchedEffect(groupId) {
         if (groupId.isNotEmpty()) {
             withTimeoutOrNull(10_000) {
-                groupRepository.clearGroupUnreadCount(groupId, currentUser.uid)
+                groupRepository.markGroupMessagesSeen(groupId)
                 groupRepository.cleanupExpiredGroupMessages(groupId)
             }
+        }
+    }
+
+    // Typing display expiry tick (3s heartbeat, stale after 6s).
+    LaunchedEffect(groupId) {
+        while (true) {
+            typingTick = System.currentTimeMillis()
+            delay(1_000)
         }
     }
 
@@ -335,13 +378,13 @@ private fun GroupChatContent(
                         }
                     }
 
-                    // Unread cleared while reading, not just on open
-                    // (after scroll: the write re-emits and cancels us).
+                    // Seen + unread cleared while reading, not just on
+                    // open (after scroll: the write re-emits and
+                    // cancels us; the re-emit has no new incoming, so
+                    // this cannot loop).
                     if (newIncoming > 0) {
                         withTimeoutOrNull(10_000) {
-                            groupRepository.clearGroupUnreadCount(
-                                groupId, currentUser.uid
-                            )
+                            groupRepository.markGroupMessagesSeen(groupId)
                         }
                     }
                 }
@@ -374,8 +417,33 @@ private fun GroupChatContent(
             }
     }
 
-    val isGroupAdmin = groupDetails?.adminIds?.contains(currentUser.uid) == true ||
-        groupDetails?.createdBy == currentUser.uid
+    // Match repo adminsOf(): adminIds is the only truth once present;
+    // creator counts only for legacy groups with no admin list. (A
+    // demoted creator previously saw admin controls that always
+    // failed in the repo.)
+    val isGroupAdmin = groupDetails?.let { g ->
+        if (g.adminIds.isNotEmpty()) currentUser.uid in g.adminIds
+        else g.createdBy == currentUser.uid
+    } == true
+    // Typing members (fresh heartbeats, not me). Names from message
+    // sender names where known; group doc has no member name map.
+    val typingNames = remember(groupDetails, messages, typingTick) {
+        val nameByUid = messages
+            .filter { it.senderName.isNotBlank() }
+            .associate { it.senderId to it.senderName }
+        groupDetails?.typing.orEmpty()
+            .filter { (uid, at) ->
+                uid != currentUser.uid && isTypingFresh(at, typingTick)
+            }
+            .keys.map { nameByUid[it] ?: "Koi" }
+    }
+    val typingText = when {
+        typingNames.isEmpty() -> ""
+        typingNames.size == 1 -> "${typingNames[0]} typing…"
+        typingNames.size == 2 ->
+            "${typingNames[0]}, ${typingNames[1]} typing…"
+        else -> "${typingNames.size} log typing…"
+    }
     // onlyAdminsMessage blocks text, media, polls and disappearing changes.
     val messagingBlocked = groupDetails?.onlyAdminsMessage == true && !isGroupAdmin
     val visibleMessages = remember(messages, expiryTick) {
@@ -388,6 +456,33 @@ private fun GroupChatContent(
             val count = seenCounts.getOrDefault(base, 0)
             seenCounts[base] = count + 1
             if (count == 0) base else "$base#$count"
+        }
+    }
+
+    // Typing heartbeat send: debounced, repeats while text stays,
+    // cleared when composer empties or messaging is blocked.
+    LaunchedEffect(inputText, messagingBlocked) {
+        if (messagingBlocked || inputText.isBlank()) {
+            if (stillSameAccount()) {
+                runCatching { groupRepository.setGroupTyping(groupId, false) }
+            }
+            return@LaunchedEffect
+        }
+        delay(300)
+        while (stillSameAccount()) {
+            runCatching { groupRepository.setGroupTyping(groupId, true) }
+            delay(3_000)
+        }
+    }
+    DisposableEffect(groupId) {
+        onDispose {
+            if (stillSameAccount()) {
+                appScope.launch {
+                    runCatching {
+                        groupRepository.setGroupTyping(groupId, false)
+                    }
+                }
+            }
         }
     }
 
@@ -431,6 +526,7 @@ private fun GroupChatContent(
                 ?.takeIf { it.first == fingerprint }?.second,
             onUploaded = { cachedUpload = fingerprint to it },
             onProgress = { uploadProgress = it },
+            expectedUid = currentUser.uid,
             onResult = { success ->
                 if (success) {
                     if (inputText == sentText) inputText = ""
@@ -476,9 +572,18 @@ private fun GroupChatContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "$memberCount members",
+                                text = typingText.ifBlank {
+                                    "$memberCount members"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (typingText.isNotBlank()) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1028,6 +1133,15 @@ private fun GroupChatContent(
                                             if (isMine) Color(0xFFFFE9A8)
                                             else MaterialTheme.colorScheme.surface
                                         )
+                                        // Long-press = same actions as any
+                                        // message (react/reply/delete own
+                                        // poll); option taps still vote.
+                                        .combinedClickable(
+                                            onClick = {},
+                                            onLongClick = {
+                                                actionMessage = message
+                                            }
+                                        )
                                         .padding(12.dp)
                                 ) {
                                     Column {
@@ -1048,12 +1162,23 @@ private fun GroupChatContent(
                                                     !message.deleted
                                                 ) {
                                                     scope.launch {
-                                                        val ok = runCatching {
-                                                            groupRepository.votePoll(
-                                                                groupId, message, index
-                                                            )
-                                                        }.isSuccess
-                                                        if (!ok) {
+                                                        // votePollResult:
+                                                        // votePoll swallows
+                                                        // failures, and a
+                                                        // Result.failure is
+                                                        // not runCatching
+                                                        // success.
+                                                        val res = runCatching {
+                                                            groupRepository
+                                                                .votePollResult(
+                                                                    groupId,
+                                                                    message,
+                                                                    index
+                                                                )
+                                                        }.getOrElse {
+                                                            Result.failure(it)
+                                                        }
+                                                        if (res.isFailure) {
                                                             Toast.makeText(
                                                                 context, "Vote nahi laga",
                                                                 Toast.LENGTH_SHORT
@@ -1063,6 +1188,9 @@ private fun GroupChatContent(
                                                 }
                                             }
                                         )
+                                        if (message.reactions.isNotEmpty()) {
+                                            ReactionsRow(message.reactions)
+                                        }
                                     }
                                 }
                             }
@@ -1162,12 +1290,24 @@ private fun GroupChatContent(
                             ).show()
                             return@CreatePollDialog
                         }
+                        // Stable id per poll content: retry after a
+                        // timeout dedupes in the repo instead of
+                        // creating a second poll.
+                        val pollAttempt = attemptClientMessageId(
+                            pollAttemptKey, pollClientMessageId,
+                            cleanQuestion + "|" +
+                                cleanOptions.joinToString("|")
+                        ) { UUID.randomUUID().toString() }
+                        pollAttemptKey = pollAttempt.first
+                        pollClientMessageId = pollAttempt.second
+                        val sentPollId = pollClientMessageId
                         isCreatingPoll = true
                         scope.launch {
                             try {
                                 val res = withTimeoutOrNull(20_000) {
                                     groupRepository.createPoll(
-                                        groupId, cleanQuestion, cleanOptions
+                                        groupId, cleanQuestion, cleanOptions,
+                                        clientMessageId = sentPollId
                                     )
                                 }
                                 when {
@@ -1181,7 +1321,12 @@ private fun GroupChatContent(
                                             Toast.LENGTH_LONG
                                         ).show()
                                     }
-                                    res.isSuccess -> showPollDialog = false
+                                    res.isSuccess -> {
+                                        pollAttemptKey = null
+                                        pollClientMessageId =
+                                            UUID.randomUUID().toString()
+                                        showPollDialog = false
+                                    }
                                     else -> Toast.makeText(
                                         context,
                                         res.exceptionOrNull()?.message
@@ -1208,10 +1353,16 @@ private fun GroupChatContent(
                     msg.text == "🔒 Encrypted message"
                 MessageActionsDialog(
                     isMine = msg.senderId == currentUser.uid,
-                    isMedia = msg.messageType != "text" && !msg.deleted &&
+                    // Polls are not downloadable media.
+                    isMedia = msg.messageType != "text" &&
+                        msg.messageType != "poll" && !msg.deleted &&
                         !msg.viewOnce,
                     viewOnce = msg.viewOnce,
-                    messageText = if (msg.viewOnce) "" else msg.text,
+                    messageText = when {
+                        msg.viewOnce -> ""
+                        msg.messageType == "poll" -> msg.pollQuestion
+                        else -> msg.text
+                    },
                     deleted = msg.deleted,
                     isSystem = msg.messageType == "system",
                     canEdit = msg.senderId == currentUser.uid &&
@@ -1225,12 +1376,12 @@ private fun GroupChatContent(
                             ).show()
                         } else {
                             scope.launch {
-                                val ok = runCatching {
+                                val res = runCatching {
                                     groupRepository.toggleGroupReaction(
                                         groupId, msg, emoji
                                     )
-                                }.isSuccess
-                                if (!ok) {
+                                }.getOrElse { Result.failure(it) }
+                                if (res.isFailure) {
                                     Toast.makeText(
                                         context, "Reaction nahi laga",
                                         Toast.LENGTH_SHORT
@@ -1347,7 +1498,17 @@ private fun GroupChatContent(
                 ForwardPickerDialog(
                     targets = forwardChats,
                     onPick = { targetChatId ->
+                        if (forwardInFlight) return@ForwardPickerDialog
+                        val attempt = attemptClientMessageId(
+                            forwardAttemptKey, forwardClientMessageId,
+                            msg.stableId() + "|" + targetChatId
+                        ) { UUID.randomUUID().toString() }
+                        forwardAttemptKey = attempt.first
+                        forwardClientMessageId = attempt.second
+                        val sentForwardId = forwardClientMessageId
+                        forwardInFlight = true
                         scope.launch {
+                          try {
                             val asDirect = com.example.data.model.Message(
                                 messageId = msg.messageId, senderId = msg.senderId,
                                 text = msg.text, messageType = msg.messageType,
@@ -1359,13 +1520,24 @@ private fun GroupChatContent(
                                 deleted = msg.deleted
                             )
                             val res = runCatching {
-                                chatRepository.forwardMessage(targetChatId, asDirect)
+                                chatRepository.forwardMessage(
+                                    targetChatId, asDirect,
+                                    clientMessageId = sentForwardId
+                                )
                             }.getOrElse { Result.failure(it) }
+                            if (res.isSuccess) {
+                                forwardAttemptKey = null
+                                forwardClientMessageId =
+                                    UUID.randomUUID().toString()
+                            }
                             Toast.makeText(
                                 context,
                                 if (res.isSuccess) "Forwarded" else "Forward failed",
                                 Toast.LENGTH_SHORT
                             ).show()
+                          } finally {
+                            forwardInFlight = false
+                          }
                         }
                     },
                     onDismiss = { forwardTarget = null }
@@ -1401,6 +1573,7 @@ private fun performSendGroupMessage(
     cachedUpload: com.example.data.util.AttachmentUploadResult? = null,
     onUploaded: (com.example.data.util.AttachmentUploadResult) -> Unit = {},
     onProgress: (Float?) -> Unit = {},
+    expectedUid: String = "",
     onResult: (Boolean) -> Unit
 ): kotlinx.coroutines.Job? {
     val textToSend = inputText.trim()
@@ -1416,9 +1589,14 @@ private fun performSendGroupMessage(
     val replySender = replyingToMessage?.senderName.orEmpty()
     val appContext = context.applicationContext
 
+    fun accountUnchanged(): Boolean = expectedUid.isBlank() ||
+        com.google.firebase.auth.FirebaseAuth.getInstance()
+            .currentUser?.uid == expectedUid
+
     onSendingStateChange(true)
     return scope.launch {
         try {
+            if (!accountUnchanged()) return@launch
             val sendRes: Result<Unit>? = if (imageUriToSend != null) {
                 val fileResult = cachedUpload ?: run {
                     // Photos: strip EXIF/GPS first; abort on failure,
@@ -1466,6 +1644,7 @@ private fun performSendGroupMessage(
                     onUploaded(uploaded)
                     uploaded
                 }
+                if (!accountUnchanged()) return@launch
                 withTimeoutOrNull(20_000) {
                     groupRepository.sendGroupMediaMessage(
                         sender = currentUser,
@@ -1490,6 +1669,7 @@ private fun performSendGroupMessage(
                     )
                 }
             } else {
+                if (!accountUnchanged()) return@launch
                 withTimeoutOrNull(20_000) {
                     groupRepository.sendGroupMessage(
                         sender = currentUser,
@@ -1503,6 +1683,7 @@ private fun performSendGroupMessage(
                     )
                 }
             }
+            if (!accountUnchanged()) return@launch
             when {
                 sendRes == null -> {
                     Toast.makeText(

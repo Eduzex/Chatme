@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.linkup.kxtgwm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "1.5"
+    versionCode = 7
+    versionName = "1.6"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -69,6 +69,9 @@ android {
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
+    // No coreLibraryDesugaring: app code uses no java.time APIs
+    // (Calendar/SimpleDateFormat only), so nothing to desugar for
+    // minSdk 24. Add it only if java.time is introduced.
   }
   buildFeatures {
     compose = true

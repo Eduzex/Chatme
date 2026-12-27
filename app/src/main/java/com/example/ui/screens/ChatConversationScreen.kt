@@ -110,6 +110,9 @@ import com.example.ui.components.AnimatedStickerText
 import com.example.ui.components.StickerGifPicker
 import com.example.ui.components.VoiceNoteBubble
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.attemptClientMessageId
+import com.example.ui.components.isTypingFresh
+import com.example.ui.components.streakAliveUtc
 import com.example.ui.theme.OnlineGreen
 import com.example.ui.theme.ReceiverBubbleLight
 import com.example.ui.theme.SenderBubbleLight
@@ -199,6 +202,19 @@ private fun ChatConversationContent(
         mutableStateOf(prefs.getBoolean("screenshot_block_$chatId", false))
     }
     var streakLastDate by remember(chatId) { mutableStateOf("") }
+    var partnerTypingAt by remember(chatId) { mutableLongStateOf(0L) }
+    var partnerKeyChanged by remember(chatId) { mutableStateOf(false) }
+    var keyFingerprint by remember(chatId) { mutableStateOf("") }
+    var typingTick by remember(chatId) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    var forwardAttemptKey by remember(chatId) {
+        mutableStateOf<String?>(null)
+    }
+    var forwardClientMessageId by remember(chatId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var forwardInFlight by remember(chatId) { mutableStateOf(false) }
     var deleteTarget by remember(chatId) { mutableStateOf<Message?>(null) }
     // Voice note whose upload failed: kept so the user can retry.
     var pendingVoice by remember(chatId) {
@@ -206,11 +222,30 @@ private fun ChatConversationContent(
     }
     // Application-scoped send scope: leaving the chat must not cancel an
     // in-flight upload/send (rememberCoroutineScope dies with the screen).
-    val appScope = remember {
+    // Keyed by account: on account switch the old scope is cancelled so
+    // no send can execute under the NEW auth uid into the old chat.
+    // Leaving the chat on the same account keeps it alive (upload
+    // finishes); performSendMessage additionally re-checks the uid
+    // before every repo call for switches that happen off-screen.
+    val appScope = remember(currentUserId) {
         kotlinx.coroutines.CoroutineScope(
             kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate
         )
     }
+    DisposableEffect(currentUserId, appScope) {
+        onDispose {
+            val authUid = com.google.firebase.auth.FirebaseAuth
+                .getInstance().currentUser?.uid
+            if (authUid != currentUserId) {
+                appScope.coroutineContext[
+                    kotlinx.coroutines.Job
+                ]?.cancel()
+            }
+        }
+    }
+    fun stillSameAccount(): Boolean =
+        com.google.firebase.auth.FirebaseAuth.getInstance()
+            .currentUser?.uid == currentUserId
     var uploadProgress by remember(chatId) { mutableStateOf<Float?>(null) }
     var sendFailed by remember(chatId) { mutableStateOf(false) }
     var sendJob by remember(chatId) {
@@ -336,6 +371,7 @@ private fun ChatConversationContent(
                 )
                 up.fold(
                     onSuccess = { fr ->
+                        if (!stillSameAccount()) return@fold
                         val sendRes = chatRepository.sendMediaMessage(
                             chatId = chatId,
                             fileResult = com.example.data.util.ChatMeFileResult(
@@ -403,6 +439,7 @@ private fun ChatConversationContent(
                 var sent = false
                 up.fold(
                     onSuccess = { fr ->
+                        if (!stillSameAccount()) return@fold
                         val sendRes = chatRepository.sendMediaMessage(
                             chatId = chatId,
                             fileResult = com.example.data.util.ChatMeFileResult(
@@ -581,7 +618,54 @@ private fun ChatConversationContent(
                     vanishMode = chat?.vanishMode ?: false
                     streakCount = chat?.streakCount ?: 0L
                     streakLastDate = chat?.streakLastDate ?: ""
+                    partnerTypingAt = chat?.typing?.get(partnerUid) ?: 0L
+                    partnerKeyChanged = chat?.partnerKeyChanged == true
                 }
+        }
+    }
+
+    // Typing display expiry tick (heartbeat is 3s, stale after 6s).
+    LaunchedEffect(chatId, gated) {
+        while (!gated) {
+            typingTick = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
+    val partnerTyping = !gated &&
+        isTypingFresh(partnerTypingAt, typingTick)
+
+    // Typing heartbeat send: debounced, repeats while text stays,
+    // cleared when the composer empties / blocks / gates.
+    LaunchedEffect(inputText, gated, chatBlocked) {
+        if (gated || chatBlocked || inputText.isBlank()) {
+            if (!gated && stillSameAccount()) {
+                runCatching { chatRepository.setTyping(chatId, false) }
+            }
+            return@LaunchedEffect
+        }
+        delay(300)
+        while (stillSameAccount()) {
+            runCatching { chatRepository.setTyping(chatId, true) }
+            delay(3_000)
+        }
+    }
+    DisposableEffect(chatId) {
+        onDispose {
+            // Best-effort clear; never under a different account.
+            if (stillSameAccount()) {
+                appScope.launch {
+                    runCatching { chatRepository.setTyping(chatId, false) }
+                }
+            }
+        }
+    }
+
+    // Safety number for the key-change banner.
+    LaunchedEffect(chatId, partnerKeyChanged, gated) {
+        if (!gated && partnerKeyChanged) {
+            keyFingerprint = runCatching {
+                chatRepository.partnerKeyFingerprint(chatId)
+            }.getOrDefault("")
         }
     }
 
@@ -740,8 +824,11 @@ private fun ChatConversationContent(
         }
     }
 
-    // Screenshot alert (Android 14+) + vanish cleanup on leaving. Keyed
-    // only on chatId/gated: no alert and no cleanup while lock-gated.
+    // Screenshot alert (Android 14+). Keyed on chatId/gated: no alert
+    // while lock-gated. Vanish cleanup is a SEPARATE effect below:
+    // sharing this effect meant gated flipping true (background
+    // re-lock) disposed it and deleted seen vanish messages while the
+    // user was still in the chat behind the PIN gate.
     DisposableEffect(chatId, gated) {
         val activity = context as? android.app.Activity
         val callbackHolder =
@@ -751,10 +838,12 @@ private fun ChatConversationContent(
         ) {
             val captureCallback = android.app.Activity.ScreenCaptureCallback {
                 scope.launch {
-                    runCatching {
-                        chatRepository.sendSystemMessage(
-                            chatId, "📸 Screenshot liya gaya"
-                        )
+                    if (stillSameAccount()) {
+                        runCatching {
+                            chatRepository.sendSystemMessage(
+                                chatId, "📸 Screenshot liya gaya"
+                            )
+                        }
                     }
                 }
             }
@@ -776,8 +865,18 @@ private fun ChatConversationContent(
                     activitySnapshot.unregisterScreenCaptureCallback(callbackSnapshot)
                 }
             }
-            if (!gated) {
-                // Vanish: seen vanish messages delete on leaving the chat.
+        }
+    }
+
+    // Vanish cleanup ONLY on truly leaving the chat (chatId change /
+    // dispose), never on re-lock, and never under a different account
+    // after a switch.
+    DisposableEffect(chatId) {
+        val ownerUid = currentUserId
+        onDispose {
+            val authUid = com.google.firebase.auth.FirebaseAuth
+                .getInstance().currentUser?.uid
+            if (authUid == ownerUid) {
                 kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                     runCatching { chatRepository.cleanupVanishSeen(chatId) }
                 }
@@ -791,18 +890,16 @@ private fun ChatConversationContent(
     val partnerHidesPresence = partnerUser?.hideLastSeen == true
     val isPartnerOnline = partnerUser?.isOnline == true && !partnerHidesPresence
     val partnerStatusText = when {
+        partnerTyping -> "typing…"
         partnerHidesPresence -> ""
         isPartnerOnline -> "Online"
         partnerUser?.lastSeen != null -> "Last seen ${formatTimestamp(partnerUser?.lastSeen)}"
         else -> "Offline"
     }
-    // Streak flame only while the streak is alive (today or yesterday).
-    val streakAlive = remember(streakLastDate) {
-        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val cal = java.util.Calendar.getInstance()
-        val today = fmt.format(cal.time)
-        cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
-        streakLastDate == today || streakLastDate == fmt.format(cal.time)
+    // Streak flame only while alive. Repo stores UTC dates, so compare
+    // in UTC (device-local hid/showed it wrongly near midnight IST).
+    val streakAlive = remember(streakLastDate, typingTick) {
+        streakAliveUtc(streakLastDate, System.currentTimeMillis())
     }
     val showStreak = streakCount > 0 && streakAlive
     // Expired (vanish/disappearing) messages hidden even between snapshots.
@@ -863,6 +960,7 @@ private fun ChatConversationContent(
                 ?.takeIf { it.first == fingerprint }?.second,
             onUploaded = { cachedUpload = fingerprint to it },
             onProgress = { uploadProgress = it },
+            expectedUid = currentUserId,
             onResult = { success ->
                 if (success) {
                     // Clear only what was sent; anything typed/picked
@@ -920,7 +1018,7 @@ private fun ChatConversationContent(
                                 text = partnerStatusText +
                                     if (showStreak) "  •  🔥 $streakCount" else "",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (isPartnerOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (isPartnerOnline || partnerTyping) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -1053,6 +1151,50 @@ private fun ChatConversationContent(
                     .imePadding()
                     .navigationBarsPadding()
             ) {
+                if (partnerKeyChanged) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 10.dp
+                            )
+                        ) {
+                            Text(
+                                "⚠️ $partnerName ki security key badal gayi hai " +
+                                    "(naya phone/reinstall ho sakta hai). " +
+                                    "Purane messages decrypt nahi honge.",
+                                style = MaterialTheme.typography.bodyMedium
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme
+                                    .onErrorContainer
+                            )
+                            if (keyFingerprint.isNotBlank()) {
+                                Text(
+                                    "Safety number: $keyFingerprint",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onErrorContainer
+                                )
+                            }
+                            Text(
+                                "Samajh gaya",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme
+                                    .onErrorContainer,
+                                modifier = Modifier
+                                    .clickable {
+                                        chatRepository
+                                            .acknowledgePartnerKeyChange(chatId)
+                                        partnerKeyChanged = false
+                                    }
+                                    .padding(vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
                 if (chatBlocked) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -1732,29 +1874,39 @@ private fun ChatConversationContent(
             if (showStickerPicker) {
                 StickerGifPicker(
                     onPickSticker = { sticker, animated ->
+                        // isSending set BEFORE launch: rapid taps cannot
+                        // run concurrent sends, and a same-sticker
+                        // double-tap no longer reuses the client id
+                        // into a false "send nahi hua" toast.
                         if (!isSending && !chatBlocked) {
-                            val attemptKey = sticker + "|" + animated
-                            if (stickerAttemptKey != attemptKey) {
-                                stickerAttemptKey = attemptKey
-                                stickerClientMessageId =
-                                    UUID.randomUUID().toString()
-                            }
+                            val attempt = attemptClientMessageId(
+                                stickerAttemptKey, stickerClientMessageId,
+                                sticker + "|" + animated
+                            ) { UUID.randomUUID().toString() }
+                            stickerAttemptKey = attempt.first
+                            stickerClientMessageId = attempt.second
                             val sentStickerClientId = stickerClientMessageId
+                            isSending = true
                             appScope.launch {
-                                val res = runCatching {
-                                    chatRepository.sendStickerMessage(
-                                        chatId, sticker, animated,
-                                        clientMessageId = sentStickerClientId
-                                    )
-                                }.getOrNull()
-                                if (res?.isSuccess == true) {
-                                    stickerClientMessageId =
-                                        UUID.randomUUID().toString()
-                                    stickerAttemptKey = null
-                                } else {
-                                    Toast.makeText(
-                                        context, "Sticker send nahi hua", Toast.LENGTH_SHORT
-                                    ).show()
+                                try {
+                                    if (!stillSameAccount()) return@launch
+                                    val res = runCatching {
+                                        chatRepository.sendStickerMessage(
+                                            chatId, sticker, animated,
+                                            clientMessageId = sentStickerClientId
+                                        )
+                                    }.getOrNull()
+                                    if (res?.isSuccess == true) {
+                                        stickerClientMessageId =
+                                            UUID.randomUUID().toString()
+                                        stickerAttemptKey = null
+                                    } else if (stillSameAccount()) {
+                                        Toast.makeText(
+                                            context, "Sticker send nahi hua", Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                } finally {
+                                    isSending = false
                                 }
                             }
                         }
@@ -1787,10 +1939,13 @@ private fun ChatConversationContent(
                             ).show()
                         } else {
                             scope.launch {
-                                val ok = runCatching {
+                                // toggleReaction returns Result: a
+                                // Result.failure is not runCatching
+                                // success — check the inner Result.
+                                val res = runCatching {
                                     chatRepository.toggleReaction(chatId, msg, emoji)
-                                }.isSuccess
-                                if (!ok) {
+                                }.getOrElse { Result.failure(it) }
+                                if (res.isFailure) {
                                     Toast.makeText(
                                         context, "Reaction nahi laga",
                                         Toast.LENGTH_SHORT
@@ -1904,15 +2059,39 @@ private fun ChatConversationContent(
                 ForwardPickerDialog(
                     targets = forwardChats,
                     onPick = { targetChatId ->
+                        if (forwardInFlight) return@ForwardPickerDialog
+                        // Stable id per (message, target): double-tap /
+                        // retry after timeout dedupes in the repo
+                        // instead of forwarding twice.
+                        val attempt = attemptClientMessageId(
+                            forwardAttemptKey, forwardClientMessageId,
+                            msg.stableId() + "|" + targetChatId
+                        ) { UUID.randomUUID().toString() }
+                        forwardAttemptKey = attempt.first
+                        forwardClientMessageId = attempt.second
+                        val sentForwardId = forwardClientMessageId
+                        forwardInFlight = true
                         scope.launch {
-                            val res = runCatching {
-                                chatRepository.forwardMessage(targetChatId, msg)
-                            }.getOrElse { Result.failure(it) }
-                            Toast.makeText(
-                                context,
-                                if (res.isSuccess) "Forwarded" else "Forward failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            try {
+                                val res = runCatching {
+                                    chatRepository.forwardMessage(
+                                        targetChatId, msg,
+                                        clientMessageId = sentForwardId
+                                    )
+                                }.getOrElse { Result.failure(it) }
+                                if (res.isSuccess) {
+                                    forwardAttemptKey = null
+                                    forwardClientMessageId =
+                                        UUID.randomUUID().toString()
+                                }
+                                Toast.makeText(
+                                    context,
+                                    if (res.isSuccess) "Forwarded" else "Forward failed",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } finally {
+                                forwardInFlight = false
+                            }
                         }
                     },
                     onDismiss = { forwardTarget = null }
@@ -1946,6 +2125,10 @@ private fun performSendMessage(
     cachedUpload: com.example.data.util.AttachmentUploadResult? = null,
     onUploaded: (com.example.data.util.AttachmentUploadResult) -> Unit = {},
     onProgress: (Float?) -> Unit = {},
+    // Account that started this send. If the auth uid changed while an
+    // upload was in flight (account switch), abort before the repo
+    // call instead of sending into the old chat as the new account.
+    expectedUid: String = "",
     onResult: (Boolean) -> Unit
 ): kotlinx.coroutines.Job? {
     val textToSend = inputText.trim()
@@ -1962,9 +2145,14 @@ private fun performSendMessage(
     val replySnippet = replyingToMessage?.let { replySnippetFor(it) }.orEmpty()
     val appContext = context.applicationContext
 
+    fun accountUnchanged(): Boolean = expectedUid.isBlank() ||
+        com.google.firebase.auth.FirebaseAuth.getInstance()
+            .currentUser?.uid == expectedUid
+
     onSendingStateChange(true)
     return scope.launch {
         try {
+            if (!accountUnchanged()) return@launch
             val sendRes: Result<Unit>? = if (imageUriToSend != null) {
                 val fileResult = cachedUpload ?: run {
                     // Photos: strip EXIF/GPS first. If preparation
@@ -2013,6 +2201,7 @@ private fun performSendMessage(
                     onUploaded(uploaded)
                     uploaded
                 }
+                if (!accountUnchanged()) return@launch
                 withTimeoutOrNull(20_000) {
                     chatRepository.sendMediaMessage(
                         chatId = chatId,
@@ -2035,6 +2224,7 @@ private fun performSendMessage(
                     )
                 }
             } else {
+                if (!accountUnchanged()) return@launch
                 withTimeoutOrNull(20_000) {
                     chatRepository.sendMessage(
                         chatId = chatId,
@@ -2046,6 +2236,7 @@ private fun performSendMessage(
                     )
                 }
             }
+            if (!accountUnchanged()) return@launch
             when {
                 sendRes == null -> {
                     // Timeout/offline: NOT confirmed, NOT claimed as

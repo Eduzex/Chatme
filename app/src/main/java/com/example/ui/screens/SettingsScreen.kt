@@ -143,7 +143,23 @@ fun SettingsScreen(
         }
     }
 
+    // Sequence guard: only the latest privacy change may apply its
+    // result/revert, so a slow failure cannot undo a newer toggle.
+    var privacySeq by remember { mutableIntStateOf(0) }
+    var privacySaving by remember { mutableStateOf(false) }
+
     fun applyPrivacy(hideLastSeen: Boolean, hideSeen: Boolean) {
+        // Previous values, for reverting toggles + local prefs when
+        // the server write fails (previously the toggle stayed
+        // flipped until the profile collector silently flipped it).
+        // Toggle states are the pre-change truth here: callers pass
+        // desired values and this function flips the toggles itself.
+        val prevHideLastSeen = !isOnlineStatusVisible
+        val prevHideSeen = !isReadReceiptsEnabled
+        val seq = ++privacySeq
+        privacySaving = true
+        isOnlineStatusVisible = !hideLastSeen
+        isReadReceiptsEnabled = !hideSeen
         com.example.data.util.BatchCPrefs.setHideLastSeen(context, hideLastSeen)
         com.example.data.util.BatchCPrefs.setHideSeen(context, hideSeen)
         privacyTick++
@@ -155,16 +171,28 @@ fun SettingsScreen(
             } catch (e: Exception) {
                 Result.failure(e)
             }
+            if (seq != privacySeq) return@launch
+            privacySaving = false
             if (res.isFailure) {
+                // Revert everything to the pre-toggle state.
+                com.example.data.util.BatchCPrefs
+                    .setHideLastSeen(context, prevHideLastSeen)
+                com.example.data.util.BatchCPrefs
+                    .setHideSeen(context, prevHideSeen)
+                isOnlineStatusVisible = !prevHideLastSeen
+                isReadReceiptsEnabled = !prevHideSeen
+                privacyTick++
                 android.widget.Toast.makeText(
                     context,
                     "Privacy save nahi hua, net check karo",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
+            } else {
+                // Presence follows only a SAVED setting (previously it
+                // ran even when the save failed). MainActivity
+                // re-publishing on resume respects hideLastSeen too.
+                userRepository.updatePresence(!hideLastSeen)
             }
-            // Presence follows the toggle right away (and MainActivity
-            // re-publishing on resume respects hideLastSeen in the repo).
-            userRepository.updatePresence(!hideLastSeen)
         }
     }
 
@@ -245,8 +273,8 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = isOnlineStatusVisible,
+                            enabled = !privacySaving,
                             onCheckedChange = {
-                                isOnlineStatusVisible = it
                                 applyPrivacy(
                                     hideLastSeen = !it,
                                     hideSeen = !isReadReceiptsEnabled
@@ -293,8 +321,8 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = isReadReceiptsEnabled,
+                            enabled = !privacySaving,
                             onCheckedChange = {
-                                isReadReceiptsEnabled = it
                                 applyPrivacy(
                                     hideLastSeen = !isOnlineStatusVisible,
                                     hideSeen = !it
@@ -395,6 +423,20 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
+            // Error / crash log (share/copy/clear)
+            Text(
+                text = "DIAGNOSTICS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                ),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            com.example.ui.components.ErrorLogSection()
+
+            Spacer(modifier = Modifier.height(24.dp))
+
             // Account & Logout
             Text(
                 text = "ACCOUNT",
@@ -455,7 +497,7 @@ fun SettingsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "ChatMe Pro v1.4",
+                    text = "ChatMe Pro v" + com.example.BuildConfig.VERSION_NAME,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

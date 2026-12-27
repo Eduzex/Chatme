@@ -85,6 +85,89 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * Stable client-message-id for one attempt: retrying the SAME attempt
+ * (same [key]) reuses [previousId] so the repo dedupes instead of
+ * duplicating; a different attempt gets a fresh id from [newId].
+ * Returns (key, id) to store for the next retry.
+ */
+internal fun attemptClientMessageId(
+    previousKey: String?,
+    previousId: String,
+    key: String,
+    newId: () -> String
+): Pair<String, String> =
+    if (previousKey == key && previousId.isNotBlank()) key to previousId
+    else key to newId()
+
+/** Typing heartbeat freshness: 3s heartbeat, stale after 6s. A partner
+ * clock slightly ahead still counts; far-future stamps do not stick. */
+internal fun isTypingFresh(heartbeatMs: Long, nowMs: Long): Boolean {
+    if (heartbeatMs <= 0L) return false
+    val age = nowMs - heartbeatMs
+    return age in -6_000L..6_000L
+}
+
+/**
+ * Streak alive = last streak date is today or yesterday in UTC, matching
+ * ChatRepository.updateStreak (which stores UTC dates). Device-local
+ * dates hid/showed the flame wrongly near midnight.
+ */
+internal fun streakAliveUtc(lastDate: String, nowMs: Long): Boolean {
+    if (lastDate.isBlank()) return false
+    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+    val cal = java.util.Calendar.getInstance(
+        java.util.TimeZone.getTimeZone("UTC")
+    )
+    cal.timeInMillis = nowMs
+    val today = fmt.format(cal.time)
+    cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+    return lastDate == today || lastDate == fmt.format(cal.time)
+}
+
+/**
+ * PIN lockout remaining on the monotonic clock. [untilElapsedMs] is a
+ * SystemClock.elapsedRealtime() deadline, so moving the wall clock
+ * forward cannot bypass it. elapsedRealtime resets on reboot: when the
+ * boot count changed (or is unknown) the stored deadline is meaningless,
+ * so the full [durationMs] restarts instead of trusting wall time
+ * (caller re-persists the new deadline). -1 = no lockout stored.
+ */
+internal fun lockoutRemainingMs(
+    untilElapsedMs: Long,
+    nowElapsedMs: Long,
+    storedBootCount: Int,
+    currentBootCount: Int,
+    durationMs: Long
+): Long {
+    if (untilElapsedMs <= 0L || durationMs <= 0L) return 0L
+    if (storedBootCount < 0 || currentBootCount < 0 ||
+        storedBootCount != currentBootCount
+    ) {
+        return durationMs
+    }
+    return (untilElapsedMs - nowElapsedMs).coerceAtLeast(0L)
+}
+
+/** Exponential PIN lockout: 30s, 60s, 120s, ... capped at 15 minutes. */
+internal fun pinLockoutMs(failedAttempts: Int): Long {
+    if (failedAttempts < 5) return 0L
+    val shift = (failedAttempts - 5).coerceAtMost(5)
+    return (30_000L shl shift).coerceAtMost(15 * 60_000L)
+}
+
+/**
+ * Process-wide claim so nested app+chat LockGates cannot both fire a
+ * biometric prompt at once. The gate that loses the claim retries its
+ * auto prompt after the winner finishes (unless the user cancelled).
+ */
+private object BiometricPromptClaim {
+    private val claimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    fun tryClaim(): Boolean = claimed.compareAndSet(false, true)
+    fun release() { claimed.set(false) }
+}
+
 @Composable
 fun QrImage(content: String, modifier: Modifier = Modifier) {
     // 640x640 pixel loop must not run on the main thread during composition.
@@ -317,26 +400,68 @@ fun LockGate(
     var failedAttempts by remember {
         mutableIntStateOf(attemptsPrefs.getInt("failed", 0))
     }
-    var lockoutUntil by remember {
-        mutableLongStateOf(attemptsPrefs.getLong("lockout_until", 0L))
+    // Monotonic lockout deadline (elapsedRealtime + boot count), NOT
+    // wall clock: setting the device clock forward must not bypass it.
+    fun bootCount(): Int = try {
+        android.provider.Settings.Global.getInt(
+            context.contentResolver,
+            android.provider.Settings.Global.BOOT_COUNT, -1
+        )
+    } catch (_: Exception) { -1 }
+    var lockoutUntilElapsed by remember {
+        mutableLongStateOf(
+            attemptsPrefs.getLong("lockout_until_elapsed", 0L)
+        )
     }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val lockoutRemainingSec = ((lockoutUntil - nowMs + 999) / 1000).coerceAtLeast(0L)
+    var lockoutDurationMs by remember {
+        mutableLongStateOf(attemptsPrefs.getLong("lockout_duration", 0L))
+    }
+    var nowElapsedMs by remember {
+        mutableLongStateOf(SystemClock.elapsedRealtime())
+    }
+    val lockoutRemainingSec = (
+        (lockoutRemainingMs(
+            lockoutUntilElapsed, nowElapsedMs,
+            attemptsPrefs.getInt("lockout_boot", -1), bootCount(),
+            lockoutDurationMs
+        ) + 999) / 1000
+        ).coerceAtLeast(0L)
 
-    LaunchedEffect(lockoutUntil) {
-        while (System.currentTimeMillis() < lockoutUntil) {
-            nowMs = System.currentTimeMillis()
+    // Reboot since the lockout was stored: elapsedRealtime restarted,
+    // so restart the full duration on this boot and re-persist it.
+    LaunchedEffect(Unit) {
+        val storedBoot = attemptsPrefs.getInt("lockout_boot", -1)
+        if (lockoutUntilElapsed > 0L && lockoutDurationMs > 0L &&
+            (storedBoot < 0 || storedBoot != bootCount())
+        ) {
+            lockoutUntilElapsed =
+                SystemClock.elapsedRealtime() + lockoutDurationMs
+            attemptsPrefs.edit()
+                .putLong("lockout_until_elapsed", lockoutUntilElapsed)
+                .putInt("lockout_boot", bootCount())
+                .apply()
+        }
+    }
+
+    LaunchedEffect(lockoutUntilElapsed) {
+        while (SystemClock.elapsedRealtime() < lockoutUntilElapsed) {
+            nowElapsedMs = SystemClock.elapsedRealtime()
             delay(500)
         }
-        nowMs = System.currentTimeMillis()
+        nowElapsedMs = SystemClock.elapsedRealtime()
     }
 
     LaunchedEffect(unlocked) { onUnlockedChange?.invoke(unlocked) }
 
     fun recordSuccess() {
         failedAttempts = 0
-        lockoutUntil = 0L
-        attemptsPrefs.edit().putInt("failed", 0).putLong("lockout_until", 0L).apply()
+        lockoutUntilElapsed = 0L
+        lockoutDurationMs = 0L
+        attemptsPrefs.edit().putInt("failed", 0)
+            .putLong("lockout_until_elapsed", 0L)
+            .putLong("lockout_duration", 0L)
+            .remove("lockout_until")
+            .apply()
         pin = ""
         error = ""
         unlocked = true
@@ -346,18 +471,20 @@ fun LockGate(
         failedAttempts += 1
         pin = ""
         if (failedAttempts >= 5) {
-            // 30s, 60s, 120s, ... capped at 15 minutes.
-            val shift = (failedAttempts - 5).coerceAtMost(5)
-            val lockMs = (30_000L shl shift).coerceAtMost(15 * 60_000L)
-            lockoutUntil = System.currentTimeMillis() + lockMs
-            nowMs = System.currentTimeMillis()
+            lockoutDurationMs = pinLockoutMs(failedAttempts)
+            lockoutUntilElapsed =
+                SystemClock.elapsedRealtime() + lockoutDurationMs
+            nowElapsedMs = SystemClock.elapsedRealtime()
             error = "Bahut galat try ho gaya — thodi der baad try karo"
         } else {
             error = "PIN galat hai (${5 - failedAttempts} try bache hain)"
         }
         attemptsPrefs.edit()
             .putInt("failed", failedAttempts)
-            .putLong("lockout_until", lockoutUntil)
+            .putLong("lockout_until_elapsed", lockoutUntilElapsed)
+            .putLong("lockout_duration", lockoutDurationMs)
+            .putInt("lockout_boot", bootCount())
+            .remove("lockout_until")
             .apply()
     }
 
@@ -416,6 +543,10 @@ fun LockGate(
         ) == BiometricManager.BIOMETRIC_SUCCESS
     }
 
+    // Set when the user cancels the auto prompt: never re-fire it for
+    // this gate instance (manual button still works).
+    var autoBiometricSuppressed by remember { mutableStateOf(false) }
+
     fun tryBiometric(auto: Boolean) {
         val activity = context as? FragmentActivity
         if (activity == null) {
@@ -426,20 +557,30 @@ fun LockGate(
             if (!auto) error = "Fingerprint/face set nahi hai — PIN daalo"
             return
         }
+        // Nested app+chat gates: only one prompt process-wide. The
+        // losing gate's auto effect below retries once this releases.
+        if (!BiometricPromptClaim.tryClaim()) {
+            // Marker read by the auto-retry effect; cleared there.
+            error = "Ek unlock prompt pehle se khula hai"
+            return
+        }
         val prompt = BiometricPrompt(
             activity, ContextCompat.getMainExecutor(context),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(
                     result: BiometricPrompt.AuthenticationResult
                 ) {
+                    BiometricPromptClaim.release()
                     recordSuccess()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
-                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
-                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    BiometricPromptClaim.release()
+                    if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
                     ) {
+                        autoBiometricSuppressed = true
+                    } else if (errorCode != BiometricPrompt.ERROR_CANCELED) {
                         error = "Biometric nahi chala — PIN daalo"
                     }
                 }
@@ -460,12 +601,28 @@ fun LockGate(
                     .build()
             )
         } catch (_: Exception) {
+            BiometricPromptClaim.release()
             if (!auto) error = "Biometric nahi chala — PIN daalo"
         }
     }
 
+    // Auto prompt once per lock episode. If a nested gate holds the
+    // claim, wait and retry after it finishes instead of stacking a
+    // second prompt; stop retrying once the user cancels.
     LaunchedEffect(locked, unlocked) {
-        if (locked && !unlocked) tryBiometric(auto = true)
+        if (locked && !unlocked && !autoBiometricSuppressed) {
+            var waitedMs = 0L
+            while (!autoBiometricSuppressed && waitedMs <= 30_000L) {
+                tryBiometric(auto = true)
+                // tryBiometric claimed+showed, or was suppressed by
+                // availability: either way one attempt per episode,
+                // unless another gate held the claim.
+                if (error != "Ek unlock prompt pehle se khula hai") break
+                error = ""
+                delay(700)
+                waitedMs += 700
+            }
+        }
     }
 
     if (unlocked) {
@@ -861,6 +1018,7 @@ fun BatchCSettingsSection(
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
     var clearingCache by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var privacySeq by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
         cacheBytes = withContext(Dispatchers.IO) { BackupManager.cacheSizeBytes(context) }
@@ -933,25 +1091,37 @@ fun BatchCSettingsSection(
 
             ToggleRow("Seen tick chhupao (blue tick nahi jayega)", hideSeen) { on ->
                 val prev = hideSeen
+                val seq = ++privacySeq
                 hideSeen = on
                 BatchCPrefs.setHideSeen(context, on)
                 scope.launch {
                     userRepository.updatePrivacy(hideLastSeen, on).onFailure {
-                        hideSeen = prev
-                        BatchCPrefs.setHideSeen(context, prev)
-                        toast("Setting save nahi hui, dobara try karo")
+                        // Only the latest toggle may revert state; a
+                        // stale failure must not undo a newer choice.
+                        if (seq == privacySeq) {
+                            hideSeen = prev
+                            BatchCPrefs.setHideSeen(context, prev)
+                            toast("Setting save nahi hui, dobara try karo")
+                        }
                     }
                 }
             }
             ToggleRow("Last seen / online chhupao", hideLastSeen) { on ->
                 val prev = hideLastSeen
+                val seq = ++privacySeq
                 hideLastSeen = on
                 BatchCPrefs.setHideLastSeen(context, on)
                 scope.launch {
-                    userRepository.updatePrivacy(on, hideSeen).onFailure {
-                        hideLastSeen = prev
-                        BatchCPrefs.setHideLastSeen(context, prev)
-                        toast("Setting save nahi hui, dobara try karo")
+                    val res = userRepository.updatePrivacy(on, hideSeen)
+                    if (seq == privacySeq) {
+                        if (res.isFailure) {
+                            hideLastSeen = prev
+                            BatchCPrefs.setHideLastSeen(context, prev)
+                            toast("Setting save nahi hui, dobara try karo")
+                        } else {
+                            // Presence follows only a saved setting.
+                            userRepository.updatePresence(!on)
+                        }
                     }
                 }
             }
