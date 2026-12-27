@@ -409,12 +409,12 @@ class ChatRepository(
                 return SendOutcome.AlreadyAccepted
             }
             val batch = db.batch()
-            // create(), never set(): even if the pre-check above was
-            // inconclusive (slow network, cleared cache, other device),
-            // an existing doc can never be overwritten — edited/deleted
-            // state is not resurrected and the summary/unread update in
-            // the same batch does not re-run. The batch fails instead.
-            batch.create(msgRef, payload)
+            // Android Firestore has no create() (that is the server
+            // SDK); set() in the batch keeps the offline queue. The
+            // existence pre-check above (server + cache) is what stops
+            // a retry overwriting edited/deleted state or re-running
+            // the summary/unread update; rules deny foreign overwrites.
+            batch.set(msgRef, payload)
             batch.update(db.collection("chats").document(chatId), updatePayload)
             val acked = try {
                 withTimeoutOrNull(15_000L) {
@@ -2247,10 +2247,10 @@ class ChatRepository(
                 }
                 return Result.success(SendOutcome.AlreadyAccepted)
             }
-            // create(), never set(): a retry whose pre-check was
-            // inconclusive cannot overwrite the accepted status or
-            // reset its seenBy; the write fails instead.
-            val statusWrite = statusRef.create(
+            // Android Firestore has no create() (server SDK only);
+            // set() keeps the offline queue, and the existence
+            // pre-check above stops a retry resetting seenBy.
+            val statusWrite = statusRef.set(
                 mapOf(
                     "statusId" to statusId, "clientMessageId" to statusId, "uid" to uid,
                     "userName" to user.fullName, "userAvatar" to user.profileImage,
