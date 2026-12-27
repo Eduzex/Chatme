@@ -88,6 +88,20 @@ service cloud.firestore {
       return isGroupAdminData(groupData(groupId));
     }
 
+    // True when `other` has blocked the caller (their blockedUserIds).
+    function blockedBy(other) {
+      return exists(/databases/$(database)/documents/users/$(other))
+        && uid() in get(/databases/$(database)/documents/users/$(other))
+            .data.get('blockedUserIds', []);
+    }
+
+    // Other participant of a 1-1 chat (participants are exactly 2).
+    function chatOther(chatId) {
+      return chatData(chatId).get('participants', [])[0] == uid()
+        ? chatData(chatId).get('participants', [])[1]
+        : chatData(chatId).get('participants', [])[0];
+    }
+
     // Last member has left: the empty shell's messages/keys/invite may be
     // cleaned up by the leaver (no longer a member/admin). Deletion-only
     // exposure on an already-abandoned group.
@@ -336,7 +350,8 @@ service cloud.firestore {
         && optString(request.resource.data, 'senderName', 200)
         && optString(request.resource.data, 'receiverName', 200)
         && optString(request.resource.data, 'senderProfileImage', 8192)
-        && optString(request.resource.data, 'receiverProfileImage', 8192);
+        && optString(request.resource.data, 'receiverProfileImage', 8192)
+        && !blockedBy(request.resource.data.receiverId);
 
       allow update: if signedIn() && (
         // Receiver accepts / rejects a pending request.
@@ -552,7 +567,12 @@ service cloud.firestore {
         // direct-only in the app.
         allow create: if isChatParticipant(chatId)
           && validMessageCreate(request.resource.data, messageId, 'chatId', chatId)
-          && request.resource.data.get('messageType', '') != 'poll';
+          && request.resource.data.get('messageType', '') != 'poll'
+          // Block enforcement server-side: if the other participant
+          // blocked me, no message (system notices exempt so e.g.
+          // screenshot alerts still land).
+          && (request.resource.data.get('messageType', '') == 'system'
+              || !blockedBy(chatOther(chatId)));
 
         allow update: if isChatParticipant(chatId) && (
           isSenderEditOrDelete()
