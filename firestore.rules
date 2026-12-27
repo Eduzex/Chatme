@@ -1329,8 +1329,15 @@ service cloud.firestore {
     // WebRTC signaling only: SDP/ICE in signals subcollection.
     // Participants = caller + callees (mesh cap enforced in app, <=4).
     match /calls/{callId} {
-      allow get, list: if signedIn()
+      allow get: if signedIn()
         && uid() in resource.data.get('participants', []);
+      // Incoming-call query is whereArrayContains('calleeIds', uid).
+      // Keep this rule to exactly that provable condition: adding an
+      // '|| uid() in participants' branch makes the list query
+      // unprovable for Firestore and the listener is denied outright.
+      // The caller never lists calls (document listener via get).
+      allow list: if signedIn()
+        && uid() in resource.data.get('calleeIds', []);
       allow create: if signedIn()
         && request.resource.data.keys().hasOnly([
           'callId', 'callerId', 'callerName', 'callerImage', 'calleeIds',

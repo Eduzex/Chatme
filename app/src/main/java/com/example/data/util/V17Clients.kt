@@ -55,7 +55,7 @@ data class GiphyItem(
 )
 
 /**
- * Worker returned HTTP 503 for /api/giphy/* — the GIPHY key secret has not
+ * Worker returned HTTP 503 for /api/giphy/ endpoints — the GIPHY key secret has not
  * been set on the Worker yet. Distinguishable so the picker can show a
  * "setup pending" state instead of a generic error.
  */
