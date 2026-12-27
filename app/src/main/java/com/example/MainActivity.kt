@@ -60,6 +60,7 @@ import com.example.data.repository.FriendRepository
 import com.example.data.repository.GroupRepository
 import com.example.data.repository.UserRepository
 import com.example.data.util.ChatNotificationManager
+import com.example.ui.components.ErrorLog
 import com.example.ui.components.GlassBackground
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatConversationScreen
@@ -238,6 +239,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Crash/error log first, so failures below are captured too.
+        // Guarded: a broken logger must never block app start.
+        runCatching { ErrorLog.install(applicationContext) }
         enableEdgeToEdge()
         // Animated GIF support for Coil (Batch B GIF messages/status).
         // Storage Worker media needs the Firebase ID token header; the vault
@@ -362,8 +366,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     private fun parseExternalIntentInternal(intent: android.content.Intent) {
-        externalReceivedAtElapsed = SystemClock.elapsedRealtime()
-        externalBoundUid = Firebase.auth.currentUser?.uid
+        // Every intent starts from a clean slate: fields from a previous
+        // intent must never survive into this one (a group link after a
+        // user link used to fire BOTH actions), and an invalid link must
+        // not refresh the previous intent's TTL.
+        externalDestination = null
+        externalHomeTab = null
+        externalSearchHandle = null
+        externalGroupCode = null
+        externalReceivedAtElapsed = 0L
+        externalBoundUid = null
+        fun markReceived() {
+            externalReceivedAtElapsed = SystemClock.elapsedRealtime()
+            externalBoundUid = Firebase.auth.currentUser?.uid
+        }
         // chatme://user/<handle> and chatme://group/<code> deep links.
         // Scheme/host are case-insensitive; only the first path segment is
         // the handle/code (trailing path/query is ignored, audit #22).
@@ -377,6 +393,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         externalSearchHandle = handle
                         externalHomeTab = "SEARCH"
                         externalDestination = AppDestination.Home
+                        markReceived()
                     }
                     return
                 }
@@ -385,9 +402,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     if (code.matches(Regex("^[A-Za-z0-9_-]{1,64}$"))) {
                         externalGroupCode = code
                         externalDestination = AppDestination.Home
+                        markReceived()
                     }
                     return
                 }
+                // Unknown chatme:// host: invalid link, nothing queued.
+                else -> return
             }
         }
         // Exported activity: any app can send these extras. Ids must look
@@ -417,6 +437,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
             else -> null
         }
+        if (externalDestination != null) markReceived()
     }
 }
 
@@ -479,6 +500,11 @@ fun LinkUpMessengerApp(
     var confirmBoundUid by remember { mutableStateOf<String?>(null) }
     var confirmReceivedAtElapsed by remember { mutableLongStateOf(0L) }
     var joinInFlight by remember { mutableStateOf(false) }
+    // Generation + job for the async external-membership check: a newer
+    // intent (or account switch) invalidates any older in-flight check,
+    // so it can never hijack navigation after the fact.
+    var externalNavGeneration by remember { mutableIntStateOf(0) }
+    var externalCheckJob by remember { mutableStateOf<Job?>(null) }
 
     fun clearPendingExternal() {
         pendingExternal = null
@@ -496,6 +522,10 @@ fun LinkUpMessengerApp(
     fun clearSessionState() {
         userProfile = null
         profileError = null
+        externalNavGeneration++
+        externalCheckJob?.cancel()
+        externalCheckJob = null
+        joinInFlight = false
         clearPendingExternal()
         homeTabRequest = null
         searchHandleRequest = null
@@ -510,6 +540,17 @@ fun LinkUpMessengerApp(
             SystemClock.elapsedRealtime() - receivedAtElapsed > EXTERNAL_INTENT_TTL_MS
         ) return false
         return true
+    }
+
+    // A confirm dialog bound to another account (switch mid-join /
+    // mid-confirm) is dropped immediately, never shown to the new
+    // account, and join state never stays stuck disabled.
+    LaunchedEffect(currentAuthUser?.uid, confirmBoundUid) {
+        val bound = confirmBoundUid
+        if (bound != null && bound != currentAuthUser?.uid) {
+            joinInFlight = false
+            clearPendingExternal()
+        }
     }
 
     // Account switch / sign-out: nothing from the previous account may
@@ -579,25 +620,40 @@ fun LinkUpMessengerApp(
         val code = pendingGroupCode
         val receivedAt = pendingReceivedAtElapsed
         clearPendingExternal()
+        // Any newer external action invalidates an older membership check.
+        externalNavGeneration++
+        externalCheckJob?.cancel()
+        externalCheckJob = null
         when {
             code != null -> {
+                // Confirm over the current screen (inside the lock gate);
+                // do not yank the user to Home before they decide.
                 confirmGroupCode = code
                 confirmBoundUid = uid
                 confirmReceivedAtElapsed = receivedAt
-                destination = AppDestination.Home
             }
             handle != null -> {
                 confirmSearchHandle = handle
                 confirmBoundUid = uid
                 confirmReceivedAtElapsed = receivedAt
-                destination = AppDestination.Home
             }
             target is AppDestination.ChatDetail ||
                 target is AppDestination.GroupChatDetail -> {
-                destination = AppDestination.Home
-                scope.launch {
+                // Stay where the user is until membership is proven: a
+                // non-member intent from any app must not kick them out
+                // of an open chat/form to Home.
+                val generation = ++externalNavGeneration
+                val destinationAtStart = destination
+                externalCheckJob?.cancel()
+                externalCheckJob = scope.launch {
                     val member = isExternalDestinationMember(context, uid, target)
+                    // Drop stale results: newer intent, account switch,
+                    // TTL expiry, or the user navigated elsewhere while
+                    // the check ran.
+                    if (generation != externalNavGeneration) return@launch
                     if (currentAuthUser?.uid != uid) return@launch
+                    if (!externalStillValid(uid, receivedAt)) return@launch
+                    if (destination != destinationAtStart) return@launch
                     if (member) {
                         destination = target
                     } else {
@@ -683,6 +739,10 @@ fun LinkUpMessengerApp(
                     dest is AppDestination.GroupChatDetail
                 fun showLoadError(message: String) {
                     profileError = message
+                    // In-chat/Home keep their destination, but those
+                    // screens render profileError with retry/back (see
+                    // ProfileLoadingBox / Home timeout) instead of an
+                    // endless spinner.
                     if (!inChat && dest != AppDestination.Home) {
                         destination = AppDestination.ProfileLoadError
                     }
@@ -706,9 +766,11 @@ fun LinkUpMessengerApp(
                                 }
                             }
                             profile != null -> {
-                                // Doc exists but no handle yet: setup.
+                                // Doc exists but no handle yet: setup,
+                                // even over a restored chat (otherwise it
+                                // spins forever with no way forward).
                                 userProfile = profile
-                                if (!inChat) destination = AppDestination.ProfileSetup
+                                destination = AppDestination.ProfileSetup
                             }
                             !isOnlineNow(context) -> showLoadError(
                                 "Net nahi hai. Connection check karke dobara try karo."
@@ -731,10 +793,10 @@ fun LinkUpMessengerApp(
                                         "Profile load nahi hua. Tumhara profile safe hai, dobara try karo."
                                     )
                                     else -> {
-                                        // Confirmed: signed in, online, no profile doc.
-                                        if (!inChat) {
-                                            destination = AppDestination.ProfileSetup
-                                        }
+                                        // Confirmed: signed in, online, no
+                                        // profile doc. Setup even over a
+                                        // restored chat, never a dead spinner.
+                                        destination = AppDestination.ProfileSetup
                                     }
                                 }
                             }
@@ -759,6 +821,12 @@ fun LinkUpMessengerApp(
                 }
             }
         }
+    }
+
+    fun retryProfileLoad() {
+        val uid = currentAuthUser?.uid ?: return
+        profileError = null
+        resolveProfile(uid)
     }
 
     // Notification permission: once, after login, denial remembered.
@@ -978,7 +1046,8 @@ fun LinkUpMessengerApp(
             dest == AppDestination.EditProfile ||
             dest == AppDestination.Settings ||
             dest is AppDestination.GroupInfoDetail ||
-            dest is AppDestination.GroupChatDetail
+            dest is AppDestination.GroupChatDetail ||
+            dest is AppDestination.ChatDetail
         val uid = currentAuthUser?.uid
         if (needsProfile && userProfile == null && uid != null) {
             delay(2_500)
@@ -991,12 +1060,18 @@ fun LinkUpMessengerApp(
 
     // Home loading timeout -> retry/logout instead of an endless spinner.
     var homeLoadTimedOut by remember { mutableStateOf(false) }
-    LaunchedEffect(destination, userProfile) {
+    LaunchedEffect(destination, userProfile, profileError) {
         if (destination == AppDestination.Home &&
             (userProfile == null || userProfile?.userId.isNullOrBlank())
         ) {
-            delay(10_000)
-            homeLoadTimedOut = true
+            // A known load error shows retry/logout at once, not after
+            // 10s of spinner.
+            if (profileError != null) {
+                homeLoadTimedOut = true
+            } else {
+                delay(10_000)
+                homeLoadTimedOut = true
+            }
         } else {
             homeLoadTimedOut = false
         }
@@ -1052,113 +1127,6 @@ fun LinkUpMessengerApp(
                 activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
         }
-    }
-
-    // Deep-link confirmation: nothing joins/searches until the user taps
-    // confirm, for the same account, within the expiry window.
-    confirmGroupCode?.let { code ->
-        AlertDialog(
-            onDismissRequest = { if (!joinInFlight) clearPendingExternal() },
-            title = { Text("Group join karna hai?") },
-            text = {
-                Text(
-                    "Ek invite link se group join hoga. " +
-                        "Sirf tab confirm karo jab tumne khud ye link khola ho."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !joinInFlight,
-                    onClick = {
-                        if (!externalStillValid(
-                                confirmBoundUid, confirmReceivedAtElapsed
-                            )
-                        ) {
-                            clearPendingExternal()
-                            android.widget.Toast.makeText(
-                                context,
-                                "Link purana ho gaya ya account badal gaya, dobara kholo",
-                                android.widget.Toast.LENGTH_LONG
-                            ).show()
-                            return@TextButton
-                        }
-                        val uid = currentAuthUser?.uid
-                        joinInFlight = true
-                        scope.launch {
-                            val res = try {
-                                groupRepository.joinGroupByInvite(code)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Result.failure(e)
-                            }
-                            joinInFlight = false
-                            if (currentAuthUser?.uid == uid) {
-                                clearPendingExternal()
-                                if (res.isFailure) {
-                                }
-                                android.widget.Toast.makeText(
-                                    context,
-                                    if (res.isSuccess) {
-                                        if (res.getOrNull() == "pending")
-                                            "Join request bhej di, admin approve karega"
-                                        else "Group join ho gaya ✅"
-                                    } else {
-                                        "Group join nahi hua. Code check karke dobara try karo."
-                                    },
-                                    android.widget.Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-                ) { Text(if (joinInFlight) "Join ho raha hai…" else "Join karo") }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !joinInFlight,
-                    onClick = { clearPendingExternal() }
-                ) { Text("Cancel") }
-            }
-        )
-    }
-    confirmSearchHandle?.let { handle ->
-        AlertDialog(
-            onDismissRequest = { clearPendingExternal() },
-            title = { Text("Friend add karna hai?") },
-            text = {
-                Text(
-                    "@$handle ko search karke friend request bhej sakte ho. " +
-                        "Request tumhare tap karne par hi jayegi."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (!externalStillValid(
-                            confirmBoundUid, confirmReceivedAtElapsed
-                        )
-                    ) {
-                        clearPendingExternal()
-                        android.widget.Toast.makeText(
-                            context,
-                            "Link purana ho gaya ya account badal gaya, dobara kholo",
-                            android.widget.Toast.LENGTH_LONG
-                        ).show()
-                        return@TextButton
-                    }
-                    clearPendingExternal()
-                    homeTabRequest = "SEARCH"
-                    homeTabTick++
-                    searchHandleRequest = handle
-                    searchHandleTick++
-                    destination = AppDestination.Home
-                }) { Text("Search karo") }
-            },
-            dismissButton = {
-                TextButton(onClick = { clearPendingExternal() }) {
-                    Text("Cancel")
-                }
-            }
-        )
     }
 
     val saveableHolder = rememberSaveableStateHolder()
@@ -1337,14 +1305,11 @@ fun LinkUpMessengerApp(
                             if (dest.partnerUid.isBlank() || dest.chatId.isBlank() ||
                                 currentAuthUser == null || userProfile == null
                             ) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             } else {
                                 ChatConversationScreen(
                                     chatId = dest.chatId,
@@ -1379,7 +1344,11 @@ fun LinkUpMessengerApp(
                                     }
                                 )
                             } else {
-                                ProfileLoadingBox()
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             }
                         }
 
@@ -1399,7 +1368,11 @@ fun LinkUpMessengerApp(
                                     onBack = { destination = AppDestination.Home }
                                 )
                             } else {
-                                ProfileLoadingBox()
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             }
                         }
 
@@ -1424,7 +1397,11 @@ fun LinkUpMessengerApp(
                                     }
                                 )
                             } else {
-                                ProfileLoadingBox()
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             }
                         }
 
@@ -1441,7 +1418,11 @@ fun LinkUpMessengerApp(
                                     }
                                 )
                             } else {
-                                ProfileLoadingBox()
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             }
                         }
 
@@ -1465,20 +1446,184 @@ fun LinkUpMessengerApp(
                                     onAppearanceChanged = onAppearanceChanged
                                 )
                             } else {
-                                ProfileLoadingBox()
+                                ProfileLoadingBox(
+                                    error = profileError,
+                                    onRetry = { retryProfileLoad() },
+                                    onBack = { destination = AppDestination.Home }
+                                )
                             }
                         }
                     }
                 }
+            }
+            // Deep-link confirmation INSIDE the lock gate: while the app
+            // is PIN-locked these dialogs are not composed at all, so a
+            // link tapped while locked can neither show nor execute
+            // Join/Search before unlock. Nothing joins/searches until
+            // the user taps confirm, for the same account, in-window.
+            confirmGroupCode?.let { code ->
+                AlertDialog(
+                    onDismissRequest = { if (!joinInFlight) clearPendingExternal() },
+                    title = { Text("Group join karna hai?") },
+                    text = {
+                        Text(
+                            "Ek invite link se group join hoga. " +
+                                "Sirf tab confirm karo jab tumne khud ye link khola ho."
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            enabled = !joinInFlight,
+                            onClick = {
+                                if (!externalStillValid(
+                                        confirmBoundUid, confirmReceivedAtElapsed
+                                    )
+                                ) {
+                                    clearPendingExternal()
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Link purana ho gaya ya account badal gaya, dobara kholo",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                    return@TextButton
+                                }
+                                val uid = currentAuthUser?.uid
+                                joinInFlight = true
+                                scope.launch {
+                                    try {
+                                        val res = try {
+                                            groupRepository.joinGroupByInvite(code)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            Result.failure(e)
+                                        }
+                                        if (currentAuthUser?.uid == uid) {
+                                            clearPendingExternal()
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                if (res.isSuccess) {
+                                                    if (res.getOrNull() == "pending")
+                                                        "Join request bhej di, admin approve karega"
+                                                    else "Group join ho gaya ✅"
+                                                } else {
+                                                    "Group join nahi hua. Code check karke dobara try karo."
+                                                },
+                                                android.widget.Toast.LENGTH_LONG
+                                            ).show()
+                                        } else if (confirmBoundUid == uid) {
+                                            // Account switched mid-join: the
+                                            // dialog must not stay up for
+                                            // the new account.
+                                            clearPendingExternal()
+                                        }
+                                    } finally {
+                                        // Always reset, cancellation included,
+                                        // or the dialog stays disabled forever.
+                                        // Only for this account's join, so a
+                                        // stale completion cannot re-enable a
+                                        // newer account's in-flight join.
+                                        if (currentAuthUser?.uid == uid ||
+                                            confirmBoundUid == uid
+                                        ) {
+                                            joinInFlight = false
+                                        }
+                                    }
+                                }
+                            }
+                        ) { Text(if (joinInFlight) "Join ho raha hai…" else "Join karo") }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !joinInFlight,
+                            onClick = { clearPendingExternal() }
+                        ) { Text("Cancel") }
+                    }
+                )
+            }
+            confirmSearchHandle?.let { handle ->
+                AlertDialog(
+                    onDismissRequest = { clearPendingExternal() },
+                    title = { Text("Friend add karna hai?") },
+                    text = {
+                        Text(
+                            "@$handle ko search karke friend request bhej sakte ho. " +
+                                "Request tumhare tap karne par hi jayegi."
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (!externalStillValid(
+                                    confirmBoundUid, confirmReceivedAtElapsed
+                                )
+                            ) {
+                                clearPendingExternal()
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Link purana ho gaya ya account badal gaya, dobara kholo",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                                return@TextButton
+                            }
+                            clearPendingExternal()
+                            homeTabRequest = "SEARCH"
+                            homeTabTick++
+                            searchHandleRequest = handle
+                            searchHandleTick++
+                            destination = AppDestination.Home
+                        }) { Text("Search karo") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { clearPendingExternal() }) {
+                            Text("Cancel")
+                        }
+                    }
+                )
             }
         }
     }
     }
 }
 
+/**
+ * Profile still loading, or load failed: a failure shows the error with
+ * retry/back instead of an infinite spinner with no way out.
+ */
 @Composable
-private fun ProfileLoadingBox() {
+private fun ProfileLoadingBox(
+    error: String? = null,
+    onRetry: (() -> Unit)? = null,
+    onBack: (() -> Unit)? = null
+) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        if (error == null) {
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        } else {
+            Column(
+                modifier = Modifier.padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    "Profile load nahi hua",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(20.dp))
+                if (onRetry != null) {
+                    Button(onClick = onRetry) { Text("Dobara try karo") }
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (onBack != null) {
+                    TextButton(onClick = onBack) { Text("Wapas jao") }
+                }
+            }
+        }
     }
 }
