@@ -18,10 +18,16 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
@@ -1594,41 +1600,109 @@ class ChatRepository(
 
     // ---- Status / Story (24h) ----
 
-    fun observeStatuses(): Flow<List<Status>> = flow {
-        var last: List<Status> = emptyList()
-        var retryDelayMs = 3_000L
-        while (true) {
-            try {
-                emitAll(
-                    db.collection("statuses")
-                        .orderBy("createdAt", Query.Direction.DESCENDING)
-                        .limit(100)
-                        .snapshots()
-                        .map { snapshot ->
-                            val now = com.google.firebase.Timestamp.now()
-                            val list = snapshot.documents.mapNotNull { doc ->
-                                runCatching { doc.toObject(Status::class.java) }
-                                    .getOrNull()?.let {
-                                        if (it.statusId.isBlank()) {
-                                            it.copy(statusId = doc.id)
-                                        } else it
-                                    }
-                            }.distinctBy { it.statusId }
-                                .filter { it.expiresAt == null || it.expiresAt > now }
-                            last = list
-                            list
-                        }
-                )
-                break
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.LIST, "statuses")
-                emit(last)
-                delay(retryDelayMs)
-                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
+    /** Marker: only this (raised by the upstream catch) retries. */
+    private class StatusListenerRetry : Exception()
+
+    /**
+     * Resubscribe on upstream (Firestore listener) errors only,
+     * emitting the last value meanwhile. Downstream collector errors
+     * are not seen by the catch operator and propagate untouched
+     * instead of being retried as if the listener had failed.
+     */
+    private fun <T> Flow<T>.retryListenerErrors(path: String, initial: T): Flow<T> =
+        flow {
+            var last = initial
+            var retryDelayMs = 3_000L
+            while (true) {
+                try {
+                    emitAll(
+                        this@retryListenerErrors
+                            .map { value -> last = value; value }
+                            .catch { e ->
+                                if (e is CancellationException) throw e
+                                handleFirestoreError(e, OperationType.LIST, path)
+                                emit(last)
+                                delay(retryDelayMs)
+                                retryDelayMs =
+                                    (retryDelayMs * 2).coerceAtMost(60_000L)
+                                throw StatusListenerRetry()
+                            }
+                    )
+                    break
+                } catch (e: StatusListenerRetry) {
+                    // Upstream listener failed; resubscribe.
+                }
             }
         }
+
+    private fun statusesOf(authorUid: String): Flow<List<Status>> =
+        db.collection("statuses")
+            .whereEqualTo("uid", authorUid)
+            .snapshots()
+            .map { snapshot ->
+                val now = com.google.firebase.Timestamp.now()
+                snapshot.documents.mapNotNull { doc ->
+                    runCatching { doc.toObject(Status::class.java) }
+                        .getOrNull()?.let {
+                            if (it.statusId.isBlank()) {
+                                it.copy(statusId = doc.id)
+                            } else it
+                        }
+                }.filter {
+                    // Belt and braces: query already pins the author.
+                    it.uid == authorUid &&
+                        (it.expiresAt == null || it.expiresAt > now)
+                }
+            }
+            .retryListenerErrors("statuses", emptyList())
+
+    /**
+     * Friends-only statuses (own + friends), live as friendships
+     * change. One equality query per author instead of the old global
+     * list: rules can then prove each query is own/friend (a global
+     * orderBy/limit list cannot be proven and would be denied), and
+     * no composite index is needed (sorting/expiry are client-side;
+     * statuses die after 24h so per-author volume is small).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeStatuses(): Flow<List<Status>> = flow {
+        val me = auth.currentUser?.uid
+        if (me.isNullOrBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val authorIds: Flow<List<String>> = db.collection("friends")
+            .whereEqualTo("uid", me)
+            .snapshots()
+            .map { snapshot ->
+                val friendUids = snapshot.documents.mapNotNull { doc ->
+                    val fid = doc.getString("friendUid").orEmpty()
+                        .ifBlank { doc.id.removePrefix("${me}_") }
+                    fid.takeIf { it.isNotBlank() && it != doc.id && it != me }
+                }
+                (friendUids + me).distinct().sorted()
+            }
+            .distinctUntilChanged()
+            .retryListenerErrors("friends", listOf(me))
+        emitAll(
+            authorIds.flatMapLatest { authors ->
+                if (authors.isEmpty()) {
+                    flowOf(emptyList())
+                } else {
+                    combine(authors.map { statusesOf(it) }) { perAuthor ->
+                        val now = com.google.firebase.Timestamp.now()
+                        perAuthor.flatMap { it }
+                            .distinctBy { it.statusId }
+                            .filter {
+                                it.uid in authors &&
+                                    (it.expiresAt == null || it.expiresAt > now)
+                            }
+                            .sortedByDescending { it.createdAt?.seconds ?: 0L }
+                            .take(100)
+                    }
+                }
+            }
+        )
     }
 
     suspend fun postStatus(

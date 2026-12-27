@@ -10,6 +10,9 @@ data class User(
     @DocumentId val id: String = "",
     val uid: String = "",
     val fullName: String = "",
+    // Private: stored in users/{uid}/private/data, only populated on
+    // my own profile; blank for other users. Never write to the
+    // public users/{uid} doc (see toMap).
     val email: String = "",
     val userId: String = "", // Unique username e.g. "dhiraj247"
     val profileImage: String = "",
@@ -22,20 +25,20 @@ data class User(
     // Per-user archive (personal, never on the shared chat doc)
     val archivedChatIds: List<String> = emptyList(),
     val blockedUserIds: List<String> = emptyList(),
-    val fcmToken: String = "",
+    val fcmToken: String = "", // private, see email
     val publicKey: String = "",
     // Batch C privacy + backup pointer (fileId only, never a link)
     val hideLastSeen: Boolean = false,
     val hideSeen: Boolean = false,
-    val backupFileId: String = "",
+    val backupFileId: String = "", // private, see email
     // Last presence heartbeat; UI should treat isOnline as stale when
     // this is old (killed app never writes offline).
     @ServerTimestamp val presenceUpdatedAt: Timestamp? = null
 ) {
+    /** Public-doc shape only: private fields are deliberately absent. */
     fun toMap(): Map<String, Any?> = mapOf(
         "uid" to uid,
         "fullName" to fullName,
-        "email" to email,
         "userId" to userId,
         "profileImage" to profileImage,
         "bio" to bio,
@@ -46,11 +49,9 @@ data class User(
         "pinnedChatIds" to pinnedChatIds,
         "archivedChatIds" to archivedChatIds,
         "blockedUserIds" to blockedUserIds,
-        "fcmToken" to fcmToken,
         "publicKey" to publicKey,
         "hideLastSeen" to hideLastSeen,
-        "hideSeen" to hideSeen,
-        "backupFileId" to backupFileId
+        "hideSeen" to hideSeen
     ).filterValues { it != null }
 }
 

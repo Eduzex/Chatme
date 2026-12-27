@@ -301,6 +301,22 @@ service cloud.firestore {
                 && request.resource.data.get('blockedUserIds', []).size() <= 5000));
 
       allow delete: if false;
+
+      // Private fields (email, FCM token, backup pointer) live here,
+      // readable/writable only by the owner. App migrates them off the
+      // public doc on login and deletes the public copies.
+      match /private/{docId} {
+        allow get, list: if signedIn() && uid() == userId;
+        allow create, update: if signedIn() && uid() == userId
+          && docId == 'data'
+          && request.resource.data.keys().hasOnly([
+            'email', 'fcmToken', 'backupFileId', 'updatedAt'
+          ])
+          && optString(request.resource.data, 'email', 320)
+          && optString(request.resource.data, 'fcmToken', 4096)
+          && optString(request.resource.data, 'backupFileId', 512);
+        allow delete: if signedIn() && uid() == userId;
+      }
     }
 
     // ---------------- USERNAMES ----------------
@@ -598,10 +614,13 @@ service cloud.firestore {
 
     // ---------------- STATUSES ----------------
     match /statuses/{statusId} {
-      // The app lists recent statuses for everyone (limit 100); expiry is
-      // filtered client-side. Friends-only needs an app query change
-      // (deferred); status content is visible to all signed-in users.
-      allow get, list: if signedIn();
+      // Friends-only: own statuses + friends' statuses. App queries
+      // whereIn('uid', [me, ...friendUids]) so every returned doc
+      // satisfies this per-doc check.
+      allow get, list: if signedIn()
+        && (resource.data.get('uid', '') == uid()
+            || exists(/databases/$(database)/documents/friends/$(uid() + '_' + resource.data.get('uid', '')))
+            || exists(/databases/$(database)/documents/friends/$(resource.data.get('uid', '') + '_' + uid())));
 
       allow create: if signedIn()
         && request.resource.data.keys().hasOnly([

@@ -587,6 +587,16 @@ object ChatMeCloudClient {
         }
     }
 
+    /**
+     * Push by recipient uid only: the sender never reads the
+     * recipient's FCM token (it lives in the owner-only
+     * users/{uid}/private/data, unreadable to senders). The backend
+     * must resolve targetUserId(s) -> token server-side, reading
+     * users/{uid}/private/data.fcmToken first and falling back to the
+     * legacy public users/{uid}.fcmToken only while that field is
+     * still present during migration; a present-but-blank private
+     * token means signed out and must not fall back.
+     */
     suspend fun sendPushNotification(
         targetUserId: String? = null,
         targetUserIds: List<String>? = null,
