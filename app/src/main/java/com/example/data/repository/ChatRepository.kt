@@ -1146,10 +1146,15 @@ class ChatRepository(
             val msgRef = db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
             val chatRef = db.collection("chats").document(chatId)
-            val latestQuery = chatRef.collection("messages")
+            // Firestore transactions can only read DocumentReferences,
+            // not queries: check "is this the latest message" just
+            // before the transaction, and guard the preview write
+            // inside it with the chat's updatedAt stamp so a message
+            // arriving in between is never overwritten.
+            val previewStamp = chatRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = chatRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
-            // Transaction: preview refresh cannot overwrite a message
-            // that arrived between the latest-check and the write.
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid ||
@@ -1157,9 +1162,11 @@ class ChatRepository(
                 ) {
                     throw IllegalStateException("Message edit nahi ho sakta")
                 }
-                val latest = tx.get(latestQuery)
+                val chatNow = tx.get(chatRef)
                 tx.update(msgRef, payload)
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    chatNow.getTimestamp("updatedAt") == previewStamp
+                ) {
                     tx.update(
                         chatRef,
                         mapOf(
@@ -1192,15 +1199,18 @@ class ChatRepository(
             val msgRef = db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
             val chatRef = db.collection("chats").document(chatId)
-            val latestQuery = chatRef.collection("messages")
+            // Transactions cannot read queries (see editMessage):
+            // latest-check + updatedAt guard instead.
+            val previewStamp = chatRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = chatRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid) {
                     throw IllegalStateException("Message delete nahi ho sakta")
                 }
                 val chatDoc = tx.get(chatRef)
-                val latest = tx.get(latestQuery)
                 tx.update(
                     msgRef,
                     mapOf(
@@ -1214,7 +1224,9 @@ class ChatRepository(
                     )
                 )
                 val chatUpdates = mutableMapOf<String, Any>()
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    chatDoc.getTimestamp("updatedAt") == previewStamp
+                ) {
                     chatUpdates["lastMessage"] = "Message deleted"
                     chatUpdates["updatedAt"] = FieldValue.serverTimestamp()
                 }

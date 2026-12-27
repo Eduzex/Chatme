@@ -126,7 +126,7 @@ object ChatMeCloudClient {
         var name = rawName.orEmpty()
             .substringAfterLast('/')
             .substringAfterLast('\\')
-            .replace(Regex("[\\u0000-\\u001F\\u007F<>:\"|?*\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "_"
+            .replace(Regex("[\\u0000-\\u001F\\u007F<>:\"|?*\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "_")
             .trim()
             .trimStart('.')
             .trim()

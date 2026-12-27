@@ -1380,6 +1380,12 @@ class GroupRepository(
             // When an admin removes someone, the remover claims the
             // rotation here — nobody else can mint a rival key at this
             // version. Authority is rechecked on the server copy.
+            // Transactions cannot read queries: whether a legacy
+            // (unversioned) key wrap exists is checked up front. If
+            // keyVersion moves off 0 before the transaction, the
+            // transaction's own version check makes this unused.
+            val hasLegacyWraps = (doc.getLong("keyVersion") ?: 0L) == 0L &&
+                !ref.collection("keys").limit(1).get().await().isEmpty
             var remaining: List<String> = emptyList()
             var newVersion = 0L
             var iAmRotator = false
@@ -1420,13 +1426,10 @@ class GroupRepository(
                     ?: emptyList()).filter { it != memberUid }
                 val currentVersion = snap.getLong("keyVersion") ?: 0L
                 // Legacy unversioned key counts as generation 1.
-                val legacyWraps = if (currentVersion == 0L) {
-                    tx.get(ref.collection("keys").limit(1))
-                } else null
                 newVersion = when {
                     members.isEmpty() -> 0L
                     currentVersion > 0L -> currentVersion + 1
-                    legacyWraps != null && !legacyWraps.isEmpty -> 2L
+                    hasLegacyWraps -> 2L
                     else -> 0L
                 }
                 iAmRotator = newVersion > 0L && !isSelf
@@ -1708,8 +1711,12 @@ class GroupRepository(
             val msgRef = db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
             val groupRef = db.collection("groups").document(groupId)
-            val latestQuery = groupRef.collection("messages")
+            // Transactions cannot read queries: latest-check just
+            // before, preview write guarded by updatedAt inside.
+            val previewStamp = groupRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = groupRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid ||
@@ -1718,9 +1725,11 @@ class GroupRepository(
                 ) {
                     throw IllegalStateException("Message edit nahi ho sakta")
                 }
-                val latest = tx.get(latestQuery)
+                val groupNow = tx.get(groupRef)
                 tx.update(msgRef, payload)
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    groupNow.getTimestamp("updatedAt") == previewStamp
+                ) {
                     tx.update(
                         groupRef,
                         mapOf(
@@ -1756,14 +1765,18 @@ class GroupRepository(
             val msgRef = db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
             val groupRef = db.collection("groups").document(groupId)
-            val latestQuery = groupRef.collection("messages")
+            // Transactions cannot read queries: latest-check just
+            // before, preview write guarded by updatedAt inside.
+            val previewStamp = groupRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = groupRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid) {
                     throw IllegalStateException("Message delete nahi ho sakta")
                 }
-                val latest = tx.get(latestQuery)
+                val groupNow = tx.get(groupRef)
                 tx.update(
                     msgRef,
                     mapOf(
@@ -1778,7 +1791,9 @@ class GroupRepository(
                         "reactions" to emptyMap<String, String>()
                     )
                 )
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    groupNow.getTimestamp("updatedAt") == previewStamp
+                ) {
                     tx.update(
                         groupRef,
                         mapOf(
