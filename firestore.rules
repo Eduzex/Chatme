@@ -895,6 +895,7 @@ service cloud.firestore {
           // Join with approval on: pendingMembers gains only me.
           (resource.data.get('joinApprovalRequired', false) == true
             && !(uid() in resource.data.get('members', []))
+            && !(uid() in resource.data.get('removedMembers', {}).keys())
             && affected().hasOnly(['pendingMembers', 'updatedAt'])
             && request.resource.data.get('pendingMembers', [])
                 .hasAll(resource.data.get('pendingMembers', []))
@@ -906,6 +907,7 @@ service cloud.firestore {
           // Join with approval off: members gains only me.
           (resource.data.get('joinApprovalRequired', false) != true
             && !(uid() in resource.data.get('members', []))
+            && !(uid() in resource.data.get('removedMembers', {}).keys())
             && affected().hasOnly([
               'members', 'memberCount', 'pendingMembers', 'updatedAt',
               'memberJoinedAt'
