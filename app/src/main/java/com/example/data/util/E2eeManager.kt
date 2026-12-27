@@ -104,7 +104,8 @@ object E2eeManager {
     } catch (e: Exception) { null }
 
     /** Shared AES key with a partner, or null if their public key is missing/bad. */
-    fun sharedKey(context: Context, partnerPublicKeyB64: String): SecretKeySpec? = try {
+    fun sharedKey(context: Context, partnerPublicKeyB64: String): SecretKeySpec? {
+        return try {
         val partnerPub = parsePublicKey(partnerPublicKeyB64) ?: return null
         // Android 12+ Keystore agree-keys are opaque: ECDH MUST come from the
         // AndroidKeyStore provider or init() throws and everything silently
@@ -118,7 +119,8 @@ object E2eeManager {
         agreement.doPhase(partnerPub, true)
         val secret = agreement.generateSecret()
         SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(secret), "AES")
-    } catch (e: Exception) { null }
+        } catch (e: Exception) { null }
+    }
 
     data class Encrypted(val cipherB64: String, val ivB64: String)
 
