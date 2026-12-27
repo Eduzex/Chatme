@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.linkup.kxtgwm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "1.5"
+    versionCode = 8
+    versionName = "1.7"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -69,6 +69,9 @@ android {
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
+    // No coreLibraryDesugaring: app code uses no java.time APIs
+    // (Calendar/SimpleDateFormat only), so nothing to desugar for
+    // minSdk 24. Add it only if java.time is introduced.
   }
   buildFeatures {
     compose = true
@@ -132,7 +135,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.okhttp)
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.ui)
   implementation(libs.firebase.messaging)
+  // Batch D calls: WebRTC (org.webrtc), Maven Central io.github.webrtc-sdk
+  implementation(libs.webrtc.android)
   implementation("com.google.zxing:core:3.5.3")
   implementation("androidx.biometric:biometric:1.1.0")
   implementation("com.google.android.gms:play-services-code-scanner:16.1.0")

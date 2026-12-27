@@ -1,19 +1,38 @@
-*.iml
-.gradle
-.kotlin
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
+# ChatMe — Android .gitignore
+# NOTE: .gitignore only stops NEW files being added. Already-tracked files
+# (chatMe.apk, debug.keystore) stay tracked until explicitly deleted from
+# the repo — see ~/workspace/chatme-build/keystore-report.md.
+
+# Built APKs / bundles — distributed via the rolling GitHub Release
+# (apk-latest), never committed to the repo.
+*.apk
+*.aab
+*.ap_
+
+# Gradle / build output
+.gradle/
+**/build/
+dist/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local config / IDE
 local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Secrets / env (Secrets Gradle Plugin reads .env; .env.example stays tracked)
 .env
-debug.keystore
-*-debug.log
+.env.local
+
+# Release signing keys — must never be committed (CI secret only).
+# debug.keystore is deliberately NOT ignored yet: it is tracked and CI
+# signing currently depends on it. Add "debug.keystore" here in the same
+# commit that deletes it, after the CI-secret step is verified.
+*.jks
+my-upload-key.jks
+
+# Misc
+*.log

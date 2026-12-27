@@ -378,7 +378,8 @@ fun qrBitmap(content: String, sizePx: Int = 640): Bitmap? = try {
 /**
  * Encrypted backup: profile + settings JSON, password-encrypted on-device
  * (PBKDF2 + AES-GCM), uploaded through the hidden vault Worker. Only the
- * fileId is stored on the user doc; no link is ever shown.
+ * fileId is stored, in the owner-only users/{uid}/private/data doc
+ * (UserRepository.setBackupFileId); no link is ever shown.
  */
 object BackupManager {
 

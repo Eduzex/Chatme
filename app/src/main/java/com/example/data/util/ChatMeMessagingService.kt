@@ -4,8 +4,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.RingtoneManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -20,9 +18,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 
 class ChatMeMessagingService : FirebaseMessagingService() {
 
@@ -37,7 +32,6 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         const val CHANNEL_CHAT = ChatNotificationManager.CHANNEL_CHATS
         const val CHANNEL_FRIENDS = ChatNotificationManager.CHANNEL_FRIENDS
         const val CHANNEL_GROUPS = ChatNotificationManager.CHANNEL_GROUPS
-        private const val MAX_ICON_BYTES = 512 * 1024
     }
 
     override fun onNewToken(token: String) {
@@ -102,15 +96,49 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         val groupId = data["groupId"]
         val senderId = data["senderId"]
         val conversationId = chatId ?: groupId
+        // v1.7 mute: silent for muted chats (calls still ring).
+        if (type != "call" && !conversationId.isNullOrBlank() &&
+            V17Prefs.isMuted(this, conversationId)
+        ) return
         val locked = ChatNotificationManager.isConversationLocked(
             this, conversationId
         )
         val encrypted = data["encrypted"] == "true" ||
             (data["body"] ?: "").startsWith("🔒")
 
+        // Sender identity for the MessagingStyle avatar. New senders
+        // include senderName; older payloads only had it inside the
+        // title ("New message from X" / "Group: X"), so parse that as
+        // a fallback instead of showing a nameless notification.
+        val rawTitle = data["title"]?.ifBlank { null }
+        val senderName = when {
+            locked -> "ChatMe"
+            else -> data["senderName"]?.ifBlank { null }
+                ?: rawTitle?.let { t ->
+                    val stripped = t.removePrefix("New message from ")
+                        .removePrefix("New photo from ")
+                    // Group titles are "GroupName: SenderName".
+                    if (stripped == t && t.contains(": ")) {
+                        t.substringAfter(": ")
+                    } else {
+                        stripped
+                    }
+                }?.ifBlank { null }
+                ?: getString(R.string.app_name)
+        }
+        val isGroup = type == "group_message" || groupId != null
+        val conversationTitle = when {
+            locked -> null
+            isGroup -> data["groupName"]?.ifBlank { null }
+                ?: rawTitle?.substringBefore(": ")?.ifBlank { null }
+            else -> null
+        }
         val title = when {
             locked -> "ChatMe"
-            else -> data["title"]?.ifBlank { null } ?: getString(R.string.app_name)
+            isGroup -> conversationTitle ?: senderName
+            type == "friend_request" || type == "friend_request_accepted" ->
+                rawTitle ?: senderName
+            else -> senderName
         }
         val body = when {
             locked || encrypted -> "🔒 New message"
@@ -122,13 +150,15 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         val channelId = when (type) {
             "friend_request", "friend_request_accepted" -> CHANNEL_FRIENDS
             "group_message" -> CHANNEL_GROUPS
+            "call" -> ChatNotificationManager.CHANNEL_CALLS
             else -> CHANNEL_CHAT
         }
 
         // Shared claim: suppresses self-messages, the foreground-open
         // conversation, and duplicates already posted by the Firestore
         // listener path for the same message (audit B13/B14).
-        val claimed = ChatNotificationManager.claimMessageNotification(
+        val claimed = type == "call" ||
+            ChatNotificationManager.claimMessageNotification(
             messageId = data["messageId"],
             chatId = chatId,
             groupId = groupId,
@@ -137,7 +167,10 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         )
         if (!claimed) return
 
-        showNotification(title, body, channelId, data, locked)
+        showNotification(
+            title, body, channelId, data, locked,
+            senderName, conversationTitle, isGroup
+        )
     }
 
     private fun showNotification(
@@ -145,7 +178,10 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         body: String,
         channelId: String,
         data: Map<String, String>,
-        locked: Boolean
+        locked: Boolean,
+        senderName: String,
+        conversationTitle: String?,
+        isGroup: Boolean
     ) {
         // Channels are created once, with descriptions/sound/vibration,
         // by ChatNotificationManager.
@@ -177,20 +213,45 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             RingtoneManager.TYPE_NOTIFICATION
         )
 
-        fun buildBuilder(onlyAlertOnce: Boolean) =
-            NotificationCompat.Builder(this, channelId)
+        val senderImage = if (locked) null else data["senderImage"]
+        fun buildBuilder(onlyAlertOnce: Boolean): NotificationCompat.Builder {
+            val builder = NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
                 .setContentTitle(title)
                 .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                // Sender name + profile pic (cached, else initials):
+                // this is what renders when the app is killed and a
+                // data message wakes this service.
+                .setStyle(
+                    ChatNotificationManager.messagingStyle(
+                        this, senderName, senderImage, data["senderId"],
+                        body, conversationTitle, isGroup
+                    )
+                )
                 .setAutoCancel(true)
                 .setSound(defaultSoundUri)
                 .setVibrate(longArrayOf(0, 250, 150, 250))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setCategory(
+                    if (data["type"] == "call") NotificationCompat.CATEGORY_CALL
+                    else NotificationCompat.CATEGORY_MESSAGE
+                )
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(onlyAlertOnce)
                 .setContentIntent(pendingIntent)
+            if (data["type"] == "call") {
+                builder.setFullScreenIntent(pendingIntent, true)
+                builder.setOngoing(true)
+                builder.setTimeoutAfter(45_000L)
+            }
+            ChatNotificationManager.cachedAvatarBitmap(this, senderImage)
+                ?.let {
+                    builder.setLargeIcon(
+                        ChatNotificationManager.circularBitmap(it)
+                    )
+                }
+            return builder
+        }
 
         val notificationManager =
             getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -207,77 +268,26 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val imageUrl = if (locked) null else data["senderImage"]
-        if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("https://")) {
+        // Post already happened above with cached pic/initials; fetch
+        // + cache the real profile pic and update silently, so a slow
+        // image can never delay or lose the notification.
+        if (!senderImage.isNullOrBlank() &&
+            ChatNotificationManager.cachedAvatarBitmap(this, senderImage) == null
+        ) {
             scope.launch {
-                val bitmap = getBitmapFromUrl(imageUrl) ?: return@launch
-                try {
-                    notificationManager.notify(
-                        notificationId,
-                        buildBuilder(true).setLargeIcon(bitmap).build()
-                    )
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "Notification permission not granted")
+                if (ChatNotificationManager.fetchAvatarBitmap(
+                        applicationContext, senderImage
+                    ) != null
+                ) {
+                    try {
+                        notificationManager.notify(
+                            notificationId, buildBuilder(true).build()
+                        )
+                    } catch (e: SecurityException) {
+                        Log.w(TAG, "Notification permission not granted")
+                    }
                 }
             }
-        }
-    }
-
-    /**
-     * Bounded large-icon fetch (audit C1): at most 512KB downloaded,
-     * decoded with bounds + sampling to <=256px, so a huge push image
-     * cannot OOM the service. The Firebase token is attached only for the
-     * exact storage host, and redirects are not followed, so the token
-     * can never be forwarded to another host.
-     */
-    private fun getBitmapFromUrl(imageUrl: String): Bitmap? {
-        return try {
-            val connection = URL(imageUrl).openConnection() as HttpURLConnection
-            connection.doInput = true
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 5_000
-            if (ChatMeCloudClient.isStorageUrl(imageUrl)) {
-                ChatMeCloudClient.getFirebaseTokenBlocking()?.let { token ->
-                    connection.setRequestProperty("Authorization", "Bearer $token")
-                }
-            }
-            connection.connect()
-            if (connection.responseCode !in 200..299) {
-                connection.disconnect()
-                return null
-            }
-            val bytes = connection.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                var total = 0
-                while (total < MAX_ICON_BYTES) {
-                    val n = input.read(
-                        buffer, 0, minOf(buffer.size, MAX_ICON_BYTES - total)
-                    )
-                    if (n < 0) break
-                    out.write(buffer, 0, n)
-                    total += n
-                }
-                out.toByteArray()
-            }
-            connection.disconnect()
-            if (bytes.isEmpty()) return null
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sampleSize = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >= 256) {
-                sampleSize *= 2
-            }
-            val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        } catch (e: OutOfMemoryError) {
-            null
-        } catch (e: Exception) {
-            Log.w(TAG, "Notification icon fetch failed")
-            null
         }
     }
 

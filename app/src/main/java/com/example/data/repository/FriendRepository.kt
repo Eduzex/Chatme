@@ -196,6 +196,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     data = mapOf(
                         "type" to "friend_request",
                         "senderId" to uid,
+                        "senderName" to sender.fullName,
+                        "senderImage" to sender.profileImage,
                         "requestId" to requestId,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
@@ -461,6 +463,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     data = mapOf(
                         "type" to "friend_request_accepted",
                         "senderId" to uid,
+                        "senderName" to currentUser.fullName,
+                        "senderImage" to currentUser.profileImage,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
                 )

@@ -43,5 +43,6 @@ fun handleFirestoreError(
     val jsonString = errorInfoJson.toString()
     // No throwable: its message/stack can embed the same PII.
     Log.e("FirestoreError", "Firestore Error: $jsonString")
+    runCatching { com.example.ui.components.ErrorLog.log("FIRESTORE", jsonString) }
     return jsonString
 }

@@ -28,6 +28,16 @@ data class Group(
     val inviteCode: String = "",
     val joinApprovalRequired: Boolean = false,
     val pendingMembers: List<String> = emptyList(),
+    // Members an admin removed: uid -> removal record. A uid present
+    // here cannot rejoin by invite code (or sit in pendingMembers)
+    // until an admin adds them back, which clears the record.
+    // Voluntary leavers are never recorded. Absent on old groups.
+    val removedMembers: Map<String, RemovedMember> = emptyMap(),
+    // uid -> epoch millis they (last) became a member; used to pick
+    // the longest-standing member as successor when the last admin
+    // leaves. Absent on old groups / for pre-existing members, who
+    // count as older than any recorded join.
+    val memberJoinedAt: Map<String, Long> = emptyMap(),
     // E2EE key generation; bumped on member removal (key rotation)
     val keyVersion: Long = 0L,
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
@@ -47,6 +57,15 @@ data class Group(
         if (locked) copy(lastMessage = maskedLastMessage(true), previewLocked = true)
         else this
 }
+
+/** One entry of [Group.removedMembers]. */
+@IgnoreExtraProperties
+data class RemovedMember(
+    // Epoch millis of the removal (client clock, like typing/claims).
+    val removedAt: Long = 0L,
+    // Uid of the admin who removed them.
+    val removedBy: String = ""
+)
 
 @IgnoreExtraProperties
 data class GroupMessage(

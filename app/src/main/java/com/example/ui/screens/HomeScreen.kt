@@ -240,7 +240,10 @@ fun HomeScreen(
                                             "Join request bhej di, admin approve karega"
                                         else "Group join ho gaya ✅"
                                     } else {
-                                        "Group join nahi hua. Code check karke dobara try karo."
+                                        // Removed members get the real reason, not a code error.
+                                        joinRes.exceptionOrNull()?.message
+                                            ?.takeIf { "remove kiya gaya" in it }
+                                            ?: "Group join nahi hua. Code check karke dobara try karo."
                                     },
                                     android.widget.Toast.LENGTH_LONG
                                 ).show()
@@ -1038,10 +1041,13 @@ private fun CommunitiesPane(
                                     ).show()
                                     joinCode = ""
                                 },
-                                onFailure = {
+                                onFailure = { err ->
                                     android.widget.Toast.makeText(
                                         joinContext,
-                                        "Join nahi hua. Code check karke dobara try karo.",
+                                        // Removed members get the real reason, not a code error.
+                                        err.message
+                                            ?.takeIf { "remove kiya gaya" in it }
+                                            ?: "Join nahi hua. Code check karke dobara try karo.",
                                         android.widget.Toast.LENGTH_LONG
                                     ).show()
                                 }
