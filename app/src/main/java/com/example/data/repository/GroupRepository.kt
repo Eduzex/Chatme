@@ -14,6 +14,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1237,12 +1238,27 @@ class GroupRepository(
                 }
                 return Result.success(SendOutcome.AlreadyAccepted)
             }
-            val batch = db.batch()
-            batch.set(msgRef, payload)
-            batch.update(db.collection("groups").document(groupId), updateMap)
+            // Message first alone; summary best-effort (same 1.6
+            // video root cause as direct chat).
             val acked = withTimeoutOrNull(15_000L) {
-                batch.commit().await()
+                msgRef.set(payload).await()
                 true
+            }
+            runCatching {
+                withTimeoutOrNull(5_000L) {
+                    db.collection("groups").document(groupId)
+                        .update(updateMap).await()
+                }
+            }.onFailure {
+                runCatching {
+                    val reduced = updateMap.filterKeys {
+                        it in setOf("lastMessage", "lastMessageSenderId",
+                            "lastMessageSenderName", "lastMessageTime",
+                            "updatedAt")
+                    }
+                    db.collection("groups").document(groupId)
+                        .set(reduced, SetOptions.merge()).await()
+                }
             }
             outcome = if (acked == true) SendOutcome.Sent else SendOutcome.Queued
         } finally {
@@ -1287,6 +1303,7 @@ class GroupRepository(
         "senderName" to sender.fullName,
         "senderProfileImage" to sender.profileImage,
         "text" to text,
+        "messageType" to "text",
         "timestamp" to FieldValue.serverTimestamp(),
         "seen" to false,
         "delivered" to false
@@ -2381,14 +2398,18 @@ class GroupRepository(
             val uid = requireUserId()
             val doc = groupDocOrThrow(groupId)
             requireAdmin(doc, uid)
-            db.collection("groups").document(groupId).update(
-                mapOf(
-                    "onlyAdminsMessage" to onlyAdminsMessage,
-                    "onlyAdminsEditInfo" to onlyAdminsEditInfo,
-                    "joinApprovalRequired" to joinApprovalRequired,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val changes = mutableMapOf<String, Any>(
+                "updatedAt" to FieldValue.serverTimestamp())
+            if (doc.getBoolean("onlyAdminsMessage") != onlyAdminsMessage)
+                changes["onlyAdminsMessage"] = onlyAdminsMessage
+            if (doc.getBoolean("onlyAdminsEditInfo") != onlyAdminsEditInfo)
+                changes["onlyAdminsEditInfo"] = onlyAdminsEditInfo
+            if (doc.getBoolean("joinApprovalRequired") != joinApprovalRequired)
+                changes["joinApprovalRequired"] = joinApprovalRequired
+            if (changes.size > 1) {
+                db.collection("groups").document(groupId)
+                    .update(changes).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2576,18 +2597,13 @@ class GroupRepository(
             val doc = groupDocOrThrow(groupId)
             requireAdmin(doc, uid)
             val code = doc.getString("inviteCode").orEmpty()
-            val batch = db.batch()
-            batch.update(
-                db.collection("groups").document(groupId),
-                mapOf(
-                    "inviteCode" to "",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            if (code.isNotBlank()) {
-                batch.delete(db.collection("groupInvites").document(code))
+            db.collection("groups").document(groupId).update(
+                mapOf("inviteCode" to "",
+                    "updatedAt" to FieldValue.serverTimestamp())
+            ).await()
+            if (code.isNotBlank()) runCatching {
+                db.collection("groupInvites").document(code).delete().await()
             }
-            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

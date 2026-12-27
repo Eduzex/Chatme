@@ -1183,8 +1183,8 @@ private fun GroupChatContent(
                                                         }.getOrElse {
                                                             Result.failure(it)
                                                         }
+                                                        pendingVotes = pendingVotes - pollKey
                                                         if (res.isFailure) {
-                                                            pendingVotes = pendingVotes - pollKey
                                                             Toast.makeText(
                                                                 context, "Vote nahi laga",
                                                                 Toast.LENGTH_SHORT
