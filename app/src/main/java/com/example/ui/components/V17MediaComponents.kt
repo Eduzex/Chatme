@@ -87,6 +87,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.example.data.util.ChatMeCloudClient
 import com.example.data.util.GiphyItem
 import com.example.data.util.GiphyNotConfiguredException
 import com.example.data.util.LinkPreview
@@ -99,6 +100,7 @@ import com.example.ui.theme.TealAccent
 import com.example.ui.theme.TealContainer
 import com.example.ui.theme.WarmText
 import com.example.ui.theme.WarmTextVariant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -110,9 +112,30 @@ import java.util.Locale
  *
  * Players are LAZY: no ExoPlayer (and no network fetch) exists until the
  * user taps play, so a chat full of video bubbles stays cheap. Callers pass
- * an already-resolved playable URL (signed vault URL); these components
- * never see or show raw storage API links.
+ * the message's raw fileUrl; on play these components resolve a storage
+ * file to a short-lived signed URL first (the raw Worker /file/{id} URL
+ * needs an Authorization header ExoPlayer does not send, so feeding it
+ * directly 401s — v1.7 bug). Signed URLs are never shown in the UI.
  */
+
+/**
+ * Raw message URL -> playable URL: storage files via
+ * [ChatMeCloudClient.signedUrl], other https URLs as-is, anything else
+ * (blank / non-https / signing failed) null so the caller shows its
+ * retry state instead of handing ExoPlayer a URL that will 401.
+ */
+private suspend fun resolvePlayableUrl(rawUrl: String): String? {
+    if (rawUrl.isBlank()) return null
+    return if (ChatMeCloudClient.isStorageUrl(rawUrl)) {
+        ChatMeCloudClient.fileIdFromUrl(rawUrl)?.let {
+            ChatMeCloudClient.signedUrl(it)
+        }
+    } else if (Uri.parse(rawUrl).scheme?.lowercase(Locale.US) == "https") {
+        rawUrl
+    } else {
+        null
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Inline video player
@@ -139,13 +162,37 @@ fun InlineVideoPlayer(
     var positionMs by remember(videoUrl) { mutableLongStateOf(0L) }
     var durationMs by remember(videoUrl) { mutableLongStateOf(0L) }
     var errorText by remember(videoUrl) { mutableStateOf<String?>(null) }
+    // v1.8: resolve a signed URL on play (raw storage URL 401s in
+    // ExoPlayer). resolveTick re-runs resolution on retry, which also
+    // refreshes an expired signed URL after a playback error.
+    var resolvedUrl by remember(videoUrl) { mutableStateOf<String?>(null) }
+    var resolving by remember(videoUrl) { mutableStateOf(false) }
+    var resolveTick by remember(videoUrl) { mutableIntStateOf(0) }
 
-    val player = remember(videoUrl, started) {
-        if (!started || videoUrl.isBlank()) {
-            null
-        } else {
+    LaunchedEffect(started, videoUrl, resolveTick) {
+        if (!started || videoUrl.isBlank()) return@LaunchedEffect
+        resolving = true
+        try {
+            val resolved = resolvePlayableUrl(videoUrl)
+            if (resolved.isNullOrBlank()) {
+                errorText = "Video play nahi ho raha, dobara try karo"
+            } else {
+                resolvedUrl = resolved
+                errorText = null
+            }
+            resolving = false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            errorText = "Video play nahi ho raha, dobara try karo"
+            resolving = false
+        }
+    }
+
+    val player = remember(resolvedUrl) {
+        resolvedUrl?.let { playable ->
             ExoPlayer.Builder(context.applicationContext).build().apply {
-                setMediaItem(MediaItem.fromUri(videoUrl))
+                setMediaItem(MediaItem.fromUri(playable))
                 prepare()
                 playWhenReady = true
             }
@@ -199,13 +246,15 @@ fun InlineVideoPlayer(
     }
 
     fun togglePlayPause() {
+        if (errorText != null) {
+            // Re-resolve: the signed URL may have expired (10 min TTL).
+            errorText = null
+            resolvedUrl = null
+            resolveTick++
+            return
+        }
         val p = player ?: return
         when {
-            errorText != null -> {
-                errorText = null
-                p.prepare()
-                p.play()
-            }
             p.playbackState == Player.STATE_ENDED -> {
                 p.seekTo(0L)
                 p.play()
@@ -242,6 +291,40 @@ fun InlineVideoPlayer(
                         fontSize = 13.sp
                     )
                 }
+            }
+
+            player == null && started && errorText != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { togglePlayPause() },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = "Retry",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        errorText.orEmpty(),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                }
+            }
+
+            player == null && started -> {
+                // Resolving the signed URL (or player about to exist).
+                CircularProgressIndicator(
+                    color = HoneyPrimary,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(36.dp)
+                )
             }
 
             player == null -> {
@@ -516,13 +599,36 @@ fun AudioFilePlayer(
     var durationMs by remember(audioUrl) { mutableLongStateOf(0L) }
     var errorText by remember(audioUrl) { mutableStateOf<String?>(null) }
     var scrubFraction by remember(audioUrl) { mutableStateOf<Float?>(null) }
+    // v1.8: signed-URL resolution, same as InlineVideoPlayer (raw
+    // storage URL 401s in ExoPlayer).
+    var resolvedUrl by remember(audioUrl) { mutableStateOf<String?>(null) }
+    var resolving by remember(audioUrl) { mutableStateOf(false) }
+    var resolveTick by remember(audioUrl) { mutableIntStateOf(0) }
 
-    val player = remember(audioUrl, started) {
-        if (!started || audioUrl.isBlank()) {
-            null
-        } else {
+    LaunchedEffect(started, audioUrl, resolveTick) {
+        if (!started || audioUrl.isBlank()) return@LaunchedEffect
+        resolving = true
+        try {
+            val resolved = resolvePlayableUrl(audioUrl)
+            if (resolved.isNullOrBlank()) {
+                errorText = "Audio play nahi ho raha"
+            } else {
+                resolvedUrl = resolved
+                errorText = null
+            }
+            resolving = false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            errorText = "Audio play nahi ho raha"
+            resolving = false
+        }
+    }
+
+    val player = remember(resolvedUrl) {
+        resolvedUrl?.let { playable ->
             ExoPlayer.Builder(context.applicationContext).build().apply {
-                setMediaItem(MediaItem.fromUri(audioUrl))
+                setMediaItem(MediaItem.fromUri(playable))
                 prepare()
                 playWhenReady = true
             }
@@ -594,12 +700,15 @@ fun AudioFilePlayer(
                 .clickable(enabled = audioUrl.isNotBlank()) {
                     val p = player
                     when {
-                        p == null -> started = true
+                        resolving -> Unit // signed URL abhi resolve ho raha hai
                         errorText != null -> {
+                            // Re-resolve (expired signed URL / net retry).
                             errorText = null
-                            p.prepare()
-                            p.play()
+                            resolvedUrl = null
+                            started = true
+                            resolveTick++
                         }
+                        p == null -> started = true
                         p.playbackState == Player.STATE_ENDED -> {
                             p.seekTo(0L)
                             p.play()
@@ -658,7 +767,8 @@ fun AudioFilePlayer(
             )
             Text(
                 errorText
-                    ?: "${formatMediaTime(positionMs)} / ${formatMediaTime(durationMs)}",
+                    ?: if (resolving) "Load ho raha hai…"
+                    else "${formatMediaTime(positionMs)} / ${formatMediaTime(durationMs)}",
                 color = if (errorText != null) MaterialTheme.colorScheme.error
                 else WarmTextVariant,
                 fontSize = 11.sp

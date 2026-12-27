@@ -572,7 +572,11 @@ private fun ChatConversationContent(
             val text = com.example.data.util.V17Clients.encodeLocationMessage(
                 loc.first, loc.second, liveLocationUntilMs
             )
-            runCatching { chatRepository.editMessage(chatId, target, text) }
+            runCatching {
+                chatRepository.editMessage(
+                    chatId, target, text, liveLocationUpdate = true
+                )
+            }
         }
         if (liveLocationMessageId == msgId) {
             liveLocationMessageId = null
@@ -1485,7 +1489,8 @@ private fun ChatConversationContent(
                                                                 .encodeLocationMessage(
                                                                     loc.lat, loc.lng,
                                                                     System.currentTimeMillis()
-                                                                )
+                                                                ),
+                                                            liveLocationUpdate = true
                                                         )
                                                     }
                                                 }

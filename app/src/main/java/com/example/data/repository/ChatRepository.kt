@@ -64,6 +64,27 @@ class ChatRepository(
     // Legacy-chat typing membership cache ("uid|chatId" -> verifiedAtMs),
     // so a typing heartbeat does not cost a chat-doc read every time.
     private val typingMemberVerifiedAt = ConcurrentHashMap<String, Long>()
+
+    // v1.8: typing failures were swallowed by the UI runCatching, so a
+    // PERMISSION_DENIED heartbeat was invisible. Log to ErrorLog (via
+    // handleFirestoreError, code only) at most once a minute per code
+    // so the 3s heartbeat cannot flood the 50-entry log.
+    @Volatile private var lastTypingErrorCode: String? = null
+    @Volatile private var lastTypingErrorLogAt: Long = 0L
+
+    private fun logTypingFailure(e: Exception) {
+        val code = (e as? com.google.firebase.firestore
+            .FirebaseFirestoreException)?.code?.name
+            ?: e.javaClass.simpleName
+        val now = System.currentTimeMillis()
+        if (code != lastTypingErrorCode ||
+            now - lastTypingErrorLogAt > 60_000L
+        ) {
+            lastTypingErrorCode = code
+            lastTypingErrorLogAt = now
+            handleFirestoreError(e, OperationType.UPDATE, "chats")
+        }
+    }
     // "uid|chatId" -> (typing, lastSuccessfulWriteMs): heartbeat dedupe.
     private val typingLastWrite =
         ConcurrentHashMap<String, Pair<Boolean, Long>>()
@@ -1446,7 +1467,20 @@ class ChatRepository(
         }
     }
 
-    suspend fun editMessage(chatId: String, message: Message, newText: String): Result<Unit> {
+    /**
+     * Edit own message (15-minute cap for normal edits).
+     * [liveLocationUpdate] is the live-location path only: it bypasses
+     * the age cap (a 1h/8h live share must keep moving past 15 min —
+     * v1.7 froze there) but only when both the existing message and
+     * [newText] are encoded location messages, so it cannot be used
+     * to rewrite an old text message.
+     */
+    suspend fun editMessage(
+        chatId: String,
+        message: Message,
+        newText: String,
+        liveLocationUpdate: Boolean = false
+    ): Result<Unit> {
         return try {
             val uid = requireUserId()
             val messageId = message.messageId.ifBlank { message.id }
@@ -1465,13 +1499,25 @@ class ChatRepository(
                     IllegalStateException("Encrypted message abhi khul nahi raha, edit nahi hoga")
                 )
             }
-            val sentAt = message.timestamp?.toDate()?.time
-            if (sentAt != null &&
-                System.currentTimeMillis() - sentAt > 15 * 60_000L
-            ) {
-                return Result.failure(
-                    IllegalStateException("Message sirf 15 minute ke andar edit hota hai")
-                )
+            if (liveLocationUpdate) {
+                val oldLoc = com.example.data.util.V17Clients
+                    .parseLocationMessage(message.text)
+                val newLoc = com.example.data.util.V17Clients
+                    .parseLocationMessage(newText)
+                if (oldLoc == null || newLoc == null) {
+                    return Result.failure(
+                        IllegalStateException("Live location update nahi ho paya")
+                    )
+                }
+            } else {
+                val sentAt = message.timestamp?.toDate()?.time
+                if (sentAt != null &&
+                    System.currentTimeMillis() - sentAt > 15 * 60_000L
+                ) {
+                    return Result.failure(
+                        IllegalStateException("Message sirf 15 minute ke andar edit hota hai")
+                    )
+                }
             }
             requireChatMember(chatId, uid)
             val payload = mutableMapOf<String, Any>(
@@ -1512,8 +1558,11 @@ class ChatRepository(
                     tx.update(
                         chatRef,
                         mapOf(
-                            "lastMessage" to if (encrypted) "🔒 Message"
-                            else newText.trim().take(120),
+                            "lastMessage" to when {
+                                encrypted -> "🔒 Message"
+                                liveLocationUpdate -> "📍 Live location"
+                                else -> newText.trim().take(120)
+                            },
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )
@@ -2003,6 +2052,7 @@ class ChatRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            logTypingFailure(e)
             Result.failure(e)
         }
     }
@@ -2349,6 +2399,9 @@ class ChatRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // v1.8: status post failures must reach the Settings
+            // error log (code only, no status text/uid).
+            handleFirestoreError(e, OperationType.WRITE, "statuses")
             Result.failure(e)
         }
     }

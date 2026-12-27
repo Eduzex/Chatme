@@ -326,6 +326,17 @@ fun EditProfileScreen(
                                 )
                                 result.isSuccess -> onBack()
                                 else -> {
+                                    // v1.8: failure must reach the
+                                    // Settings error log (code only).
+                                    result.exceptionOrNull()?.let { e ->
+                                        com.example.data.util
+                                            .handleFirestoreError(
+                                                e,
+                                                com.example.data.util
+                                                    .OperationType.UPDATE,
+                                                "users"
+                                            )
+                                    }
                                     snackbarHostState.showSnackbar(
                                         "Profile save nahi hua. Net check karke dobara try karo."
                                     )
