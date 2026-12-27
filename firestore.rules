@@ -315,7 +315,7 @@ service cloud.firestore {
           && optString(request.resource.data, 'email', 320)
           && optString(request.resource.data, 'fcmToken', 4096)
           && optString(request.resource.data, 'backupFileId', 512);
-        allow delete: if signedIn() && uid() == userId;
+        allow list, delete: if false;
       }
     }
 
@@ -640,13 +640,15 @@ service cloud.firestore {
         && request.resource.data.get('seenBy', []) == [uid()];
 
       allow update: if signedIn() && (
-        // Mark seen: seenBy may only gain my own uid.
-        (affected().hasOnly(['seenBy'])
+        // Mark seen: seenBy may only gain my own uid (friends/own only).
+        ((resource.data.get('uid', '') == uid()
+            || exists(/databases/$(database)/documents/friends/$(uid() + '_' + resource.data.get('uid', ''))))
+          && affected().hasOnly(['seenBy'])
           && request.resource.data.get('seenBy', [])
               .hasAll(resource.data.get('seenBy', []))
           && uid() in request.resource.data.get('seenBy', [])
           && request.resource.data.get('seenBy', []).size()
-              <= resource.data.get('seenBy', []).size() + 1)
+              <= resource.data.get('seenBy', []).size() + 1))
         ||
         // Owner edits own status (identity fields immutable).
         (resource.data.get('uid', '') == uid()
@@ -727,7 +729,8 @@ service cloud.firestore {
           'onlyAdminsEditInfo', 'inviteCode', 'joinApprovalRequired',
           'pendingMembers', 'keyVersion', 'keyCreatedBy',
           'keyRotationPending', 'keyRotationClaimBy', 'keyRotationClaimedAt',
-          'createdAt', 'updatedAt', 'typing', 'deleting'
+          'createdAt', 'updatedAt', 'typing', 'deleting', 'removedMembers',
+          'memberJoinedAt'
         ])
         && request.resource.data.get('createdBy', '') == uid()
         && uid() in request.resource.data.get('members', [])
@@ -749,7 +752,15 @@ service cloud.firestore {
         && request.resource.data.get('groupId', '') in ['', groupId]
         && (resource.data.get('createdBy', '') == ''
             || request.resource.data.get('createdBy', '')
-                == resource.data.get('createdBy', ''))
+                == resource.data.get('createdBy', '')
+            // Creator leaving may transfer createdBy to a remaining
+            // admin (or clear it when the group becomes empty).
+            || (resource.data.get('createdBy', '') == uid()
+                && !(uid() in request.resource.data.get('members', []))
+                && (request.resource.data.get('createdBy', '')
+                        in request.resource.data.get('adminIds', [])
+                    || (request.resource.data.get('members', []).size() == 0
+                        && request.resource.data.get('createdBy', '') == ''))))
         // Key version only ever moves forward by one step, in any branch.
         && request.resource.data.get('keyVersion', 0)
             >= resource.data.get('keyVersion', 0)
@@ -777,7 +788,8 @@ service cloud.firestore {
               'lastMessage', 'lastMessageSenderId', 'lastMessageSenderName',
               'lastMessageTime', 'unreadCount', 'createdAt', 'updatedAt',
               'keyVersion', 'keyCreatedBy', 'keyRotationPending',
-              'keyRotationClaimBy', 'keyRotationClaimedAt', 'typing', 'deleting'
+              'keyRotationClaimBy', 'keyRotationClaimedAt', 'typing', 'deleting',
+              'removedMembers', 'memberJoinedAt'
             ])
             && request.resource.data.get('members', []).size() <= 1000)
           ||
@@ -845,14 +857,32 @@ service cloud.firestore {
                     == false))
           ||
           // Member leaves: removes only themselves (duplicate legacy
-          // entries of my uid may all go at once).
+          // entries of my uid may all go at once). adminIds may only
+          // lose me — a leaver cannot promote others — EXCEPT valid
+          // handover: if I am the sole admin and members remain, I may
+          // add exactly one remaining member as successor admin.
           (uid() in resource.data.get('members', [])
             && affected().hasOnly([
               'members', 'memberCount', 'adminIds', 'pendingMembers',
               'unreadCount', 'updatedAt', 'keyVersion',
               'keyRotationPending', 'keyRotationClaimBy',
-              'keyRotationClaimedAt'
+              'keyRotationClaimedAt', 'createdBy', 'typing',
+              'memberJoinedAt', 'removedMembers'
             ])
+            && (
+              request.resource.data.get('adminIds', [])
+                  .removeAll(resource.data.get('adminIds', []))
+                  .size() == 0
+              ||
+              (resource.data.get('adminIds', []).removeAll([uid()]).size() == 0
+                && uid() in resource.data.get('adminIds', [])
+                && request.resource.data.get('adminIds', [])
+                    .removeAll(resource.data.get('adminIds', []))
+                    .size() == 1
+                && request.resource.data.get('adminIds', [])
+                    .removeAll(resource.data.get('adminIds', []))[0]
+                    in request.resource.data.get('members', []))
+            )
             && !(uid() in request.resource.data.get('members', []))
             && resource.data.get('members', [])
                 .removeAll(request.resource.data.get('members', []))
@@ -877,7 +907,8 @@ service cloud.firestore {
           (resource.data.get('joinApprovalRequired', false) != true
             && !(uid() in resource.data.get('members', []))
             && affected().hasOnly([
-              'members', 'memberCount', 'pendingMembers', 'updatedAt'
+              'members', 'memberCount', 'pendingMembers', 'updatedAt',
+              'memberJoinedAt'
             ])
             && request.resource.data.get('members', [])
                 .hasAll(resource.data.get('members', []))

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -138,6 +140,9 @@ private fun GroupInfoContent(
     var selectedFriendsToAdd by remember { mutableStateOf<List<Friend>>(emptyList()) }
 
     var showLeaveDialog by remember { mutableStateOf(false) }
+    // Successor chosen when I am the last admin leaving; null = let
+    // the repository promote the longest-standing member.
+    var leaveSuccessorUid by remember { mutableStateOf<String?>(null) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<User?>(null) }
 
@@ -692,6 +697,15 @@ private fun GroupInfoContent(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
+                                            if (group?.removedMembers
+                                                    ?.containsKey(friend.friendUid) == true
+                                            ) {
+                                                Text(
+                                                    text = "Pehle remove kiya gaya tha \u2014 add karne se wapas aa jayega",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                            }
                                         }
                                         Checkbox(
                                             checked = isSelected,
@@ -753,7 +767,7 @@ private fun GroupInfoContent(
                 AlertDialog(
                     onDismissRequest = { memberToRemove = null },
                     title = { Text("Remove Member") },
-                    text = { Text("Are you sure you want to remove ${targetMember.fullName} from the group?") },
+                    text = { Text("Are you sure you want to remove ${targetMember.fullName} from the group? Invite code se wapas join nahi kar payega \u2014 admin ko dobara add karna hoga.") },
                     confirmButton = {
                         Button(
                             onClick = {
@@ -791,21 +805,106 @@ private fun GroupInfoContent(
                 )
             }
 
-            // Leave Group Dialog
+            // Leave Group Dialog. If I am the last admin and members
+            // remain, I pick the successor admin here (default: the
+            // longest-standing member, same rule as the repository);
+            // the promotion happens in the leave transaction itself.
             if (showLeaveDialog) {
+                // Admins who are still members; legacy groups with no
+                // adminIds fall back to the creator (repository rule).
+                val rawAdminIds = group?.adminIds
+                    ?.filter { it.isNotBlank() }?.distinct() ?: emptyList()
+                val memberUidSet = group?.members?.toSet() ?: emptySet()
+                val effectiveAdmins = rawAdminIds.filter { it in memberUidSet }
+                    .ifEmpty {
+                        if (rawAdminIds.isEmpty()) {
+                            listOfNotNull(
+                                group?.createdBy?.takeIf { it in memberUidSet }
+                            )
+                        } else emptyList()
+                    }
+                val successorCandidates = membersList
+                    .distinctBy { it.uid }
+                    .filter { it.uid != currentUser.uid }
+                // Handover happens iff no admin remains after I leave.
+                val isLastAdminLeaving = successorCandidates.isNotEmpty() &&
+                    effectiveAdmins.none { it != currentUser.uid } &&
+                    (isAdmin || effectiveAdmins.isEmpty())
+                val memberOrder = group?.members?.distinct() ?: emptyList()
+                val defaultSuccessorUid = successorCandidates
+                    .minWithOrNull(
+                        compareBy<User> { group?.memberJoinedAt?.get(it.uid) ?: 0L }
+                            .thenBy { memberOrder.indexOf(it.uid) }
+                    )?.uid
+                val chosenSuccessorUid = leaveSuccessorUid
+                    ?.takeIf { uid -> successorCandidates.any { it.uid == uid } }
+                    ?: defaultSuccessorUid
                 AlertDialog(
                     onDismissRequest = { showLeaveDialog = false },
                     title = { Text("Leave Group") },
-                    text = { Text("Are you sure you want to leave this group?") },
+                    text = {
+                        if (!isLastAdminLeaving) {
+                            Text("Are you sure you want to leave this group?")
+                        } else {
+                            Column {
+                                Text(
+                                    "Tum group ke last admin ho. Jaane se pehle " +
+                                        "naya admin chuno:"
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .heightIn(max = 280.dp)
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    successorCandidates.forEach { candidate ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    leaveSuccessorUid = candidate.uid
+                                                }
+                                                .padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            RadioButton(
+                                                selected = candidate.uid == chosenSuccessorUid,
+                                                onClick = {
+                                                    leaveSuccessorUid = candidate.uid
+                                                }
+                                            )
+                                            UserAvatar(
+                                                imageUrl = candidate.profileImage,
+                                                name = candidate.fullName,
+                                                size = 36.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text(
+                                                text = candidate.fullName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     confirmButton = {
                         Button(
                             onClick = {
                                 if (!isProcessing) {
                                     isProcessing = true
+                                    val successorUid = if (isLastAdminLeaving) {
+                                        chosenSuccessorUid
+                                    } else null
                                     scope.launch {
                                         try {
                                             val res = runCatching {
-                                                groupRepository.leaveGroup(groupId)
+                                                groupRepository.leaveGroup(
+                                                    groupId, successorUid
+                                                )
                                             }.getOrNull()
                                             if (res?.isSuccess == true) {
                                                 showLeaveDialog = false
