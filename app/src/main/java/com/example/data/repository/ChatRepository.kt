@@ -408,17 +408,15 @@ class ChatRepository(
                 }
                 return SendOutcome.AlreadyAccepted
             }
-            val batch = db.batch()
-            // Android Firestore has no create() (that is the server
-            // SDK); set() in the batch keeps the offline queue. The
-            // existence pre-check above (server + cache) is what stops
-            // a retry overwriting edited/deleted state or re-running
-            // the summary/unread update; rules deny foreign overwrites.
-            batch.set(msgRef, payload)
-            batch.update(db.collection("chats").document(chatId), updatePayload)
+            // Core message FIRST, alone. The old atomic batch meant a
+            // rules denial on the chat-summary half (unreadCount
+            // increment for the partner, typing/unreadClearedAt fields)
+            // killed the message itself — video evidence 1.6: every
+            // send failed while reads worked. Summary is now
+            // best-effort after the message is accepted/queued.
             val acked = try {
                 withTimeoutOrNull(15_000L) {
-                    batch.commit().await()
+                    msgRef.set(payload).await()
                     true
                 }
             } catch (e: CancellationException) {
@@ -442,6 +440,23 @@ class ChatRepository(
                     return SendOutcome.AlreadyAccepted
                 }
                 throw e
+            }
+            // Best-effort summary: full payload, then reduced legacy
+            // payload on denial. Never fails the send.
+            runCatching {
+                withTimeoutOrNull(5_000L) {
+                    db.collection("chats").document(chatId)
+                        .update(updatePayload).await()
+                }
+            }.onFailure {
+                runCatching {
+                    val reduced = updatePayload.filterKeys {
+                        it in setOf("lastMessage", "lastMessageSenderId",
+                            "lastMessageTime", "updatedAt")
+                    }
+                    db.collection("chats").document(chatId)
+                        .set(reduced, SetOptions.merge()).await()
+                }
             }
             return if (acked == true) SendOutcome.Sent else SendOutcome.Queued
         } finally {
@@ -1517,11 +1532,13 @@ class ChatRepository(
             val chatRef = db.collection("chats").document(chatId)
             // Transactions cannot read queries (see editMessage):
             // latest-check + updatedAt guard instead.
-            val chatBefore = chatRef.get().await()
-            val previewStamp = chatBefore.getTimestamp("updatedAt")
-            val isLatestMessage = chatRef.collection("messages")
-                .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
-                .get().await().documents.firstOrNull()?.id == messageId
+            val chatBefore = runCatching { chatRef.get().await() }.getOrNull()
+            val previewStamp = chatBefore?.getTimestamp("updatedAt")
+            val isLatestMessage = runCatching {
+                chatRef.collection("messages")
+                    .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                    .get().await().documents.firstOrNull()?.id == messageId
+            }.getOrDefault(false)
             val partnerUid = chatId.split("_")
                 .firstOrNull { it != uid && it.isNotBlank() }
             // Bug 5: seen=false does NOT prove the message still counts
@@ -1536,13 +1553,13 @@ class ChatRepository(
             // clears on the partner's next chat open).
             @Suppress("UNCHECKED_CAST")
             val clearedBefore = partnerUid?.let { puid ->
-                (chatBefore.get("unreadClearedAt")
+                (chatBefore?.get("unreadClearedAt")
                     as? Map<String, com.google.firebase.Timestamp>)?.get(puid)
             }
             var legacyDecrementAllowed = false
             if (partnerUid != null && clearedBefore == null) {
                 @Suppress("UNCHECKED_CAST")
-                val unreadBefore = ((chatBefore.get("unreadCount")
+                val unreadBefore = ((chatBefore?.get("unreadCount")
                     as? Map<String, Long>)?.get(partnerUid)) ?: 0L
                 if (unreadBefore > 0L) {
                     legacyDecrementAllowed = try {
@@ -1559,6 +1576,7 @@ class ChatRepository(
                     } catch (e: Exception) { false }
                 }
             }
+            try {
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid) {
@@ -1618,6 +1636,15 @@ class ChatRepository(
                 if (chatUpdates.isNotEmpty()) tx.update(chatRef, chatUpdates)
                 null
             }.await()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                // Minimal legacy-shape delete fallback.
+                handleFirestoreError(e, OperationType.WRITE, "chats")
+                msgRef.update(mapOf(
+                    "deleted" to true, "text" to "Deleted message",
+                    "encText" to "", "encIv" to "", "encrypted" to false
+                )).await()
+            }
             // Scrub reply quotes of the deleted text elsewhere (best
             // effort). Vault object deletion needs a worker delete API
             // that does not exist yet — fileId is cleared above.
@@ -2289,7 +2316,21 @@ class ChatRepository(
                 ) {
                     return Result.success(SendOutcome.AlreadyAccepted)
                 }
-                throw e
+                // Legacy-rules fallback: retry minimal original shape
+                // (no clientMessageId) before giving up.
+                handleFirestoreError(e, OperationType.WRITE, "statuses")
+                statusRef.set(mapOf(
+                    "statusId" to statusId, "uid" to uid,
+                    "userName" to user.fullName,
+                    "userAvatar" to user.profileImage,
+                    "text" to text.trim().take(500),
+                    "imageUrl" to imageUrl, "bgColor" to bgColor,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "expiresAt" to com.google.firebase.Timestamp(
+                        java.util.Date(System.currentTimeMillis() + 86400000L)),
+                    "seenBy" to listOf(uid)
+                )).await()
+                true
             }
             Result.success(
                 if (acked == true) SendOutcome.Sent else SendOutcome.Queued

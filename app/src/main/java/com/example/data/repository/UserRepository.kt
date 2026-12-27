@@ -398,6 +398,7 @@ class UserRepository(
             // public doc in the same transaction.
             val userRef = db.collection("users").document(uid)
             val newHandleRef = db.collection("usernames").document(cleanHandle)
+            try {
             db.runTransaction { tx ->
                 val handleDoc = tx.get(newHandleRef)
                 if (handleDoc.exists() && handleDoc.getString("uid") != uid) {
@@ -417,15 +418,13 @@ class UserRepository(
                         tx.delete(oldRef)
                     }
                 }
-                tx.set(
-                    newHandleRef,
-                    mapOf(
-                        "userId" to cleanHandle,
-                        "uid" to uid,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    ),
-                    SetOptions.merge()
+                val handlePayload = mutableMapOf<String, Any>(
+                    "userId" to cleanHandle, "uid" to uid
                 )
+                if (!handleDoc.exists()) {
+                    handlePayload["createdAt"] = FieldValue.serverTimestamp()
+                }
+                tx.set(newHandleRef, handlePayload, SetOptions.merge())
                 val payload = mutableMapOf<String, Any>(
                     "uid" to uid,
                     "fullName" to fullName.trim().take(50),
@@ -449,6 +448,23 @@ class UserRepository(
                 tx.set(userRef, payload, SetOptions.merge())
                 null
             }.await()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                // usernames collection may be denied by deployed rules;
+                // core profile must still save (photo/name/bio).
+                handleFirestoreError(e, OperationType.WRITE, "usernames")
+                val core = mutableMapOf<String, Any>(
+                    "uid" to uid,
+                    "fullName" to fullName.trim().take(50),
+                    "userId" to cleanHandle,
+                    "bio" to bio.trim().take(300),
+                    "profileImage" to profileImage,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                    "isOnline" to !hideLastSeen
+                )
+                if (!publicKey.isNullOrBlank()) core["publicKey"] = publicKey
+                userRef.set(core, SetOptions.merge()).await()
+            }
 
             // Private-data migration best-effort AFTER profile save, so
             // undeployed/strict rules on private/data can never block
@@ -727,12 +743,26 @@ class UserRepository(
         if (uid.isBlank() || otherUid.isBlank() || uid == otherUid) {
             return BlockState.NONE
         }
-        val myDoc = db.collection("users").document(uid).get().await()
-        val otherDoc = db.collection("users").document(otherUid).get().await()
+        val myDoc = withTimeoutOrNull(5_000L) {
+            db.collection("users").document(uid).get().await()
+        } ?: db.collection("users").document(uid)
+            .get(com.google.firebase.firestore.Source.CACHE).await()
+        // Partner doc may be unreadable under deployed rules; that
+        // must not block every send (1.6 video). My own block list
+        // still enforces; their block is enforced by rules/server.
+        val otherDoc = try {
+            withTimeoutOrNull(5_000L) {
+                db.collection("users").document(otherUid).get().await()
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users")
+            null
+        }
         @Suppress("UNCHECKED_CAST")
         val mine = (myDoc.get("blockedUserIds") as? List<String>) ?: emptyList()
         @Suppress("UNCHECKED_CAST")
-        val theirs = (otherDoc.get("blockedUserIds") as? List<String>) ?: emptyList()
+        val theirs = (otherDoc?.get("blockedUserIds") as? List<String>) ?: emptyList()
         val iBlocked = otherUid in mine
         val theyBlocked = uid in theirs
         return when {
