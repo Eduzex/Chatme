@@ -333,6 +333,7 @@ service cloud.firestore {
         // pending request (batch with friends sync; must not poison it).
         (resource.data.get('senderId', '') == uid()
           && resource.data.get('status', '') == 'pending'
+          && request.resource.data.get('status', '') == 'pending'
           && affected().hasOnly(['senderName', 'senderProfileImage'])
           && optStringAffected('senderName', 200)
           && optStringAffected('senderProfileImage', 8192))
@@ -340,6 +341,7 @@ service cloud.firestore {
         // Profile sync: receiver refreshes own denormalised fields.
         (resource.data.get('receiverId', '') == uid()
           && resource.data.get('status', '') == 'pending'
+          && request.resource.data.get('status', '') == 'pending'
           && affected().hasOnly(['receiverName', 'receiverProfileImage'])
           && optStringAffected('receiverName', 200)
           && optStringAffected('receiverProfileImage', 8192))
