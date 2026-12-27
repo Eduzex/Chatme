@@ -381,34 +381,6 @@ private fun ChatConversationContent(
         }
     }
 
-    fun startRecording() {
-        if (isRecording || isSending || chatBlocked) return
-        try {
-            voiceRecorder.cancel() // clear any leaked previous recorder
-            voiceFinalized = false
-            // Recorder owns the 5-min cap: its auto-stop hands the
-            // finished file here to send, instead of the UI timer racing
-            // it and discarding a 5-minute recording.
-            voiceRecorder.onAutoStop = { result -> finalizeVoice(result) }
-            voiceRecorder.start(context)
-            recordSeconds = 0
-            isRecording = true
-        } catch (e: Exception) {
-            voiceFinalized = true
-            voiceRecorder.onAutoStop = null
-            Toast.makeText(context, "Recording start nahi hui", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startRecording()
-        else Toast.makeText(
-            context, "Voice note ke liye mic permission chahiye", Toast.LENGTH_LONG
-        ).show()
-    }
-
     fun uploadVoice(voiceFile: java.io.File, seconds: Long) {
         if (isSending) {
             // Never lose the recording just because another send is busy.
@@ -498,6 +470,34 @@ private fun ChatConversationContent(
     fun stopAndSendVoice() {
         if (!isRecording || voiceFinalized) return
         finalizeVoice(voiceRecorder.stop())
+    }
+
+    fun startRecording() {
+        if (isRecording || isSending || chatBlocked) return
+        try {
+            voiceRecorder.cancel() // clear any leaked previous recorder
+            voiceFinalized = false
+            // Recorder owns the 5-min cap: its auto-stop hands the
+            // finished file here to send, instead of the UI timer racing
+            // it and discarding a 5-minute recording.
+            voiceRecorder.onAutoStop = { result -> finalizeVoice(result) }
+            voiceRecorder.start(context)
+            recordSeconds = 0
+            isRecording = true
+        } catch (e: Exception) {
+            voiceFinalized = true
+            voiceRecorder.onAutoStop = null
+            Toast.makeText(context, "Recording start nahi hui", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startRecording()
+        else Toast.makeText(
+            context, "Voice note ke liye mic permission chahiye", Toast.LENGTH_LONG
+        ).show()
     }
 
     // Display timer only. The recorder's own 5-min auto-stop (wired in

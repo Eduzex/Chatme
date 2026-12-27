@@ -93,6 +93,44 @@ class GroupRepository(
     private fun isAdmin(doc: DocumentSnapshot, uid: String): Boolean =
         uid in adminsOf(doc)
 
+    /**
+     * Raw removedMembers map (uid -> {removedAt, removedBy}), copied
+     * verbatim so entries written by other versions survive a rewrite.
+     * Empty for old groups without the field.
+     */
+    private fun removedMembersOf(doc: DocumentSnapshot): Map<String, Any> {
+        val raw = doc.get("removedMembers") as? Map<*, *> ?: return emptyMap()
+        return raw.entries.mapNotNull { (k, v) ->
+            val key = k?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            if (v == null) null else key to v
+        }.toMap()
+    }
+
+    /** uid -> epoch millis they (last) joined; empty on old groups. */
+    private fun memberJoinedAtOf(doc: DocumentSnapshot): Map<String, Long> {
+        val raw = doc.get("memberJoinedAt") as? Map<*, *> ?: return emptyMap()
+        return raw.entries.mapNotNull { (k, v) ->
+            val key = k?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val at = (v as? Number)?.toLong() ?: return@mapNotNull null
+            key to at
+        }.toMap()
+    }
+
+    /**
+     * Longest-standing member: earliest memberJoinedAt wins; members
+     * with no recorded join (pre-existing in an old group) count as
+     * older than any recorded join, ties broken by members-list order
+     * (which is append/join order, creator first in new groups).
+     */
+    private fun longestStandingMember(
+        members: List<String>,
+        joinedAt: Map<String, Long>
+    ): String? = members.withIndex()
+        .minWithOrNull(
+            compareBy<IndexedValue<String>> { joinedAt[it.value] ?: 0L }
+                .thenBy { it.index }
+        )?.value
+
     private suspend fun groupDocOrThrow(groupId: String): DocumentSnapshot {
         val doc = db.collection("groups").document(groupId).get().await()
         if (!doc.exists()) throw IllegalStateException("Group nahi mila")
@@ -547,7 +585,9 @@ class GroupRepository(
             if (groupName.isBlank()) {
                 return Result.failure(IllegalArgumentException("Group ka naam rakho"))
             }
-            val allMemberUids = (members.map { it.uid } + uid)
+            // Creator first: members order is the join-order tie-break
+            // for longest-standing successor picks.
+            val allMemberUids = (listOf(uid) + members.map { it.uid })
                 .filter { it.isNotBlank() }.distinct()
             if (allMemberUids.size > 256) {
                 return Result.failure(IllegalArgumentException("Group me zyada se zyada 256 log"))
@@ -562,6 +602,10 @@ class GroupRepository(
                 "adminIds" to listOf(uid),
                 "members" to allMemberUids,
                 "memberCount" to allMemberUids.size.toLong(),
+                "removedMembers" to emptyMap<String, Any>(),
+                "memberJoinedAt" to allMemberUids.associateWith {
+                    System.currentTimeMillis()
+                },
                 "keyVersion" to 0L,
                 "lastMessage" to "Group created by ${creator.fullName}",
                 "lastMessageSenderId" to uid,
@@ -1245,15 +1289,29 @@ class GroupRepository(
                 @Suppress("UNCHECKED_CAST")
                 val pending = ((snap.get("pendingMembers") as? List<String>)
                     ?: emptyList()).filter { it !in toAdd }
-                tx.update(
-                    ref,
-                    mapOf(
-                        "members" to updated,
-                        "memberCount" to updated.size.toLong(),
-                        "pendingMembers" to pending,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+                val updates = mutableMapOf<String, Any>(
+                    "members" to updated,
+                    "memberCount" to updated.size.toLong(),
+                    "pendingMembers" to pending,
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
+                // Admin adding someone back clears their removed
+                // record: that is the only way a removed member
+                // returns. Only touch the field when it changes.
+                val removed = removedMembersOf(snap)
+                if (removed.keys.any { it in toAdd }) {
+                    updates["removedMembers"] =
+                        removed.filterKeys { it !in toAdd }
+                }
+                // Stamp join time for genuinely new members only, so
+                // re-adding an existing member never resets standing.
+                val newlyJoined = toAdd.filter { it !in members }
+                if (newlyJoined.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    updates["memberJoinedAt"] = memberJoinedAtOf(snap) +
+                        newlyJoined.associateWith { now }
+                }
+                tx.update(ref, updates)
                 null
             }.await()
             // Re-wrap the group E2EE key for new members if I have it.
@@ -1276,7 +1334,24 @@ class GroupRepository(
         }
     }
 
-    suspend fun removeMemberFromGroup(groupId: String, memberUid: String): Result<Unit> {
+    /**
+     * Remove [memberUid] (admin only) or leave (memberUid == me).
+     *
+     * Admin removal records removedMembers[memberUid] so they cannot
+     * rejoin by invite code until an admin adds them back; a voluntary
+     * leave records nothing. adminIds only ever loses the departing
+     * member (plus stale non-member entries): nobody is promoted
+     * except when the last admin departs and members remain, in which
+     * case exactly one successor is promoted in the same transaction —
+     * [successorUid] if the departing admin chose one who is still a
+     * member, else the longest-standing remaining member. A
+     * successorUid supplied when other admins remain is ignored.
+     */
+    suspend fun removeMemberFromGroup(
+        groupId: String,
+        memberUid: String,
+        successorUid: String? = null
+    ): Result<Unit> {
         return try {
             val uid = requireUserId()
             if (groupId.isBlank() || memberUid.isBlank()) {
@@ -1305,6 +1380,12 @@ class GroupRepository(
             // When an admin removes someone, the remover claims the
             // rotation here — nobody else can mint a rival key at this
             // version. Authority is rechecked on the server copy.
+            // Transactions cannot read queries: whether a legacy
+            // (unversioned) key wrap exists is checked up front. If
+            // keyVersion moves off 0 before the transaction, the
+            // transaction's own version check makes this unused.
+            val hasLegacyWraps = (doc.getLong("keyVersion") ?: 0L) == 0L &&
+                !ref.collection("keys").limit(1).get().await().isEmpty
             var remaining: List<String> = emptyList()
             var newVersion = 0L
             var iAmRotator = false
@@ -1328,22 +1409,27 @@ class GroupRepository(
                 }
                 val members = membersNow.filter { it != memberUid }
                 remaining = members
-                var admins = adminsOf(snap).filter { it in members }
+                // Only the departing member leaves adminIds (stale
+                // non-member entries are dropped too, so a re-added
+                // ex-admin never silently regains admin). The single
+                // allowed addition is the last-admin handover below.
+                var admins = adminsOf(snap)
+                    .filter { it != memberUid && it in members }
                 if (members.isNotEmpty() && admins.isEmpty()) {
-                    admins = listOf(members.first())
+                    val successor = successorUid
+                        ?.takeIf { it.isNotBlank() && it in members }
+                        ?: longestStandingMember(members, memberJoinedAtOf(snap))
+                    admins = listOfNotNull(successor)
                 }
                 @Suppress("UNCHECKED_CAST")
                 val pending = ((snap.get("pendingMembers") as? List<String>)
                     ?: emptyList()).filter { it != memberUid }
                 val currentVersion = snap.getLong("keyVersion") ?: 0L
                 // Legacy unversioned key counts as generation 1.
-                val legacyWraps = if (currentVersion == 0L) {
-                    tx.get(ref.collection("keys").limit(1))
-                } else null
                 newVersion = when {
                     members.isEmpty() -> 0L
                     currentVersion > 0L -> currentVersion + 1
-                    legacyWraps != null && !legacyWraps.isEmpty -> 2L
+                    hasLegacyWraps -> 2L
                     else -> 0L
                 }
                 iAmRotator = newVersion > 0L && !isSelf
@@ -1360,6 +1446,25 @@ class GroupRepository(
                     // Transfer creator so the leaver cannot regain admin.
                     updates["createdBy"] =
                         admins.firstOrNull() ?: members.firstOrNull() ?: ""
+                }
+                // Removed-by-admin record blocks invite rejoin until an
+                // admin adds them back. A voluntary leave records
+                // nothing, and clears any stale record of my own (I am
+                // a member right now, so it cannot be a live ban).
+                // Field only written when it actually changes, so old
+                // groups without it stay untouched on plain leaves.
+                val removed = removedMembersOf(snap)
+                if (!isSelf) {
+                    updates["removedMembers"] = removed + (memberUid to mapOf(
+                        "removedAt" to System.currentTimeMillis(),
+                        "removedBy" to uid
+                    ))
+                } else if (memberUid in removed) {
+                    updates["removedMembers"] = removed - memberUid
+                }
+                val joinedAt = memberJoinedAtOf(snap)
+                if (memberUid in joinedAt) {
+                    updates["memberJoinedAt"] = joinedAt - memberUid
                 }
                 if (newVersion > 0L) {
                     updates["keyVersion"] = newVersion
@@ -1422,13 +1527,22 @@ class GroupRepository(
         }
     }
 
-    suspend fun leaveGroup(groupId: String): Result<Unit> {
+    /**
+     * Leave the group. If I am the last admin and members remain,
+     * [successorUid] (chosen in the UI) is promoted in the same
+     * transaction; without a valid choice the longest-standing
+     * remaining member is promoted. Otherwise adminIds only loses me.
+     */
+    suspend fun leaveGroup(
+        groupId: String,
+        successorUid: String? = null
+    ): Result<Unit> {
         val uid = try {
             requireUserId()
         } catch (e: Exception) {
             return Result.failure(e)
         }
-        return removeMemberFromGroup(groupId, uid)
+        return removeMemberFromGroup(groupId, uid, successorUid)
     }
 
     private suspend fun deleteGroupInternal(groupId: String, inviteCode: String) {
@@ -1597,8 +1711,12 @@ class GroupRepository(
             val msgRef = db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
             val groupRef = db.collection("groups").document(groupId)
-            val latestQuery = groupRef.collection("messages")
+            // Transactions cannot read queries: latest-check just
+            // before, preview write guarded by updatedAt inside.
+            val previewStamp = groupRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = groupRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid ||
@@ -1607,9 +1725,11 @@ class GroupRepository(
                 ) {
                     throw IllegalStateException("Message edit nahi ho sakta")
                 }
-                val latest = tx.get(latestQuery)
+                val groupNow = tx.get(groupRef)
                 tx.update(msgRef, payload)
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    groupNow.getTimestamp("updatedAt") == previewStamp
+                ) {
                     tx.update(
                         groupRef,
                         mapOf(
@@ -1645,14 +1765,18 @@ class GroupRepository(
             val msgRef = db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
             val groupRef = db.collection("groups").document(groupId)
-            val latestQuery = groupRef.collection("messages")
+            // Transactions cannot read queries: latest-check just
+            // before, preview write guarded by updatedAt inside.
+            val previewStamp = groupRef.get().await().getTimestamp("updatedAt")
+            val isLatestMessage = groupRef.collection("messages")
                 .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+                .get().await().documents.firstOrNull()?.id == messageId
             db.runTransaction { tx ->
                 val doc = tx.get(msgRef)
                 if (!doc.exists() || doc.getString("senderId") != uid) {
                     throw IllegalStateException("Message delete nahi ho sakta")
                 }
-                val latest = tx.get(latestQuery)
+                val groupNow = tx.get(groupRef)
                 tx.update(
                     msgRef,
                     mapOf(
@@ -1667,7 +1791,9 @@ class GroupRepository(
                         "reactions" to emptyMap<String, String>()
                     )
                 )
-                if (latest.documents.firstOrNull()?.id == messageId) {
+                if (isLatestMessage &&
+                    groupNow.getTimestamp("updatedAt") == previewStamp
+                ) {
                     tx.update(
                         groupRef,
                         mapOf(
@@ -2089,6 +2215,17 @@ class GroupRepository(
                     outcome = "joined"
                     return@runTransaction null
                 }
+                // Removed by an admin: invite code (the app's only
+                // join path) does not bring them back, with approval
+                // on or off — only an admin adding them does. Checked
+                // on the transaction copy so a removal racing this
+                // join still wins.
+                if (uid in removedMembersOf(snap)) {
+                    throw IllegalStateException(
+                        "Tumhe is group se remove kiya gaya tha. " +
+                            "Admin dobara add kare tabhi join hoga."
+                    )
+                }
                 if (snap.getBoolean("joinApprovalRequired") == true) {
                     @Suppress("UNCHECKED_CAST")
                     val pending = ((snap.get("pendingMembers") as? List<String>)
@@ -2117,6 +2254,8 @@ class GroupRepository(
                             "members" to updated,
                             "memberCount" to updated.size.toLong(),
                             "pendingMembers" to pending,
+                            "memberJoinedAt" to memberJoinedAtOf(snap) +
+                                (uid to System.currentTimeMillis()),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )
@@ -2169,15 +2308,24 @@ class GroupRepository(
                     if (updated.size > 256) {
                         throw IllegalStateException("Group full hai")
                     }
-                    tx.update(
-                        ref,
-                        mapOf(
-                            "pendingMembers" to pending.filter { it != memberUid },
-                            "members" to updated,
-                            "memberCount" to updated.size.toLong(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                    val updates = mutableMapOf<String, Any>(
+                        "pendingMembers" to pending.filter { it != memberUid },
+                        "members" to updated,
+                        "memberCount" to updated.size.toLong(),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
+                    // Approving is an admin adding them back: clear any
+                    // removed record (e.g. pending entry predating the
+                    // removal) and stamp the join.
+                    val removed = removedMembersOf(snap)
+                    if (memberUid in removed) {
+                        updates["removedMembers"] = removed - memberUid
+                    }
+                    if (memberUid !in members) {
+                        updates["memberJoinedAt"] = memberJoinedAtOf(snap) +
+                            (memberUid to System.currentTimeMillis())
+                    }
+                    tx.update(ref, updates)
                 } else {
                     tx.update(
                         ref,
