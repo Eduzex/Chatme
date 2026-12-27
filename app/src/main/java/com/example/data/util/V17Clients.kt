@@ -465,6 +465,11 @@ object V17Clients {
             suspendCancellableCoroutine<Location?> { cont ->
                 val listener = object : LocationListener {
                     override fun onLocationChanged(location: Location) {
+                        // v1.8: unregister on success too — previously
+                        // only cancellation removed updates, so GPS
+                        // kept running after every fix.
+                        try { manager.removeUpdates(this) }
+                        catch (_: Exception) {}
                         if (cont.isActive) cont.resume(location)
                     }
 

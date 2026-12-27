@@ -60,6 +60,25 @@ class GroupRepository(
     private val keyShareAttemptAt = ConcurrentHashMap<String, Long>()
     private val sendsInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    // v1.8: group typing failures logged (code only, deduped like
+    // direct chat) instead of being swallowed by the UI.
+    @Volatile private var lastTypingErrorCode: String? = null
+    @Volatile private var lastTypingErrorLogAt: Long = 0L
+
+    private fun logTypingFailure(e: Exception) {
+        val code = (e as? com.google.firebase.firestore
+            .FirebaseFirestoreException)?.code?.name
+            ?: e.javaClass.simpleName
+        val now = System.currentTimeMillis()
+        if (code != lastTypingErrorCode ||
+            now - lastTypingErrorLogAt > 60_000L
+        ) {
+            lastTypingErrorCode = code
+            lastTypingErrorLogAt = now
+            handleFirestoreError(e, OperationType.UPDATE, "groups")
+        }
+    }
+
     private fun cacheKey(groupId: String): String =
         "${auth.currentUser?.uid.orEmpty()}|$groupId"
 
@@ -894,13 +913,15 @@ class GroupRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            logTypingFailure(e)
             Result.failure(e)
         }
     }
 
     /**
-     * Shared send path: membership + onlyAdminsMessage enforcement, atomic
-     * message+group-summary batch, generic push body.
+     * Shared send path: membership + onlyAdminsMessage enforcement,
+     * message-first commit with best-effort group summary (v1.8,
+     * mirroring the direct-chat 1.6 fix), generic push body.
      */
     private suspend fun commitGroupMessage(
         sender: User,
@@ -947,7 +968,7 @@ class GroupRepository(
             updateMap["unreadCount.$targetUid"] = FieldValue.increment(1)
         }
         // Idempotent commit, same contract as direct chat: client id
-        // is the doc id, retry writes nothing again, batch queues
+        // is the doc id, retry writes nothing again, the write queues
         // offline and a slow ack is honestly Queued, not Sent.
         val flightKey = "$groupId/$messageId"
         if (!sendsInFlight.add(flightKey)) {
@@ -978,12 +999,59 @@ class GroupRepository(
                 }
                 return Result.success(SendOutcome.AlreadyAccepted)
             }
-            val batch = db.batch()
-            batch.set(msgRef, payload)
-            batch.update(db.collection("groups").document(groupId), updateMap)
-            val acked = withTimeoutOrNull(15_000L) {
-                batch.commit().await()
-                true
+            // Core message FIRST, alone (v1.8): the old atomic batch
+            // meant a rules denial on the group-summary half
+            // (unreadCount increments for every member) killed the
+            // message/poll itself. Summary is best-effort afterwards,
+            // exactly like direct chat since 1.6.
+            val acked = try {
+                withTimeoutOrNull(15_000L) {
+                    msgRef.set(payload).await()
+                    true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Commit rejected: if our message doc is in fact there
+                // (create lost the race to an earlier accepted send),
+                // this retry is AlreadyAccepted, not a failure.
+                val nowExisting = try {
+                    withTimeoutOrNull(5_000L) { msgRef.get().await() }
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null } ?: try {
+                    msgRef.get(
+                        com.google.firebase.firestore.Source.CACHE
+                    ).await()
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null }
+                if (nowExisting != null && nowExisting.exists() &&
+                    nowExisting.getString("senderId") == uid
+                ) {
+                    return Result.success(SendOutcome.AlreadyAccepted)
+                }
+                throw e
+            }
+            // Best-effort summary: full payload, then reduced payload
+            // (no unreadCount increments) on denial. Never fails send.
+            runCatching {
+                withTimeoutOrNull(5_000L) {
+                    db.collection("groups").document(groupId)
+                        .update(updateMap).await()
+                }
+            }.onFailure {
+                runCatching {
+                    val reduced = updateMap.filterKeys {
+                        it in setOf(
+                            "lastMessage", "lastMessageSenderId",
+                            "lastMessageSenderName", "lastMessageTime",
+                            "updatedAt"
+                        )
+                    }
+                    db.collection("groups").document(groupId)
+                        .update(reduced).await()
+                }
             }
             outcome = if (acked == true) SendOutcome.Sent else SendOutcome.Queued
         } finally {
@@ -1774,10 +1842,17 @@ class GroupRepository(
         }
     }
 
+    /**
+     * Edit own group message (15-minute cap for normal edits).
+     * [liveLocationUpdate]: live-location path only, bypasses the age
+     * cap when both old and new text are encoded location messages
+     * (v1.8; see ChatRepository.editMessage).
+     */
     suspend fun editGroupMessage(
         groupId: String,
         message: GroupMessage,
-        newText: String
+        newText: String,
+        liveLocationUpdate: Boolean = false
     ): Result<Unit> {
         return try {
             val uid = requireUserId()
@@ -1802,13 +1877,25 @@ class GroupRepository(
                     IllegalStateException("Encrypted message abhi khul nahi raha, edit nahi hoga")
                 )
             }
-            val sentAt = message.timestamp?.toDate()?.time
-            if (sentAt != null &&
-                System.currentTimeMillis() - sentAt > 15 * 60_000L
-            ) {
-                return Result.failure(
-                    IllegalStateException("Message sirf 15 minute ke andar edit hota hai")
-                )
+            if (liveLocationUpdate) {
+                val oldLoc = com.example.data.util.V17Clients
+                    .parseLocationMessage(message.text)
+                val newLoc = com.example.data.util.V17Clients
+                    .parseLocationMessage(newText)
+                if (oldLoc == null || newLoc == null) {
+                    return Result.failure(
+                        IllegalStateException("Live location update nahi ho paya")
+                    )
+                }
+            } else {
+                val sentAt = message.timestamp?.toDate()?.time
+                if (sentAt != null &&
+                    System.currentTimeMillis() - sentAt > 15 * 60_000L
+                ) {
+                    return Result.failure(
+                        IllegalStateException("Message sirf 15 minute ke andar edit hota hai")
+                    )
+                }
             }
             requireMember(groupDocOrThrow(groupId), uid)
             val payload = mutableMapOf<String, Any>(
@@ -1845,8 +1932,11 @@ class GroupRepository(
                     tx.update(
                         groupRef,
                         mapOf(
-                            "lastMessage" to if (encrypted) "🔒 Message"
-                            else newText.trim().take(120),
+                            "lastMessage" to when {
+                                encrypted -> "🔒 Message"
+                                liveLocationUpdate -> "📍 Live location"
+                                else -> newText.trim().take(120)
+                            },
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )

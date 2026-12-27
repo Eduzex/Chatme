@@ -86,16 +86,23 @@ object CallManager {
         appContext = context.applicationContext
     }
 
-    private val db: FirebaseFirestore
+    /**
+     * Named database only (v1.8). The old fallback to the unnamed
+     * default database silently split signaling from chats/groups
+     * whenever init() had not run. Null context now fails safe:
+     * callers no-op / surface their normal error state, with a log.
+     */
+    private val db: FirebaseFirestore?
         get() {
             val ctx = appContext
-            return if (ctx != null) {
-                FirebaseFirestore.getInstance(
-                    ctx.getString(R.string.firestore_database_id)
-                )
-            } else {
-                FirebaseFirestore.getInstance()
+            if (ctx == null) {
+                Log.w(TAG, "CallManager.init() not called; " +
+                    "named Firestore unavailable, skipping")
+                return null
             }
+            return FirebaseFirestore.getInstance(
+                ctx.getString(R.string.firestore_database_id)
+            )
         }
 
     private val _state = MutableStateFlow(CallState())
@@ -231,7 +238,9 @@ object CallManager {
                 "endedAt" to null,
                 "participants" to (listOf(myUid) + callees)
             )
-            db.collection("calls").document(callId).set(doc).await()
+            val firestore = db
+                ?: throw IllegalStateException("Calls abhi ready nahi hain")
+            firestore.collection("calls").document(callId).set(doc).await()
             joinMesh(s)
             listenToCall(s)
             startRingTimeout(s)
@@ -279,7 +288,13 @@ object CallManager {
      */
     fun observeIncomingCalls(myUid: String): Flow<IncomingCall> = callbackFlow {
         var lastEmittedId: String? = null
-        val registration = db.collection("calls")
+        val firestore = db
+        if (firestore == null) {
+            // Not initialised: emit nothing, stay open until cancelled.
+            awaitClose { }
+            return@callbackFlow
+        }
+        val registration = firestore.collection("calls")
             .whereArrayContains("calleeIds", myUid)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
@@ -375,6 +390,7 @@ object CallManager {
         myName: String,
         myImage: String
     ): Boolean {
+        init(context)
         if (session != null) return false
         if (!hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
             setError("Microphone permission is needed for calls")
@@ -409,8 +425,8 @@ object CallManager {
         return try {
             setupMedia(s)
             runCatching {
-                db.collection("calls").document(incoming.callId)
-                    .update("status", "active").await()
+                db?.collection("calls")?.document(incoming.callId)
+                    ?.update("status", "active")?.await()
             }
             joinMesh(s)
             listenToCall(s)
@@ -432,8 +448,9 @@ object CallManager {
         myName: String,
         myImage: String
     ): Boolean {
+        init(context)
         val doc = runCatching {
-            db.collection("calls").document(callId).get().await()
+            db?.collection("calls")?.document(callId)?.get()?.await()
         }.getOrNull()
         if (doc == null || !doc.exists()) {
             setError("This call is no longer available")
@@ -482,7 +499,8 @@ object CallManager {
         }
         scope.launch {
             runCatching {
-                val ref = db.collection("calls").document(callId)
+                val ref = db?.collection("calls")?.document(callId)
+                    ?: return@runCatching
                 val doc = ref.get().await()
                 if (!doc.exists()) return@runCatching
                 val groupId = doc.getString("groupId") ?: ""
@@ -516,13 +534,14 @@ object CallManager {
                 // myUid unknown here; caller side learns via status.
                 scope.launch {
                     runCatching {
-                        db.collection("calls").document(current.incoming.callId)
-                            .update(
+                        db?.collection("calls")
+                            ?.document(current.incoming.callId)
+                            ?.update(
                                 mapOf(
                                     "status" to "declined",
                                     "endedAt" to FieldValue.serverTimestamp()
                                 )
-                            ).await()
+                            )?.await()
                     }
                 }
                 _state.value = CallState(phase = CallPhase.DECLINED)
@@ -860,7 +879,8 @@ object CallManager {
         sdpMid: String = "",
         sdpMLineIndex: Long = 0L
     ) {
-        db.collection("calls").document(callId)
+        val firestore = db ?: return
+        firestore.collection("calls").document(callId)
             .collection("signals").document()
             .set(
                 hashMapOf<String, Any?>(
@@ -877,7 +897,8 @@ object CallManager {
     }
 
     private fun listenToCall(s: Session) {
-        val callRef = db.collection("calls").document(s.callId)
+        val callRef = db?.collection("calls")?.document(s.callId)
+            ?: return
         s.callDocListener = callRef.addSnapshotListener { doc, error ->
             if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
             when (doc.getString("status")) {
@@ -988,8 +1009,8 @@ object CallManager {
             if (s.wasCaller) {
                 scope.launch {
                     runCatching {
-                        db.collection("calls").document(s.callId)
-                            .update("status", "active").await()
+                        db?.collection("calls")?.document(s.callId)
+                            ?.update("status", "active")?.await()
                     }
                 }
             }
@@ -1108,7 +1129,7 @@ object CallManager {
         missing.forEach { uid ->
             scope.launch {
                 val doc = runCatching {
-                    db.collection("users").document(uid).get().await()
+                    db?.collection("users")?.document(uid)?.get()?.await()
                 }.getOrNull() ?: return@launch
                 if (!doc.exists() || _state.value.callId != s.callId) return@launch
                 val name = doc.getString("fullName") ?: ""
@@ -1150,12 +1171,12 @@ object CallManager {
         if (updateStatus != null) {
             scope.launch {
                 runCatching {
-                    db.collection("calls").document(s.callId).update(
+                    db?.collection("calls")?.document(s.callId)?.update(
                         mapOf(
                             "status" to updateStatus,
                             "endedAt" to FieldValue.serverTimestamp()
                         )
-                    ).await()
+                    )?.await()
                 }
                 cleanupMySignals(s)
             }
@@ -1216,10 +1237,10 @@ object CallManager {
     /** Deletes signals I sent (best-effort; rules may or may not allow). */
     private suspend fun cleanupMySignals(s: Session) {
         runCatching {
-            val mine = db.collection("calls").document(s.callId)
-                .collection("signals")
-                .whereEqualTo("fromUid", s.myUid)
-                .get().await()
+            val mine = db?.collection("calls")?.document(s.callId)
+                ?.collection("signals")
+                ?.whereEqualTo("fromUid", s.myUid)
+                ?.get()?.await() ?: return@runCatching
             mine.documents.forEach { runCatching { it.reference.delete() } }
         }
     }

@@ -662,7 +662,9 @@ private fun GroupChatContent(
                 loc.first, loc.second, liveLocationUntilMs
             )
             runCatching {
-                groupRepository.editGroupMessage(groupId, target, text)
+                groupRepository.editGroupMessage(
+                    groupId, target, text, liveLocationUpdate = true
+                )
             }
         }
         if (liveLocationMessageId == msgId) {

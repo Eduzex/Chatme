@@ -1670,7 +1670,46 @@ fun LinkUpMessengerApp(
         val callPermissionLauncher = rememberLauncherForActivityResult(
             contract = androidx.activity.result.contract
                 .ActivityResultContracts.RequestMultiplePermissions()
-        ) { callPermissionTick++ }
+        ) {
+            callPermissionTick++
+            // v1.8: granting permission used to dead-end here — the user
+            // had tapped Accept, so accept now if the call is still
+            // ringing and every needed permission is granted. Read the
+            // live CallManager state, not the composition snapshot.
+            val current = com.example.call.CallManager.state.value
+            val incoming = current.incoming
+            val uid = myUidForCalls
+            if (current.phase ==
+                com.example.call.CallPhase.INCOMING_RINGING &&
+                incoming != null && uid != null
+            ) {
+                val needed = mutableListOf(
+                    android.Manifest.permission.RECORD_AUDIO
+                )
+                if (incoming.isVideo) {
+                    needed.add(android.Manifest.permission.CAMERA)
+                }
+                val allGranted = needed.all {
+                    androidx.core.content.ContextCompat
+                        .checkSelfPermission(context, it) ==
+                        android.content.pm.PackageManager
+                            .PERMISSION_GRANTED
+                }
+                if (allGranted) {
+                    scope.launch {
+                        com.example.call.CallManager.acceptCall(
+                            context = context.applicationContext,
+                            incoming = incoming,
+                            myUid = uid,
+                            myName = myProfileForCalls?.fullName
+                                ?: "ChatMe user",
+                            myImage = myProfileForCalls?.profileImage
+                                ?: ""
+                        )
+                    }
+                }
+            }
+        }
         androidx.compose.ui.window.Dialog(
             onDismissRequest = { },
             properties = androidx.compose.ui.window.DialogProperties(
