@@ -44,6 +44,9 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
@@ -181,6 +184,21 @@ private fun ChatConversationContent(
     var forwardChats by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     // Batch B state
     var showStickerPicker by remember { mutableStateOf(false) }
+    // v1.7 state
+    var showLocationDialog by remember { mutableStateOf(false) }
+    var pendingLiveMinutes by remember { mutableStateOf<Long?>(null) }
+    var liveLocationMessageId by remember { mutableStateOf<String?>(null) }
+    var liveLocationUntilMs by remember { mutableLongStateOf(0L) }
+    var infoMessage by remember { mutableStateOf<Message?>(null) }
+    var chatMuted by remember(chatId) {
+        mutableStateOf(com.example.data.util.V17Prefs.isMuted(context, chatId))
+    }
+    var clearedBeforeMs by remember(chatId) {
+        mutableLongStateOf(com.example.data.util.V17Prefs.clearedBeforeMs(context, chatId))
+    }
+    var pinnedMessageId by remember(chatId) {
+        mutableStateOf(com.example.data.util.V17Prefs.pinnedMessageId(context, chatId))
+    }
     var vanishMode by remember { mutableStateOf(false) }
     var streakCount by remember { mutableLongStateOf(0L) }
     var isRecording by remember { mutableStateOf(false) }
@@ -404,6 +422,210 @@ private fun ChatConversationContent(
                 isSending = false
                 uploadProgress = null
               }
+            }
+        }
+    }
+
+    // v1.7 Batch D: start voice/video call (permission first).
+    var pendingCallVideo by remember { mutableStateOf<Boolean?>(null) }
+    fun launchCall(isVideo: Boolean) {
+        val authUser = com.google.firebase.auth.FirebaseAuth
+            .getInstance().currentUser
+        scope.launch {
+            val me = runCatching {
+                userRepository.getUserOnce(currentUserId)
+            }.getOrNull()
+            com.example.call.CallManager.startCall(
+                context = context.applicationContext,
+                chatId = chatId,
+                groupId = "",
+                calleeIds = listOf(partnerUid),
+                calleeNames = listOf(partnerUser?.fullName ?: initialPartnerName),
+                isVideo = isVideo,
+                myUid = currentUserId,
+                myName = me?.fullName?.ifBlank { null }
+                    ?: authUser?.displayName ?: "ChatMe user",
+                myImage = me?.profileImage?.ifBlank { null }
+                    ?: authUser?.photoUrl?.toString() ?: ""
+            )
+        }
+    }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val isVideo = pendingCallVideo
+        pendingCallVideo = null
+        if (isVideo != null &&
+            grants[android.Manifest.permission.RECORD_AUDIO] == true
+        ) {
+            launchCall(isVideo)
+        } else if (isVideo != null) {
+            Toast.makeText(
+                context, "Call ke liye mic permission chahiye",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    fun startCallFromChat(isVideo: Boolean) {
+        if (chatBlocked) {
+            Toast.makeText(
+                context, "Block hai — call nahi kar sakte", Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val needed = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
+        if (isVideo) needed.add(android.Manifest.permission.CAMERA)
+        val missing = needed.filter {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, it
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            launchCall(isVideo)
+        } else {
+            pendingCallVideo = isVideo
+            callPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    // v1.7: send current/live location as an encoded text message
+    // (rules-compatible; old versions show a Maps link).
+    fun sendLocationNow(liveMinutes: Long?) {
+        if (isSending || chatBlocked) return
+        isSending = true
+        appScope.launch {
+            try {
+                val loc = com.example.data.util.V17Clients
+                    .getCurrentLocation(context.applicationContext)
+                if (loc == null) {
+                    Toast.makeText(
+                        context,
+                        "Location nahi mili — GPS/permission check karo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                val until = liveMinutes?.let {
+                    System.currentTimeMillis() + it * 60_000L
+                }
+                val text = com.example.data.util.V17Clients
+                    .encodeLocationMessage(loc.first, loc.second, until)
+                val clientId = UUID.randomUUID().toString()
+                val res = chatRepository.sendMessage(
+                    chatId, text, clientMessageId = clientId
+                )
+                if (res.isSuccess && until != null) {
+                    liveLocationMessageId = clientId
+                    liveLocationUntilMs = until
+                }
+                if (res.isFailure && stillSameAccount()) {
+                    Toast.makeText(
+                        context, "Location send nahi hui", Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } finally {
+                isSending = false
+            }
+        }
+    }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            sendLocationNow(pendingLiveMinutes)
+        } else {
+            Toast.makeText(
+                context, "Location permission chahiye", Toast.LENGTH_SHORT
+            ).show()
+        }
+        pendingLiveMinutes = null
+    }
+    fun requestLocation(liveMinutes: Long?) {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            sendLocationNow(liveMinutes)
+        } else {
+            pendingLiveMinutes = liveMinutes
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    android.Manifest.permission.ACCESS_FINE_LOCATION,
+                    android.Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+    // Live location updater: edits own message every 30s while chat open.
+    LaunchedEffect(liveLocationMessageId, liveLocationUntilMs) {
+        val msgId = liveLocationMessageId ?: return@LaunchedEffect
+        while (System.currentTimeMillis() < liveLocationUntilMs) {
+            delay(30_000L)
+            if (!stillSameAccount()) break
+            val loc = com.example.data.util.V17Clients
+                .getCurrentLocation(context.applicationContext) ?: continue
+            val target = messages.firstOrNull { it.stableId() == msgId }
+                ?: continue
+            val text = com.example.data.util.V17Clients.encodeLocationMessage(
+                loc.first, loc.second, liveLocationUntilMs
+            )
+            runCatching { chatRepository.editMessage(chatId, target, text) }
+        }
+        if (liveLocationMessageId == msgId) {
+            liveLocationMessageId = null
+            liveLocationUntilMs = 0L
+        }
+    }
+    // v1.7: GIPHY pick -> download -> vault upload -> gif message.
+    fun sendGiphy(item: com.example.data.util.GiphyItem, stickers: Boolean) {
+        if (isSending || chatBlocked) return
+        isSending = true
+        appScope.launch {
+            try {
+                val uri = com.example.ui.components.downloadGiphyToCache(
+                    context.applicationContext, item
+                )
+                if (uri == null) {
+                    Toast.makeText(
+                        context, "GIF download nahi hua", Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                val up = com.example.data.util.AttachmentUploadManager
+                    .uploadFile(context.applicationContext, uri)
+                up.fold(
+                    onSuccess = { fr ->
+                        if (!stillSameAccount()) return@fold
+                        val res = chatRepository.sendMediaMessage(
+                            chatId = chatId,
+                            fileResult = com.example.data.util.ChatMeFileResult(
+                                fileId = fr.fileId, fileName = fr.fileName,
+                                mimeType = "image/gif", fileSize = fr.fileSize,
+                                duration = fr.duration, fileUrl = fr.fileUrl,
+                                streamUrl = fr.streamUrl,
+                                downloadUrl = fr.downloadUrl,
+                                thumbnailUrl = fr.thumbnailUrl
+                            ),
+                            forceMessageType = "gif",
+                            clientMessageId = UUID.randomUUID().toString()
+                        )
+                        if (res.isFailure && stillSameAccount()) {
+                            Toast.makeText(
+                                context, "GIF send nahi hua", Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onFailure = {
+                        Toast.makeText(
+                            context, "GIF upload failed", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            } finally {
+                isSending = false
             }
         }
     }
@@ -903,8 +1125,11 @@ private fun ChatConversationContent(
     }
     val showStreak = streakCount > 0 && streakAlive
     // Expired (vanish/disappearing) messages hidden even between snapshots.
-    val visibleMessages = remember(messages, expiryTick) {
-        messages.filter { (it.expiresAt?.toDate()?.time ?: Long.MAX_VALUE) > expiryTick }
+    val visibleMessages = remember(messages, expiryTick, clearedBeforeMs) {
+        messages.filter {
+            (it.expiresAt?.toDate()?.time ?: Long.MAX_VALUE) > expiryTick &&
+                (it.timestamp?.toDate()?.time ?: Long.MAX_VALUE) > clearedBeforeMs
+        }
     }
     // Unique LazyColumn keys even for blank/duplicate legacy messageIds.
     val messageKeys = remember(visibleMessages) {
@@ -1032,6 +1257,20 @@ private fun ChatConversationContent(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { startCallFromChat(false) }) {
+                        Icon(
+                            Icons.Default.Call,
+                            contentDescription = "Voice call",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(onClick = { startCallFromChat(true) }) {
+                        Icon(
+                            Icons.Default.Videocam,
+                            contentDescription = "Video call",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Box {
                         IconButton(onClick = { showChatMenu = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "Chat options")
@@ -1108,6 +1347,39 @@ private fun ChatConversationContent(
                             DropdownMenuItem(
                                 text = {
                                     Text(
+                                        if (chatMuted) "🔔 Unmute notifications"
+                                        else "🔕 Mute notifications"
+                                    )
+                                },
+                                onClick = {
+                                    showChatMenu = false
+                                    chatMuted = !chatMuted
+                                    com.example.data.util.V17Prefs.setMuted(
+                                        context, chatId, chatMuted
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        if (chatMuted) "🔕 Muted" else "🔔 Unmuted",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🧹 Clear chat (is phone par)") },
+                                onClick = {
+                                    showChatMenu = false
+                                    com.example.data.util.V17Prefs
+                                        .clearChat(context, chatId)
+                                    clearedBeforeMs = System.currentTimeMillis()
+                                    Toast.makeText(
+                                        context, "Chat clear ho gaya",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
                                         if (com.example.data.util.BatchCPrefs
                                                 .chatLocked(context, chatId)
                                         ) "✓ Chat lock ON" else "Chat lock"
@@ -1151,6 +1423,80 @@ private fun ChatConversationContent(
                     .imePadding()
                     .navigationBarsPadding()
             ) {
+                // v1.7 pinned message banner
+                val pinnedMsg = messages.firstOrNull {
+                    it.stableId() == pinnedMessageId && !it.deleted
+                }
+                if (pinnedMsg != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "📌 " + replySnippetFor(pinnedMsg),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 6.dp
+                            )
+                        )
+                    }
+                }
+                if (liveLocationMessageId != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 6.dp
+                            )
+                        ) {
+                            Text(
+                                "🔴 Live location share ho rahi hai",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Stop",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                modifier = Modifier
+                                    .clickable {
+                                        val msgId = liveLocationMessageId
+                                        liveLocationMessageId = null
+                                        liveLocationUntilMs = 0L
+                                        scope.launch {
+                                            val target = messages.firstOrNull {
+                                                it.stableId() == msgId
+                                            }
+                                            if (target != null) {
+                                                val loc = com.example.data.util
+                                                    .V17Clients
+                                                    .parseLocationMessage(target.text)
+                                                if (loc != null) {
+                                                    runCatching {
+                                                        chatRepository.editMessage(
+                                                            chatId, target,
+                                                            com.example.data.util
+                                                                .V17Clients
+                                                                .encodeLocationMessage(
+                                                                    loc.lat, loc.lng,
+                                                                    System.currentTimeMillis()
+                                                                )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(6.dp)
+                            )
+                        }
+                    }
+                }
                 if (partnerKeyChanged) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -1641,6 +1987,17 @@ private fun ChatConversationContent(
                         )
                     }
 
+                    IconButton(
+                        onClick = { showLocationDialog = true },
+                        enabled = !isSending && !chatBlocked
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocationOn,
+                            contentDescription = "Share location",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
                     Spacer(modifier = Modifier.width(4.dp))
 
                     OutlinedTextField(
@@ -1912,7 +2269,26 @@ private fun ChatConversationContent(
                         }
                     },
                     onPickGifFile = { gifPickerLauncher.launch("image/gif") },
-                    onDismiss = { showStickerPicker = false }
+                    onDismiss = { showStickerPicker = false },
+                    onPickGiphy = { item, stickers -> sendGiphy(item, stickers) }
+                )
+            }
+
+            if (showLocationDialog) {
+                com.example.ui.components.LocationShareDialog(
+                    onPick = { liveMinutes ->
+                        showLocationDialog = false
+                        requestLocation(liveMinutes)
+                    },
+                    onDismiss = { showLocationDialog = false }
+                )
+            }
+            infoMessage?.let { msg ->
+                com.example.ui.components.MessageInfoDialog(
+                    sentAtMs = msg.timestamp?.toDate()?.time,
+                    delivered = msg.delivered,
+                    seen = msg.seen,
+                    onDismiss = { infoMessage = null }
                 )
             }
 
@@ -1999,7 +2375,29 @@ private fun ChatConversationContent(
                             )
                         }
                     },
-                    onDismiss = { actionMessage = null }
+                    onDismiss = { actionMessage = null },
+                    starLabel = if (com.example.data.util.V17Prefs
+                            .isStarred(context, msg.stableId())
+                    ) "⭐  Unstar" else "⭐  Star",
+                    onStar = {
+                        val starred = com.example.data.util.V17Prefs
+                            .toggleStarred(context, msg.stableId())
+                        Toast.makeText(
+                            context,
+                            if (starred) "⭐ Starred" else "Star hataya",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    pinLabel = if (pinnedMessageId == msg.stableId())
+                        "📌  Unpin" else "📌  Pin",
+                    onPin = {
+                        pinnedMessageId =
+                            if (pinnedMessageId == msg.stableId()) "" else msg.stableId()
+                        com.example.data.util.V17Prefs.setPinned(
+                            context, chatId, pinnedMessageId
+                        )
+                    },
+                    onInfo = { infoMessage = msg }
                 )
             }
 
@@ -2327,7 +2725,9 @@ fun MessageBubble(
             }
         }
     }
-    val viewOnceHidden = message.viewOnce && !isMine &&
+    // v1.7: view-once photo/video never shows directly, sender side
+    // bhi nahi — sirf placeholder (opened / not opened).
+    val viewOnceHidden = message.viewOnce &&
         message.messageType != "text" && !viewOnceRevealed
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
@@ -2461,13 +2861,19 @@ fun MessageBubble(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !alreadyViewed) {
+                            .clickable(enabled = !isMine && !alreadyViewed) {
                                 viewOnceRevealed = true
                                 onViewOnceOpen()
                             }
                     ) {
                         Text(
-                            text = if (alreadyViewed) "👁 Viewed" else "👁 Tap to view once",
+                            text = when {
+                                isMine && message.viewedBy.isNotEmpty() ->
+                                    "👁 View once • Opened"
+                                isMine -> "👁 View once • Not opened yet"
+                                alreadyViewed -> "👁 Viewed"
+                                else -> "👁 1 baar dekho — tap karo"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = textColor,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
@@ -2477,14 +2883,10 @@ fun MessageBubble(
                 // Render Media Attachment
                 when (message.messageType) {
                     "video" -> {
-                        com.example.ui.components.VideoBubbleContent(
+                        com.example.ui.components.InlineVideoPlayer(
                             videoUrl = message.fileUrl.ifBlank { message.streamUrl.ifBlank { message.imageUrl } },
                             thumbnailUrl = message.thumbnailUrl,
-                            fileName = message.fileName,
-                            fileSize = message.fileSize,
-                            duration = message.duration,
-                            isMine = isMine,
-                            viewOnce = message.viewOnce
+                            modifier = Modifier.fillMaxWidth().height(200.dp)
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -2498,6 +2900,12 @@ fun MessageBubble(
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "document", "file" -> {
+                        if (message.mimeType.startsWith("audio/")) {
+                            com.example.ui.components.AudioFilePlayer(
+                                audioUrl = message.fileUrl.ifBlank { message.streamUrl },
+                                fileName = message.fileName
+                            )
+                        } else {
                         com.example.ui.components.DocumentBubbleContent(
                             downloadUrl = message.downloadUrl.ifBlank { message.fileUrl },
                             fileName = message.fileName,
@@ -2506,6 +2914,7 @@ fun MessageBubble(
                             isMine = isMine,
                             viewOnce = message.viewOnce
                         )
+                        }
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "image", "gif" -> {
@@ -2582,10 +2991,9 @@ fun MessageBubble(
 
                 // Message text / caption (hidden with view-once media)
                 if (!message.deleted && !viewOnceHidden && message.text.isNotBlank()) {
-                    Text(
+                    com.example.ui.components.MessageTextWithPreview(
                         text = message.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = textColor
+                        textColor = textColor
                     )
                 }
 

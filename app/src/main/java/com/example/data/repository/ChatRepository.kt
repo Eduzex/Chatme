@@ -939,7 +939,12 @@ class ChatRepository(
             applyVanish(messagePayload, vanish)
             val receiverId = chatId.split("_").firstOrNull { it != uid }
             val updatePayload = mutableMapOf<String, Any>(
-                "lastMessage" to if (wasEncrypted) "🔒 Message" else text.trim().take(120),
+                "lastMessage" to when {
+                    wasEncrypted -> "🔒 Message"
+                    text.trim().startsWith("📍") -> "📍 Location"
+                    text.trim().startsWith("📞") -> text.trim().lineSequence().first().take(120)
+                    else -> text.trim().take(120)
+                },
                 "lastMessageSenderId" to uid,
                 "lastMessageTime" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),

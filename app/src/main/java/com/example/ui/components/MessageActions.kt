@@ -67,7 +67,13 @@ fun MessageActionsDialog(
     onDelete: () -> Unit,
     onForward: () -> Unit,
     onDownload: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    // v1.7 optional rows (null = hidden, old callers unchanged)
+    starLabel: String? = null,
+    onStar: (() -> Unit)? = null,
+    pinLabel: String? = null,
+    onPin: (() -> Unit)? = null,
+    onInfo: (() -> Unit)? = null
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -116,6 +122,15 @@ fun MessageActionsDialog(
                 if (!viewOnce) ActionRow("➡️  Forward") { onForward(); onDismiss() }
                 if (isMedia && !viewOnce) {
                     ActionRow("⬇️  Download to phone") { onDownload(); onDismiss() }
+                }
+                if (onStar != null && !viewOnce) {
+                    ActionRow(starLabel ?: "⭐  Star") { onStar(); onDismiss() }
+                }
+                if (onPin != null && !viewOnce) {
+                    ActionRow(pinLabel ?: "📌  Pin") { onPin(); onDismiss() }
+                }
+                if (onInfo != null) {
+                    ActionRow("ℹ️  Message info") { onInfo(); onDismiss() }
                 }
                 if (isMine) ActionRow("🗑️  Delete for everyone") { onDelete(); onDismiss() }
                 }

@@ -51,6 +51,7 @@ object ChatNotificationManager {
     const val CHANNEL_GROUPS = "channel_group_messages"
     const val CHANNEL_CHATS = "channel_direct_messages"
     const val CHANNEL_FRIENDS = "channel_friend_requests"
+    const val CHANNEL_CALLS = "channel_calls"
 
     @Volatile
     private var activeChatId: String? = null
@@ -444,7 +445,26 @@ object ChatNotificationManager {
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
 
-            notificationManager.createNotificationChannels(listOf(groupChannel, chatChannel, friendChannel))
+            // Calls Channel (Batch D): ringtone + strong vibration.
+            val callChannel = NotificationChannel(
+                CHANNEL_CALLS,
+                "Calls",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Incoming voice and video calls"
+                enableVibration(true)
+                setVibrationPattern(longArrayOf(0, 500, 300, 500, 300, 500))
+                setSound(
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    null
+                )
+                setShowBadge(true)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            }
+
+            notificationManager.createNotificationChannels(
+                listOf(groupChannel, chatChannel, friendChannel, callChannel)
+            )
             // App-start housekeeping: stale upload/photo/voice temp sweep
             // (audit B3). Cheap directory listing, safe to repeat.
             try { ChatMeCloudClient.cleanupStaleTempFiles(context) } catch (_: Exception) {}

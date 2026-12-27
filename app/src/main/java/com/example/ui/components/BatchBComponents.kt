@@ -4,6 +4,8 @@ import android.content.Context
 import android.widget.Toast
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -12,11 +14,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,6 +66,8 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -415,14 +421,18 @@ private fun saveRecentSticker(context: Context, sticker: String) {
 }
 
 /**
- * Built-in sticker packs + animated stickers. No API key / external service:
- * GIF tab sends a real .gif file from the gallery (rendered animated by Coil).
+ * Built-in sticker packs + animated stickers.
+ * GIF tab: when [onPickGiphy] is non-null it shows GIPHY search
+ * ([GiphyPickerPanel], second arg = stickers mode) with the gallery
+ * .gif option kept above it; when null (existing callers) it keeps the
+ * gallery-only UI. Gallery GIFs render animated via Coil.
  */
 @Composable
 fun StickerGifPicker(
     onPickSticker: (sticker: String, animated: Boolean) -> Unit,
     onPickGifFile: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onPickGiphy: ((com.example.data.util.GiphyItem, Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) } // 0 stickers, 1 animated, 2 gif
@@ -479,7 +489,35 @@ fun StickerGifPicker(
                 }
                 Spacer(Modifier.height(10.dp))
 
-                if (tab == 2) {
+                if (tab == 2 && onPickGiphy != null) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onDismiss()
+                                    onPickGifFile()
+                                }
+                        ) {
+                            Text(
+                                "Gallery se GIF chuno",
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            GiphyPickerPanel(onPick = { item, stickers ->
+                                onPickGiphy?.invoke(item, stickers)
+                                onDismiss()
+                            })
+                        }
+                    }
+                } else if (tab == 2) {
                     Column(
                         modifier = Modifier.fillMaxSize(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -717,7 +755,12 @@ fun StatusRingRow(
                 latestByUser.filter { it.uid != currentUser.uid },
                 key = { it.uid }
             ) { status ->
-                val seen = currentUser.uid in status.seenBy
+                // Seen only when EVERY live status of this user is seen:
+                // checking just the newest (the one passed to onOpenStatus,
+                // whose uid lets the caller gather all of them) greyed the
+                // ring while older statuses were still unseen.
+                val seen = live.filter { it.uid == status.uid }
+                    .all { currentUser.uid in it.seenBy }
                 val count = live.count { it.uid == status.uid }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -753,25 +796,97 @@ fun StatusRingRow(
     }
 }
 
+/**
+ * Single-status viewer (existing callers). Delegates to the list version,
+ * so it also gets progress segments / 5s auto-dismiss.
+ */
 @Composable
 fun StatusViewerDialog(
     status: Status,
     onDismiss: () -> Unit,
     currentUserId: String = ""
 ) {
-    // Close the viewer the moment the status expires.
-    LaunchedEffect(status.statusId, status.expiresAt, status.createdAt) {
+    StatusViewerDialog(
+        statuses = listOf(status),
+        startIndex = 0,
+        onDismiss = onDismiss,
+        currentUserId = currentUserId
+    )
+}
+
+/**
+ * WhatsApp-style status sequence for ONE user: expired statuses are
+ * filtered out, the rest play oldest-first ([startIndex] is an index into
+ * that sorted, live list), each for 5s with a progress segment on top.
+ * Tap right half = next, tap left half = previous, close button or
+ * finishing the last status dismisses. [onStatusSeen] fires once per
+ * status actually shown (including own statuses — caller may ignore
+ * those). If nothing is live, dismisses immediately.
+ */
+@Composable
+fun StatusViewerDialog(
+    statuses: List<Status>,
+    startIndex: Int = 0,
+    onDismiss: () -> Unit,
+    currentUserId: String = "",
+    onStatusSeen: (Status) -> Unit = {}
+) {
+    val ordered = remember(statuses) {
+        val nowMs = System.currentTimeMillis()
+        statuses.filter { isStatusLive(it, nowMs) }
+            .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+    }
+    if (ordered.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+    // Keyed by owner uid so reusing the dialog for another user restarts
+    // the sequence instead of keeping the previous user's position.
+    var index by remember(ordered.first().uid) {
+        mutableIntStateOf(startIndex.coerceIn(0, ordered.lastIndex))
+    }
+    val currentIndex = index.coerceIn(0, ordered.lastIndex)
+    val status = ordered[currentIndex]
+
+    fun goNext() {
+        if (currentIndex < ordered.lastIndex) index = currentIndex + 1
+        else onDismiss()
+    }
+    fun goPrevious() {
+        if (currentIndex > 0) index = currentIndex - 1
+    }
+
+    // Report each shown status once per dialog session (going back and
+    // forth does not re-fire).
+    val reported = remember(ordered.first().uid) { mutableSetOf<Int>() }
+    LaunchedEffect(currentIndex) {
+        if (reported.add(currentIndex)) onStatusSeen(status)
+    }
+
+    // 5s per status; the segment fill and the auto-advance share one
+    // animation, so they can never drift apart. Changing index (tap or
+    // expiry) cancels and restarts it.
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(currentIndex) {
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(durationMillis = 5_000, easing = LinearEasing))
+        goNext()
+    }
+
+    // Skip past a status the moment it expires instead of showing it dead.
+    LaunchedEffect(currentIndex, status.expiresAt, status.createdAt) {
         val expiry = statusExpiryMs(status) ?: return@LaunchedEffect
         val remaining = expiry - System.currentTimeMillis()
         if (remaining <= 0) {
-            onDismiss()
+            goNext()
         } else {
             delay(remaining.coerceAtMost(24L * 60 * 60 * 1000))
-            onDismiss()
+            goNext()
         }
     }
-    var statusImageLoading by remember(status.statusId) { mutableStateOf(true) }
-    var statusImageFailed by remember(status.statusId) { mutableStateOf(false) }
+
+    var statusImageLoading by remember(currentIndex) { mutableStateOf(true) }
+    var statusImageFailed by remember(currentIndex) { mutableStateOf(false) }
     val hasImage = status.imageUrl.isNotBlank()
     // Over a photo, white text on a scrim; over a colour, luminance contrast.
     val textColor = if (hasImage) Color.White else statusTextColor(status.bgColor)
@@ -783,7 +898,6 @@ fun StatusViewerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(status.bgColor))
-                .clickable { onDismiss() }
         ) {
             if (hasImage) {
                 AsyncImage(
@@ -829,11 +943,66 @@ fun StatusViewerDialog(
                         )
                 )
             }
+            // Tap zones, under the header/close button so those stay tappable.
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .semantics { contentDescription = "Previous status" }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { goPrevious() }
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .semantics { contentDescription = "Next status" }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { goNext() }
+                )
+            }
+            // Progress segments: full = already shown, animated = current.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                ordered.indices.forEach { i ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(textColor.copy(alpha = 0.35f))
+                    ) {
+                        val fraction = when {
+                            i < currentIndex -> 1f
+                            i == currentIndex -> progress.value
+                            else -> 0f
+                        }
+                        if (fraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(fraction)
+                                    .fillMaxHeight()
+                                    .background(textColor)
+                            )
+                        }
+                    }
+                }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(18.dp)
+                    .padding(start = 18.dp, end = 18.dp, top = 30.dp, bottom = 18.dp)
                     .then(
                         if (hasImage) {
                             Modifier
@@ -875,7 +1044,7 @@ fun StatusViewerDialog(
                 onClick = onDismiss,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(10.dp)
+                    .padding(top = 22.dp, end = 10.dp)
             ) {
                 Icon(
                     Icons.Default.Close,
@@ -886,7 +1055,6 @@ fun StatusViewerDialog(
         }
     }
 }
-
 val STATUS_BG_COLORS = listOf(
     0xFFF2B705L, 0xFFFFE9A8L, 0xFF0E7C66L, 0xFFFF8A65L,
     0xFF7C4DFFL, 0xFF29B6F6L, 0xFFFF5A76L, 0xFF2B2118L

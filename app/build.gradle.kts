@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.linkup.kxtgwm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 7
-    versionName = "1.6"
+    versionCode = 8
+    versionName = "1.7"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -135,7 +135,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.okhttp)
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.ui)
   implementation(libs.firebase.messaging)
+  // Batch D calls: WebRTC (org.webrtc), Maven Central io.github.webrtc-sdk
+  implementation(libs.webrtc.android)
   implementation("com.google.zxing:core:3.5.3")
   implementation("androidx.biometric:biometric:1.1.0")
   implementation("com.google.android.gms:play-services-code-scanner:16.1.0")

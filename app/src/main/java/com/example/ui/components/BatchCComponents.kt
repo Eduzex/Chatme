@@ -246,10 +246,16 @@ fun PollBubble(
     pendingVote: Int? = null,
     onVote: (Int) -> Unit
 ) {
-    // Only votes for real options count toward the total.
-    val validVotes = message.pollVotes.values.count {
-        it >= 0 && it < message.pollOptions.size
+    // v1.7 multi-choice polls: question carries an invisible marker and
+    // pollVotes[uid] is a bitmask of chosen options.
+    val isMulti = message.pollQuestion.endsWith("\u2063multi")
+    val displayQuestion = message.pollQuestion.removeSuffix("\u2063multi")
+    fun votedFor(uidVote: Long?, index: Int): Boolean = when {
+        uidVote == null -> false
+        isMulti -> (uidVote shr index) and 1L == 1L
+        else -> uidVote == index.toLong()
     }
+    val validVotes = message.pollVotes.values.count { it > 0 || !isMulti && it >= 0 }
     val total = validVotes.coerceAtLeast(1)
     val myVote = pendingVote?.toLong() ?: message.pollVotes[currentUid]
     Column(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
@@ -257,10 +263,11 @@ fun PollBubble(
             Text("📊 Poll delete ho gaya hai", fontWeight = FontWeight.Bold)
             return@Column
         }
-        Text("📊 ${message.pollQuestion}", fontWeight = FontWeight.Bold)
+        Text("📊 $displayQuestion", fontWeight = FontWeight.Bold)
+        if (isMulti) Text("Multiple options chun sakte ho", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
         message.pollOptions.forEachIndexed { index, option ->
-            val votes = message.pollVotes.values.count { it == index.toLong() }
+            val votes = message.pollVotes.values.count { votedFor(it, index) }
             val fraction = (votes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             Column(
                 modifier = Modifier.fillMaxWidth()
@@ -276,8 +283,8 @@ fun PollBubble(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        (if (myVote == index.toLong()) "✓ " else "") + option,
-                        fontWeight = if (myVote == index.toLong()) FontWeight.Bold else FontWeight.Normal,
+                        (if (votedFor(myVote, index)) "✓ " else "") + option,
+                        fontWeight = if (votedFor(myVote, index)) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
@@ -309,9 +316,10 @@ fun PollBubble(
 @Composable
 fun CreatePollDialog(
     onDismiss: () -> Unit,
-    onCreate: (String, List<String>) -> Unit
+    onCreate: (String, List<String>, Boolean) -> Unit
 ) {
     var question by remember { mutableStateOf("") }
+    var multiChoice by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(listOf("", "")) }
     val cleanOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
     val hasDuplicates = cleanOptions.size != cleanOptions.distinctBy { it.lowercase() }.size
@@ -342,6 +350,19 @@ fun CreatePollDialog(
                 if (options.size < 6) {
                     TextButton(onClick = { options = options + "" }) { Text("+ Option add karo") }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Multiple options allow karo",
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = multiChoice,
+                        onCheckedChange = { multiChoice = it }
+                    )
+                }
                 if (hasDuplicates) {
                     Text(
                         "Options alag-alag rakho, duplicate nahi chalega",
@@ -354,7 +375,7 @@ fun CreatePollDialog(
         confirmButton = {
             Button(
                 enabled = isValid,
-                onClick = { onCreate(question.trim(), cleanOptions) }
+                onClick = { onCreate(question.trim(), cleanOptions, multiChoice) }
             ) { Text("Poll bhejo") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }

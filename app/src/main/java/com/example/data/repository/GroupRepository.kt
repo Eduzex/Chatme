@@ -930,7 +930,13 @@ class GroupRepository(
         val members = membersOf(groupDoc)
         val targetUids = members.filter { it != uid }
         val updateMap = mutableMapOf<String, Any>(
-            "lastMessage" to if (wasEncrypted) "🔒 Message" else preview.take(120),
+            "lastMessage" to when {
+                wasEncrypted -> "🔒 Message"
+                preview.trim().startsWith("📍") -> "📍 Location"
+                preview.trim().startsWith("📞") ->
+                    preview.trim().lineSequence().first().take(120)
+                else -> preview.take(120)
+            },
             "lastMessageSenderId" to uid,
             "lastMessageSenderName" to sender.fullName,
             "lastMessageTime" to FieldValue.serverTimestamp(),
@@ -1163,11 +1169,12 @@ class GroupRepository(
         replyToSenderName: String = "",
         viewOnce: Boolean = false,
         clientMessageId: String = "",
-        forwarded: Boolean = false
+        forwarded: Boolean = false,
+        forceMessageType: String = ""
     ): Result<Unit> = sendGroupMediaMessageWithOutcome(
         sender, groupId, fileResult, caption, replyToMessageId,
         replyToText, replyToSenderName, viewOnce, clientMessageId,
-        forwarded
+        forwarded, forceMessageType
     ).map { }
 
     suspend fun sendGroupMediaMessageWithOutcome(
@@ -1180,11 +1187,12 @@ class GroupRepository(
         replyToSenderName: String = "",
         viewOnce: Boolean = false,
         clientMessageId: String = "",
-        forwarded: Boolean = false
+        forwarded: Boolean = false,
+        forceMessageType: String = ""
     ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
-            val mediaType = when {
+            val mediaType = if (forceMessageType.isNotBlank()) forceMessageType else when {
                 fileResult.mimeType.startsWith("image/") -> "image"
                 fileResult.mimeType.startsWith("video/") -> "video"
                 fileResult.mimeType.startsWith("audio/") -> "audio"
@@ -1211,6 +1219,7 @@ class GroupRepository(
             }
             if (viewOnce) payload["viewOnce"] = true
             val badge = when (mediaType) {
+                "gif" -> "🎞 GIF"
                 "video" -> "🎥 Video"
                 "audio" -> "🎵 Voice"
                 "document" -> "📄 Document"
@@ -1221,6 +1230,37 @@ class GroupRepository(
                 preview = badge, pushBody = badge,
                 encryptText = caption.trim()
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "groups/$groupId/messages")
+            Result.failure(e)
+        }
+    }
+
+    /** v1.7: group stickers (same payload shape as direct). */
+    suspend fun sendGroupStickerMessage(
+        sender: User,
+        groupId: String,
+        sticker: String,
+        animated: Boolean = false,
+        clientMessageId: String = ""
+    ): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            if (sticker.isBlank()) {
+                return Result.failure(IllegalArgumentException("Sticker khaali hai"))
+            }
+            val payload = baseGroupPayload(
+                sender, groupId, uid, sticker, clientMessageId
+            )
+            payload["messageType"] =
+                if (animated) "animated_sticker" else "sticker"
+            commitGroupMessage(
+                sender, groupId, payload,
+                preview = "🎭 Sticker", pushBody = "🎭 Sticker",
+                encryptText = sticker
+            ).map { }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1982,14 +2022,16 @@ class GroupRepository(
 
     suspend fun createPoll(
         groupId: String, question: String, options: List<String>,
-        clientMessageId: String = ""
+        clientMessageId: String = "",
+        multiChoice: Boolean = false
     ): Result<Unit> = createPollWithOutcome(
-        groupId, question, options, clientMessageId
+        groupId, question, options, clientMessageId, multiChoice
     ).map { }
 
     suspend fun createPollWithOutcome(
         groupId: String, question: String, options: List<String>,
-        clientMessageId: String = ""
+        clientMessageId: String = "",
+        multiChoice: Boolean = false
     ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
@@ -2017,7 +2059,8 @@ class GroupRepository(
                 sender, groupId, uid, question.trim().take(300), clientMessageId
             )
             payload["messageType"] = "poll"
-            payload["pollQuestion"] = question.trim().take(300)
+            payload["pollQuestion"] = question.trim().take(300) +
+                if (multiChoice) "\u2063multi" else ""
             payload["pollOptions"] = clean
             payload["pollVotes"] = emptyMap<String, Long>()
             // Generic preview/push: poll question never leaks into the
@@ -2068,7 +2111,17 @@ class GroupRepository(
                 }
                 @Suppress("UNCHECKED_CAST")
                 val votes = (doc.get("pollVotes") as? Map<String, Long>) ?: emptyMap()
-                if (votes[uid] == optionIndex.toLong()) {
+                val isMulti = (doc.getString("pollQuestion") ?: "")
+                    .endsWith("\u2063multi")
+                if (isMulti) {
+                    val current = votes[uid] ?: 0L
+                    val updated = current xor (1L shl optionIndex)
+                    if (updated == 0L) {
+                        tx.update(ref, "pollVotes.$uid", FieldValue.delete())
+                    } else {
+                        tx.update(ref, "pollVotes.$uid", updated)
+                    }
+                } else if (votes[uid] == optionIndex.toLong()) {
                     tx.update(ref, "pollVotes.$uid", FieldValue.delete())
                 } else {
                     tx.update(ref, "pollVotes.$uid", optionIndex.toLong())

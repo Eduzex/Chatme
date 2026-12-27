@@ -96,6 +96,10 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         val groupId = data["groupId"]
         val senderId = data["senderId"]
         val conversationId = chatId ?: groupId
+        // v1.7 mute: silent for muted chats (calls still ring).
+        if (type != "call" && !conversationId.isNullOrBlank() &&
+            V17Prefs.isMuted(this, conversationId)
+        ) return
         val locked = ChatNotificationManager.isConversationLocked(
             this, conversationId
         )
@@ -146,13 +150,15 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         val channelId = when (type) {
             "friend_request", "friend_request_accepted" -> CHANNEL_FRIENDS
             "group_message" -> CHANNEL_GROUPS
+            "call" -> ChatNotificationManager.CHANNEL_CALLS
             else -> CHANNEL_CHAT
         }
 
         // Shared claim: suppresses self-messages, the foreground-open
         // conversation, and duplicates already posted by the Firestore
         // listener path for the same message (audit B13/B14).
-        val claimed = ChatNotificationManager.claimMessageNotification(
+        val claimed = type == "call" ||
+            ChatNotificationManager.claimMessageNotification(
             messageId = data["messageId"],
             chatId = chatId,
             groupId = groupId,
@@ -226,10 +232,18 @@ class ChatMeMessagingService : FirebaseMessagingService() {
                 .setSound(defaultSoundUri)
                 .setVibrate(longArrayOf(0, 250, 150, 250))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setCategory(
+                    if (data["type"] == "call") NotificationCompat.CATEGORY_CALL
+                    else NotificationCompat.CATEGORY_MESSAGE
+                )
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(onlyAlertOnce)
                 .setContentIntent(pendingIntent)
+            if (data["type"] == "call") {
+                builder.setFullScreenIntent(pendingIntent, true)
+                builder.setOngoing(true)
+                builder.setTimeoutAfter(45_000L)
+            }
             ChatNotificationManager.cachedAvatarBitmap(this, senderImage)
                 ?.let {
                     builder.setLargeIcon(

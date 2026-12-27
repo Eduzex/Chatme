@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -230,6 +231,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     // was signed in then: stale / other-account intents are discarded.
     private var externalReceivedAtElapsed by mutableLongStateOf(0L)
     private var externalBoundUid by mutableStateOf<String?>(null)
+    private var pendingShare by mutableStateOf<
+        com.example.ui.components.PendingShare?>(null)
 
     companion object {
         // Coil loader is process-wide; rebuilding it per onCreate drops the
@@ -274,6 +277,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             )
         }
         userRepository = UserRepository(this)
+        com.example.call.CallManager.init(this)
         ChatNotificationManager.init(this)
 
         // Notification permission is asked once, after login, from Compose.
@@ -337,7 +341,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                 sharedPreferences.edit()
                                     .putString("theme_mode", newMode.name).apply()
                             },
-                            onAppearanceChanged = { appearanceTick++ }
+                            onAppearanceChanged = { appearanceTick++ },
+                            pendingShare = pendingShare,
+                            onConsumedShare = { pendingShare = null }
                         )
                     }
                 }
@@ -366,6 +372,34 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     private fun parseExternalIntentInternal(intent: android.content.Intent) {
+        // v1.7 share target (Instagram/other apps' share sheet).
+        if (intent.action == android.content.Intent.ACTION_SEND ||
+            intent.action == android.content.Intent.ACTION_SEND_MULTIPLE
+        ) {
+            val text = intent.getStringExtra(
+                android.content.Intent.EXTRA_TEXT
+            )?.take(4000).orEmpty()
+            val uris = mutableListOf<android.net.Uri>()
+            if (intent.action == android.content.Intent.ACTION_SEND_MULTIPLE) {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<android.net.Uri>(
+                    android.content.Intent.EXTRA_STREAM
+                )?.let { uris.addAll(it.take(10)) }
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<android.net.Uri>(
+                    android.content.Intent.EXTRA_STREAM
+                )?.let { uris.add(it) }
+            }
+            if (text.isNotBlank() || uris.isNotEmpty()) {
+                pendingShare = com.example.ui.components.PendingShare(
+                    text = text,
+                    uris = uris,
+                    mimeType = intent.type.orEmpty()
+                )
+            }
+            return
+        }
         // Every intent starts from a clean slate: fields from a previous
         // intent must never survive into this one (a group link after a
         // user link used to fire BOTH actions), and an invalid link must
@@ -453,7 +487,9 @@ fun LinkUpMessengerApp(
     externalBoundUid: String? = null,
     onConsumedExternalDestination: () -> Unit,
     onThemeModeChanged: (AppThemeMode) -> Unit,
-    onAppearanceChanged: () -> Unit = {}
+    onAppearanceChanged: () -> Unit = {},
+    pendingShare: com.example.ui.components.PendingShare? = null,
+    onConsumedShare: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1582,6 +1618,261 @@ fun LinkUpMessengerApp(
             }
         }
     }
+    }
+
+    // v1.7 Batch D calls: incoming observer + full-screen call UI +
+    // call-log message (caller posts, so no duplicates).
+    val callState by com.example.call.CallManager.state
+        .collectAsState()
+    val myUidForCalls = currentAuthUser?.uid
+    val myProfileForCalls = userProfile
+    LaunchedEffect(myUidForCalls) {
+        if (!myUidForCalls.isNullOrBlank()) {
+            com.example.call.CallManager
+                .observeIncomingCalls(myUidForCalls)
+                .collect { /* state drives the UI */ }
+        }
+    }
+    LaunchedEffect(myUidForCalls) {
+        if (myUidForCalls.isNullOrBlank()) return@LaunchedEffect
+        com.example.call.CallManager.callLogEvents.collect { event ->
+            if (!event.wasCaller) return@collect
+            val mins = event.durationSec / 60
+            val secs = event.durationSec % 60
+            val durationText = if (event.durationSec > 0) {
+                " • ${mins}:${secs.toString().padStart(2, '0')}"
+            } else ""
+            val label = when (event.outcome) {
+                com.example.call.CallOutcome.COMPLETED ->
+                    if (event.isVideo) "📞 Video call$durationText"
+                    else "📞 Voice call$durationText"
+                com.example.call.CallOutcome.MISSED -> "📞 Missed call"
+                com.example.call.CallOutcome.DECLINED -> "📞 Call declined"
+                com.example.call.CallOutcome.CANCELLED -> "📞 Call cancelled"
+                com.example.call.CallOutcome.FAILED -> "📞 Call failed"
+            }
+            val me = myProfileForCalls
+            if (event.groupId.isNotBlank() && me != null) {
+                runCatching {
+                    groupRepository.sendGroupMessage(me, event.groupId, label)
+                }
+            } else if (event.chatId.isNotBlank()) {
+                runCatching {
+                    chatRepository.sendMessage(event.chatId, label)
+                }
+            }
+        }
+    }
+    if (callState.phase != com.example.call.CallPhase.IDLE &&
+        myUidForCalls != null
+    ) {
+        var callPermissionTick by remember { mutableIntStateOf(0) }
+        val callPermissionLauncher = rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract
+                .ActivityResultContracts.RequestMultiplePermissions()
+        ) { callPermissionTick++ }
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false
+            )
+        ) {
+            com.example.call.CallScreen(
+                state = callState,
+                onToggleMute = { com.example.call.CallManager.toggleMute() },
+                onToggleCamera = {
+                    com.example.call.CallManager.toggleCamera()
+                },
+                onFlipCamera = { com.example.call.CallManager.flipCamera() },
+                onToggleSpeaker = {
+                    com.example.call.CallManager.toggleSpeaker()
+                },
+                onEnd = { com.example.call.CallManager.endCall() },
+                onAccept = {
+                    val incoming = callState.incoming
+                    val needed = mutableListOf(
+                        android.Manifest.permission.RECORD_AUDIO
+                    )
+                    if (incoming?.isVideo == true) {
+                        needed.add(android.Manifest.permission.CAMERA)
+                    }
+                    val missing = needed.filter {
+                        androidx.core.content.ContextCompat
+                            .checkSelfPermission(context, it) !=
+                            android.content.pm.PackageManager
+                                .PERMISSION_GRANTED
+                    }
+                    if (missing.isNotEmpty()) {
+                        callPermissionLauncher.launch(
+                            missing.toTypedArray()
+                        )
+                    } else if (incoming != null) {
+                        scope.launch {
+                            com.example.call.CallManager.acceptCall(
+                                context = context.applicationContext,
+                                incoming = incoming,
+                                myUid = myUidForCalls,
+                                myName = myProfileForCalls?.fullName
+                                    ?: "ChatMe user",
+                                myImage = myProfileForCalls?.profileImage
+                                    ?: ""
+                            )
+                        }
+                    }
+                },
+                onDecline = {
+                    callState.incoming?.let {
+                        com.example.call.CallManager
+                            .declineCall(it.callId, myUidForCalls)
+                    }
+                }
+            )
+        }
+    }
+
+    // v1.7 share-target picker: shown once signed in with a profile.
+    val share = pendingShare
+    val me = userProfile
+    if (share != null && me != null && currentAuthUser != null) {
+        var shareTargets by remember(me.uid) {
+            mutableStateOf<List<com.example.ui.components.ShareTarget>>(emptyList())
+        }
+        var shareSending by remember { mutableStateOf(false) }
+        LaunchedEffect(me.uid) {
+            launch {
+                friendRepository.observeFriends(me.uid).collectLatest { friends ->
+                    val friendTargets = friends.map {
+                        com.example.ui.components.ShareTarget(
+                            id = it.friendUid, name = it.friendName,
+                            avatar = it.friendProfileImage, isGroup = false
+                        )
+                    }
+                    shareTargets = friendTargets + shareTargets.filter { it.isGroup }
+                }
+            }
+            launch {
+                groupRepository.observeUserGroups(me.uid).collectLatest { groups ->
+                    val groupTargets = groups.map {
+                        com.example.ui.components.ShareTarget(
+                            id = it.groupId.ifBlank { it.id },
+                            name = it.groupName, avatar = it.groupImage,
+                            isGroup = true
+                        )
+                    }
+                    shareTargets = shareTargets.filter { !it.isGroup } + groupTargets
+                }
+            }
+        }
+        com.example.ui.components.SharePickerDialog(
+            share = share,
+            targets = shareTargets,
+            sending = shareSending,
+            onPick = { target ->
+                if (!shareSending) {
+                    shareSending = true
+                    scope.launch {
+                        var ok = true
+                        try {
+                            if (target.isGroup) {
+                                if (share.text.isNotBlank() && share.uris.isEmpty()) {
+                                    ok = groupRepository.sendGroupMessage(
+                                        me, target.id, share.text
+                                    ).isSuccess
+                                }
+                                for ((index, uri) in share.uris.withIndex()) {
+                                    val up = com.example.data.util
+                                        .AttachmentUploadManager.uploadFile(
+                                            context.applicationContext, uri
+                                        )
+                                    val fr = up.getOrNull()
+                                    if (fr == null) { ok = false; break }
+                                    val caption =
+                                        if (index == 0) share.text else ""
+                                    val res = groupRepository
+                                        .sendGroupMediaMessage(
+                                            sender = me, groupId = target.id,
+                                            fileResult = com.example.data.util
+                                                .ChatMeFileResult(
+                                                    fileId = fr.fileId,
+                                                    fileName = fr.fileName,
+                                                    mimeType = fr.mimeType,
+                                                    fileSize = fr.fileSize,
+                                                    duration = fr.duration,
+                                                    fileUrl = fr.fileUrl,
+                                                    streamUrl = fr.streamUrl,
+                                                    downloadUrl = fr.downloadUrl,
+                                                    thumbnailUrl = fr.thumbnailUrl
+                                                ),
+                                            caption = caption
+                                        )
+                                    if (res.isFailure) { ok = false; break }
+                                }
+                            } else {
+                                val partner = com.example.data.model.User(
+                                    uid = target.id, fullName = target.name,
+                                    profileImage = target.avatar
+                                )
+                                val chatId = chatRepository
+                                    .getOrCreateChat(me, partner).getOrNull()
+                                if (chatId.isNullOrBlank()) {
+                                    ok = false
+                                } else {
+                                    if (share.text.isNotBlank() &&
+                                        share.uris.isEmpty()
+                                    ) {
+                                        ok = chatRepository.sendMessage(
+                                            chatId, share.text
+                                        ).isSuccess
+                                    }
+                                    for ((index, uri) in share.uris.withIndex()) {
+                                        val up = com.example.data.util
+                                            .AttachmentUploadManager.uploadFile(
+                                                context.applicationContext, uri
+                                            )
+                                        val fr = up.getOrNull()
+                                        if (fr == null) { ok = false; break }
+                                        val caption =
+                                            if (index == 0) share.text else ""
+                                        val res = chatRepository
+                                            .sendMediaMessage(
+                                                chatId = chatId,
+                                                fileResult = com.example.data.util
+                                                    .ChatMeFileResult(
+                                                        fileId = fr.fileId,
+                                                        fileName = fr.fileName,
+                                                        mimeType = fr.mimeType,
+                                                        fileSize = fr.fileSize,
+                                                        duration = fr.duration,
+                                                        fileUrl = fr.fileUrl,
+                                                        streamUrl = fr.streamUrl,
+                                                        downloadUrl = fr.downloadUrl,
+                                                        thumbnailUrl = fr.thumbnailUrl
+                                                    ),
+                                                caption = caption
+                                            )
+                                        if (res.isFailure) { ok = false; break }
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            ok = false
+                        }
+                        shareSending = false
+                        android.widget.Toast.makeText(
+                            context,
+                            if (ok) "Bhej diya ✅" else "Share send nahi hua",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        if (ok) onConsumedShare()
+                    }
+                }
+            },
+            onDismiss = { if (!shareSending) onConsumedShare() }
+        )
     }
 }
 

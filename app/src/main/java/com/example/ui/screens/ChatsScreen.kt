@@ -947,9 +947,26 @@ fun ChatsScreen(
         }
 
         viewingStatus?.let { status ->
+            // v1.7: all of that user's live statuses in sequence,
+            // not only the newest one.
+            val userStatuses = statuses.filter { it.uid == status.uid }
+                .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
             StatusViewerDialog(
-                status = status,
-                onDismiss = { viewingStatus = null }
+                statuses = userStatuses.ifEmpty { listOf(status) },
+                startIndex = 0,
+                onDismiss = { viewingStatus = null },
+                currentUserId = currentUser.uid,
+                onStatusSeen = { seen ->
+                    scope.launch {
+                        try {
+                            chatRepository.markStatusSeen(seen.statusId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Seen marking is best-effort.
+                        }
+                    }
+                }
             )
         }
     }
