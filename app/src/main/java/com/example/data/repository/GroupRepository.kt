@@ -210,13 +210,10 @@ class GroupRepository(
                 return it
             }
             try {
-                val archive = keysCol.document("${uid}_v$candidate").get().await()
-                val key = if (archive.exists()) unwrapGroupKeyDoc(archive) else null
-                if (key != null) {
-                    cacheGroupKey(groupId, candidate, key)
-                    groupVersionKeyCache.getOrPut(ck) { ConcurrentHashMap() }[version] = key
-                    return key
-                }
+                // For the current generation the current wrap wins over
+                // the archive: an archive is first-write-wins and can
+                // hold a divergent key from a split-brain mint, while
+                // the current wrap is the one repaired/replaced since.
                 if (candidate == currentVersion) {
                     val current = keysCol.document(uid).get().await()
                     if (current.exists() &&
@@ -225,9 +222,19 @@ class GroupRepository(
                         val currentKey = unwrapGroupKeyDoc(current)
                         if (currentKey != null) {
                             cacheGroupKey(groupId, candidate, currentKey)
+                            groupVersionKeyCache.getOrPut(ck) {
+                                ConcurrentHashMap()
+                            }[version] = currentKey
                             return currentKey
                         }
                     }
+                }
+                val archive = keysCol.document("${uid}_v$candidate").get().await()
+                val key = if (archive.exists()) unwrapGroupKeyDoc(archive) else null
+                if (key != null) {
+                    cacheGroupKey(groupId, candidate, key)
+                    groupVersionKeyCache.getOrPut(ck) { ConcurrentHashMap() }[version] = key
+                    return key
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -268,10 +275,48 @@ class GroupRepository(
         }
     }
 
-    private suspend fun groupKey(
+    /**
+     * Approximate server time, via a serverTimestamp probe on the
+     * group doc's updatedAt (already an allowed field in every update
+     * branch). Claim staleness must not trust either device's clock:
+     * a claimer clock ahead made claims never stale, a takeover clock
+     * behind made them instantly stale. keyRotationClaimedAt stays a
+     * Long of epoch millis, so old app versions keep reading it.
+     * Null when the probe fails (offline/rules); callers fall back to
+     * the device clock, the previous behaviour.
+     */
+    private suspend fun serverNowMillis(
+        groupRef: com.google.firebase.firestore.DocumentReference
+    ): Long? = try {
+        groupRef.update("updatedAt", FieldValue.serverTimestamp()).await()
+        groupRef.get(com.google.firebase.firestore.Source.SERVER).await()
+            .getTimestamp("updatedAt")?.toDate()?.time
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    /** keyRotationClaimedAt as epoch millis, Long or Timestamp. */
+    private fun claimedAtMillis(doc: DocumentSnapshot): Long =
+        when (val v = doc.get("keyRotationClaimedAt")) {
+            is com.google.firebase.Timestamp -> v.toDate().time
+            is Number -> v.toLong()
+            else -> 0L
+        }
+
+    /**
+     * Group key with the generation it belongs to,
+     * captured atomically with the key itself. Callers stamping a
+     * payload keyVersion must use this pair: reading the version
+     * back out of the cache after obtaining the key races a rotation
+     * landing in between and stamps the new version on old-key
+     * ciphertext, which then never decrypts.
+     */
+    private suspend fun groupKeyWithVersion(
         groupId: String,
         createIfMissing: Boolean
-    ): javax.crypto.spec.SecretKeySpec? {
+    ): Pair<Long, javax.crypto.spec.SecretKeySpec>? {
         val ctx = appContext ?: return null
         val uid = auth.currentUser?.uid ?: return null
         val groupRef = db.collection("groups").document(groupId)
@@ -282,7 +327,7 @@ class GroupRepository(
             var version = groupDoc.getLong("keyVersion") ?: 0L
             val cached = groupKeyCache[cacheKey(groupId)]
             if (cached != null && version > 0 && cached.first == version) {
-                return cached.second
+                return cached
             }
             val myDoc = keysCol.document(uid).get().await()
             if (myDoc.exists()) {
@@ -296,13 +341,60 @@ class GroupRepository(
                     return claimPendingRotation(groupId, groupDoc)
                 }
                 if (cached != null && cached.first == wrapVersion) {
-                    return cached.second
+                    return cached
                 }
-                val key = unwrapGroupKeyDoc(myDoc) ?: return null
-                cacheGroupKey(groupId, wrapVersion, key)
-                return key
+                val key = unwrapGroupKeyDoc(myDoc)
+                if (key != null) {
+                    cacheGroupKey(groupId, wrapVersion, key)
+                    return wrapVersion to key
+                }
+                // My current wrap does not unwrap (corrupt, or my
+                // identity key changed since it was wrapped). The
+                // per-version archive may still hold a usable wrap;
+                // if so, restore the current wrap from it. Otherwise
+                // delete my own wrap — rules always allow that — so a
+                // holder's ensureGroupKeyShared re-wraps for me
+                // instead of every holder skipping the same-version
+                // corrupt wrap forever.
+                val archive = keysCol.document("${uid}_v$wrapVersion")
+                    .get().await()
+                val archiveKey = if (archive.exists()) {
+                    unwrapGroupKeyDoc(archive)
+                } else null
+                if (archiveKey != null) {
+                    cacheGroupKey(groupId, wrapVersion, archiveKey)
+                    wrapGroupKeyForMembers(
+                        groupId, archiveKey, wrapVersion, listOf(uid)
+                    )
+                    return wrapVersion to archiveKey
+                }
+                try {
+                    myDoc.reference.delete().await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w(
+                        "GroupRepo", "Corrupt wrap delete skipped: ${e.message}"
+                    )
+                }
+                return null
             }
             if (version > 0L) {
+                // No current wrap, but my archive for this generation
+                // may unwrap (e.g. current wrap was deleted as
+                // corrupt): restore the current wrap from it.
+                val archive = keysCol.document("${uid}_v$version")
+                    .get().await()
+                val archiveKey = if (archive.exists()) {
+                    unwrapGroupKeyDoc(archive)
+                } else null
+                if (archiveKey != null) {
+                    cacheGroupKey(groupId, version, archiveKey)
+                    wrapGroupKeyForMembers(
+                        groupId, archiveKey, version, listOf(uid)
+                    )
+                    return version to archiveKey
+                }
                 // Key exists but no wrap for me; if a rotation/creation
                 // claim is pending and stale/unclaimed, I may mint it.
                 claimPendingRotation(groupId, groupDoc)?.let { return it }
@@ -313,6 +405,8 @@ class GroupRepository(
             val existing = keysCol.limit(1).get().await()
             if (!existing.isEmpty) return null
             requireMember(groupDoc, uid)
+            val claimNow = serverNowMillis(groupRef)
+                ?: System.currentTimeMillis()
             // Claim creation atomically, WITH a pending claim: if I die
             // before wrapping, a stale takeover bumps the version and
             // mints instead of the group staying locked forever.
@@ -330,7 +424,7 @@ class GroupRepository(
                         "keyCreatedBy" to uid,
                         "keyRotationPending" to true,
                         "keyRotationClaimBy" to uid,
-                        "keyRotationClaimedAt" to System.currentTimeMillis(),
+                        "keyRotationClaimedAt" to claimNow,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -339,9 +433,24 @@ class GroupRepository(
             if (!claimed) return null
             val key = com.example.data.util.E2eeManager.newGroupKey()
             cacheGroupKey(groupId, 1L, key)
-            wrapGroupKeyForMembers(groupId, key, 1L, membersOf(groupDoc))
-            clearKeyClaim(groupId, 1L)
-            key
+            val failed = wrapGroupKeyForMembers(
+                groupId, key, 1L, membersOf(groupDoc)
+            )
+            if (uid in failed) {
+                // My own wrap failed: sending with the cached key
+                // would produce messages nobody (including future me)
+                // can read. Drop the cache and leave the claim
+                // pending so the stale takeover remints at v2.
+                groupKeyCache.remove(cacheKey(groupId))
+                return null
+            }
+            // Clear the claim only when every member got a wrap.
+            // Leaving it pending on partial failure is the repair
+            // trigger: ensureGroupKeyShared retries missing wraps
+            // meanwhile, and a stale takeover bumps+remints if a
+            // member is still unwrapped then.
+            if (failed.isEmpty()) clearKeyClaim(groupId, 1L)
+            1L to key
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -368,11 +477,27 @@ class GroupRepository(
     private suspend fun claimPendingRotation(
         groupId: String,
         knownDoc: DocumentSnapshot
-    ): javax.crypto.spec.SecretKeySpec? {
+    ): Pair<Long, javax.crypto.spec.SecretKeySpec>? {
         val uid = auth.currentUser?.uid ?: return null
         if (knownDoc.getBoolean("keyRotationPending") != true) return null
         if (uid !in membersOf(knownDoc)) return null
+        // Fast path: a claim that is clearly live even allowing for
+        // device-clock skew needs no server-time probe write (this
+        // runs on message snapshots while waiting for a rotation).
+        // Skipping can only delay a takeover by the skew amount,
+        // never make it early; the probe+transaction below decides
+        // every borderline case on server time.
+        val knownClaimBy = knownDoc.getString("keyRotationClaimBy").orEmpty()
+        if (knownClaimBy.isNotBlank()) {
+            val ageMs = System.currentTimeMillis() - claimedAtMillis(knownDoc)
+            if (ageMs in -300_000L..120_000L) return null
+        }
         val groupRef = db.collection("groups").document(groupId)
+        // Server time for both the staleness test and the new claim
+        // stamp, so neither the claimer's nor my device clock can
+        // make a claim immortal or instantly stale.
+        val claimNow = serverNowMillis(groupRef)
+            ?: System.currentTimeMillis()
         var claimedVersion = 0L
         var members: List<String> = emptyList()
         val claimed = try {
@@ -386,8 +511,16 @@ class GroupRepository(
                 members = membersOf(snap)
                 if (uid !in members) return@runTransaction false
                 val claimBy = snap.getString("keyRotationClaimBy").orEmpty()
-                val claimedAt = snap.getLong("keyRotationClaimedAt") ?: 0L
-                val stale = System.currentTimeMillis() - claimedAt > 120_000L
+                val claimedAt = claimedAtMillis(snap)
+                // A claimedAt far in the future can only be a legacy
+                // claim stamped by a skewed device clock; treat it
+                // as stale instead of waiting for server time to
+                // catch up with that clock. The takeover bumps the
+                // version, so a still-live legacy claimer wrapping
+                // at the old version cannot split the group.
+                val stale = claimedAt == 0L ||
+                    claimNow - claimedAt > 120_000L ||
+                    claimedAt - claimNow > 300_000L
                 if (claimBy.isNotBlank() && !stale) {
                     // A live claimer (possibly me in another flow) owns
                     // this version; adopt their key via wrap instead.
@@ -402,7 +535,7 @@ class GroupRepository(
                         "keyVersion" to claimedVersion,
                         "keyRotationPending" to true,
                         "keyRotationClaimBy" to uid,
-                        "keyRotationClaimedAt" to System.currentTimeMillis(),
+                        "keyRotationClaimedAt" to claimNow,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -416,37 +549,106 @@ class GroupRepository(
         if (!claimed) return null
         val newKey = com.example.data.util.E2eeManager.newGroupKey()
         cacheGroupKey(groupId, claimedVersion, newKey)
-        wrapGroupKeyForMembers(groupId, newKey, claimedVersion, members)
-        clearKeyClaim(groupId, claimedVersion)
-        return newKey
+        val failed = wrapGroupKeyForMembers(
+            groupId, newKey, claimedVersion, members
+        )
+        if (uid in failed) {
+            // Own wrap failed: never send with a key only my cache
+            // holds. Claim stays pending for a stale takeover.
+            groupKeyCache.remove(cacheKey(groupId))
+            return null
+        }
+        if (failed.isEmpty()) clearKeyClaim(groupId, claimedVersion)
+        return claimedVersion to newKey
     }
 
     /**
-     * Wrap [key] for members who have no wrap at [version] yet. Writes
-     * the current wrap keys/{uid} AND the per-version archive
-     * keys/{uid}_v{version} in one transaction, so pre-rotation
-     * history stays decryptable after later rotations. Never
-     * overwrites a current wrap of the same/newer version, and never
-     * overwrites an existing archive (first wrap of a version wins).
-     * Returns wraps written.
+     * Verify an existing same-version wrap actually holds [key].
+     * True = holds it, false = corrupt/wrong key, null = cannot tell
+     * from here (wrapped by a third party for another member: only
+     * the recipient can unwrap it, and their groupKey self-repair
+     * deletes a wrap that does not unwrap).
+     */
+    private suspend fun verifyExistingWrap(
+        doc: DocumentSnapshot,
+        memberUid: String,
+        key: javax.crypto.spec.SecretKeySpec
+    ): Boolean? {
+        val ctx = appContext ?: return null
+        val uid = auth.currentUser?.uid ?: return null
+        val raw = com.example.data.util.E2eeManager.rawKeyB64(key)
+        if (memberUid == uid) {
+            val unwrapped = unwrapGroupKeyDoc(doc) ?: return false
+            return com.example.data.util.E2eeManager
+                .rawKeyB64(unwrapped) == raw
+        }
+        if (doc.getString("wrappedBy").orEmpty() != uid) return null
+        // I wrapped it, so the pairwise shared secret decrypts it.
+        val pub = db.collection("users").document(memberUid).get().await()
+            .getString("publicKey").orEmpty()
+        if (pub.isBlank()) return null
+        val shared = com.example.data.util.E2eeManager.sharedKey(ctx, pub)
+            ?: return null
+        val plain = com.example.data.util.E2eeManager.decrypt(
+            shared,
+            doc.getString("wrappedKey").orEmpty(),
+            doc.getString("iv").orEmpty()
+        )
+        return plain != null && plain == raw
+    }
+
+    /**
+     * Wrap [key] for [memberUids] at [version]. Writes the current
+     * wrap keys/{uid} AND the per-version archive keys/{uid}_v{version}
+     * in one transaction, so pre-rotation history stays decryptable
+     * after later rotations. A newer wrap is never overwritten. A
+     * same-version wrap is verified where possible (see
+     * [verifyExistingWrap]): a corrupt/wrong-key one is deleted and
+     * rewritten — rules forbid same-version overwrite but allow
+     * deleting my own wrap (and an admin deleting any), so repair of
+     * another member's wrap by a non-admin reports failure and the
+     * recipient's self-repair / a rotation takeover fixes it. An
+     * existing archive is never overwritten (first wrap wins).
+     * Returns the uids still unwrapped after one retry pass, so
+     * minters can keep the rotation claim pending instead of
+     * clearing it over a partial wrap.
      */
     private suspend fun wrapGroupKeyForMembers(
         groupId: String,
         key: javax.crypto.spec.SecretKeySpec,
         version: Long,
         memberUids: List<String>
-    ): Int {
-        val ctx = appContext ?: return 0
-        val uid = auth.currentUser?.uid ?: return 0
+    ): Set<String> {
+        val targets = memberUids.distinct()
+        val ctx = appContext ?: return targets.toSet()
+        val uid = auth.currentUser?.uid ?: return targets.toSet()
         val keysCol = db.collection("groups").document(groupId).collection("keys")
-        var written = 0
-        for (memberUid in memberUids.distinct()) {
-            try {
+
+        suspend fun wrapOne(memberUid: String): Boolean {
+            return try {
                 val existingWrap = keysCol.document(memberUid).get().await()
-                if (existingWrap.exists() &&
-                    (existingWrap.getLong("keyVersion") ?: 1L) >= version
-                ) {
-                    continue
+                if (existingWrap.exists()) {
+                    val existingVersion =
+                        existingWrap.getLong("keyVersion") ?: 1L
+                    if (existingVersion > version) return true
+                    if (existingVersion == version) {
+                        when (verifyExistingWrap(existingWrap, memberUid, key)) {
+                            true -> return true
+                            // Unverifiable from here: assume it works;
+                            // the recipient deletes it if it does not
+                            // unwrap for them.
+                            null -> return true
+                            false -> {
+                                // Corrupt/wrong key at this version.
+                                // Delete first (same-version overwrite
+                                // is rule-denied), then write fresh
+                                // below. If the delete is denied
+                                // (another member's wrap, I am not
+                                // admin) this member stays failed.
+                                existingWrap.reference.delete().await()
+                            }
+                        }
+                    }
                 }
                 val pub = if (memberUid == uid) {
                     com.example.data.util.E2eeManager.ensureKeyPair(ctx)
@@ -455,7 +657,10 @@ class GroupRepository(
                         .getString("publicKey").orEmpty()
                 }
                 val shared = com.example.data.util.E2eeManager.sharedKey(ctx, pub)
-                    ?: continue // no public key yet; ensureGroupKeyShared retries
+                    // No public key yet; ensureGroupKeyShared retries
+                    // once they publish one. Still a failure for the
+                    // minter's claim decision.
+                    ?: return false
                 val wrapped = com.example.data.util.E2eeManager.encrypt(
                     shared, com.example.data.util.E2eeManager.rawKeyB64(key)
                 )
@@ -467,7 +672,7 @@ class GroupRepository(
                     "uid" to memberUid,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                val didWrite = db.runTransaction { tx ->
+                db.runTransaction { tx ->
                     val ref = keysCol.document(memberUid)
                     val archiveRef = keysCol.document("${memberUid}_v$version")
                     val snap = tx.get(ref)
@@ -483,7 +688,9 @@ class GroupRepository(
                         tx.get(oldArchiveRef)
                     } else null
                     if (snap.exists() && snapVersion >= version) {
-                        return@runTransaction false
+                        // Raced with another wrapper at this/newer
+                        // version; their wrap stands.
+                        return@runTransaction true
                     }
                     if (oldArchive != null && !oldArchive.exists()) {
                         val oldFields = snap.data?.toMutableMap()
@@ -497,14 +704,21 @@ class GroupRepository(
                     if (!archive.exists()) tx.set(archiveRef, fields)
                     true
                 }.await()
-                if (didWrite) written++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 android.util.Log.w("GroupRepo", "Key wrap skipped: ${e.message}")
+                false
             }
         }
-        return written
+
+        var failed = targets.filterNot { wrapOne(it) }
+        if (failed.isNotEmpty()) {
+            // One retry pass for transient failures before the
+            // minter decides whether the claim can clear.
+            failed = failed.filterNot { wrapOne(it) }
+        }
+        return failed.toSet()
     }
 
     suspend fun ensureGroupKeyShared(groupId: String, force: Boolean = false) {
@@ -513,8 +727,8 @@ class GroupRepository(
         if (!force && System.currentTimeMillis() - last < 60_000L) return
         keyShareAttemptAt[cacheKey(groupId)] = System.currentTimeMillis()
         try {
-            val key = groupKey(groupId, createIfMissing = false) ?: return
-            val version = groupKeyCache[cacheKey(groupId)]?.first ?: return
+            val (version, key) =
+                groupKeyWithVersion(groupId, createIfMissing = false) ?: return
             val groupDoc = groupDocOrThrow(groupId)
             wrapGroupKeyForMembers(groupId, key, version, membersOf(groupDoc))
         } catch (e: CancellationException) {
@@ -530,8 +744,11 @@ class GroupRepository(
         text: String
     ): Boolean {
         if (text.isBlank()) return false
-        val key = groupKey(groupId, createIfMissing = true)
-        if (key == null) {
+        // Version and key as one pair: stamping a cache-read version
+        // here could label old-key ciphertext with a newer rotation's
+        // version and make it permanently undecryptable.
+        val keyWithVersion = groupKeyWithVersion(groupId, createIfMissing = true)
+        if (keyWithVersion == null) {
             // Never silently downgrade to plaintext in a group that has a
             // key (or a creation claim) — fail with a clear, retryable error.
             if (appContext != null) {
@@ -552,13 +769,14 @@ class GroupRepository(
             }
             return false
         }
+        val (keyVersion, key) = keyWithVersion
         ensureGroupKeyShared(groupId)
         val enc = com.example.data.util.E2eeManager.encrypt(key, text)
         payload["text"] = ""
         payload["encrypted"] = true
         payload["encText"] = enc.cipherB64
         payload["encIv"] = enc.ivB64
-        payload["keyVersion"] = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
+        payload["keyVersion"] = keyVersion
         payload["replyToText"] =
             if ((payload["replyToText"] as? String).isNullOrBlank()) "" else "🔒"
         return true
@@ -724,7 +942,10 @@ class GroupRepository(
                             // Existing members re-wrap for anyone missing the
                             // key (join/approve/late key) — throttled.
                             ensureGroupKeyShared(groupId)
-                            val currentKey = groupKey(groupId, createIfMissing = false)
+                            val currentKeyWithVersion = groupKeyWithVersion(
+                                groupId, createIfMissing = false
+                            )
+                            val currentKey = currentKeyWithVersion?.second
                             val raw = snapshot.documents.mapNotNull { doc ->
                                 runCatching { doc.toObject(GroupMessage::class.java) }
                                     .getOrNull()?.let {
@@ -738,7 +959,7 @@ class GroupRepository(
                             // Decrypt each message with ITS key generation:
                             // pre-rotation history uses archived wraps.
                             val currentVersion =
-                                groupKeyCache[cacheKey(groupId)]?.first
+                                currentKeyWithVersion?.first
                                     ?: raw.maxOfOrNull { it.keyVersion } ?: 0L
                             val keysByVersion = mutableMapOf<Long, javax.crypto.spec.SecretKeySpec?>()
                             for (version in raw
@@ -805,8 +1026,19 @@ class GroupRepository(
         }
     }
 
-    /** Mark recent incoming group messages seen by me (seenBy), clear unread. */
-    suspend fun markGroupMessagesSeen(groupId: String) {
+    /**
+     * Mark incoming group messages seen by me (seenBy), clear unread.
+     * UI contract: call with the default [maxPages] when the group
+     * chat is opened/foregrounded; for a new incoming message while
+     * it stays open, call with maxPages = 1 (newest page only)
+     * instead of re-paging history. Safe to call repeatedly. Pages
+     * newest-first (up to 10 x 400) instead of only the latest 100,
+     * so a long absence does not leave older messages permanently
+     * unseen. The global `seen` flag is set only once every other
+     * current member is in seenBy — one member viewing must not
+     * mark it seen for all.
+     */
+    suspend fun markGroupMessagesSeen(groupId: String, maxPages: Int = 10) {
         val uid = auth.currentUser?.uid ?: return
         if (groupId.isBlank()) return
         clearGroupUnreadCount(groupId, uid)
@@ -814,30 +1046,63 @@ class GroupRepository(
             return
         }
         try {
-            val docs = db.collection("groups").document(groupId)
+            val groupDoc = groupDocOrThrow(groupId)
+            requireMember(groupDoc, uid)
+            val members = membersOf(groupDoc)
+            val messagesCol = db.collection("groups").document(groupId)
                 .collection("messages")
-                .orderBy("timestamp", Query.Direction.DESCENDING)
-                .limit(100)
-                .get().await()
-            val batch = db.batch()
-            var count = 0
-            for (doc in docs.documents) {
-                if (doc.getString("senderId") == uid) continue
-                @Suppress("UNCHECKED_CAST")
-                val seenBy = (doc.get("seenBy") as? List<String>) ?: emptyList()
-                if (uid !in seenBy) {
-                    batch.update(
-                        doc.reference,
-                        mapOf(
-                            "seenBy" to FieldValue.arrayUnion(uid),
-                            "seen" to true,
-                            "delivered" to true
-                        )
+            var lastDoc: DocumentSnapshot? = null
+            for (page in 0 until maxPages.coerceIn(1, 10)) {
+                var query = messagesCol
+                    .orderBy("timestamp", Query.Direction.DESCENDING)
+                    .limit(400)
+                lastDoc?.let { query = query.startAfter(it) }
+                val docs = query.get().await()
+                if (docs.isEmpty) break
+                val updates = mutableListOf<Pair<DocumentSnapshot, Map<String, Any>>>()
+                for (doc in docs.documents) {
+                    val senderId = doc.getString("senderId").orEmpty()
+                    if (senderId == uid) continue
+                    if (doc.getBoolean("deleted") == true) continue
+                    val seenBy = (doc.get("seenBy") as? List<*>)
+                        ?.mapNotNull { it?.toString() } ?: emptyList()
+                    if (uid in seenBy) continue
+                    val allSeen = members
+                        .filter { it != senderId }
+                        .all { it == uid || it in seenBy }
+                    updates += doc to mapOf(
+                        "seenBy" to FieldValue.arrayUnion(uid),
+                        "seen" to allSeen,
+                        "delivered" to true
                     )
-                    count++
                 }
+                if (updates.isNotEmpty()) {
+                    try {
+                        val batch = db.batch()
+                        updates.forEach { (doc, fields) ->
+                            batch.update(doc.reference, fields)
+                        }
+                        batch.commit().await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // One doc deleted mid-page fails the whole
+                        // batch; fall back to per-doc updates so the
+                        // rest of the page is still marked.
+                        for ((doc, fields) in updates) {
+                            try {
+                                doc.reference.update(fields).await()
+                            } catch (e2: CancellationException) {
+                                throw e2
+                            } catch (e2: Exception) {
+                                // Deleted/denied doc: skip it.
+                            }
+                        }
+                    }
+                }
+                lastDoc = docs.documents.lastOrNull()
+                if (docs.size() < 400) break
             }
-            if (count > 0) batch.commit().await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1316,10 +1581,10 @@ class GroupRepository(
             }.await()
             // Re-wrap the group E2EE key for new members if I have it.
             try {
-                groupKey(groupId, createIfMissing = false)?.let { key ->
-                    val version = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
-                    wrapGroupKeyForMembers(groupId, key, version, toAdd)
-                }
+                groupKeyWithVersion(groupId, createIfMissing = false)
+                    ?.let { (version, key) ->
+                        wrapGroupKeyForMembers(groupId, key, version, toAdd)
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1386,9 +1651,18 @@ class GroupRepository(
             // transaction's own version check makes this unused.
             val hasLegacyWraps = (doc.getLong("keyVersion") ?: 0L) == 0L &&
                 !ref.collection("keys").limit(1).get().await().isEmpty
+            // Server time for the rotation claim stamp (see
+            // serverNowMillis); only the admin-removal path claims.
+            val claimNow = if (!isSelf) {
+                serverNowMillis(ref) ?: System.currentTimeMillis()
+            } else 0L
             var remaining: List<String> = emptyList()
             var newVersion = 0L
             var iAmRotator = false
+            // Invite code as of the removal transaction, for the
+            // last-member cleanup: the pre-read doc may be stale if
+            // the code rotated since.
+            var inviteCodeAtRemoval = ""
             db.runTransaction { tx ->
                 val snap = tx.get(ref)
                 if (!snap.exists()) throw IllegalStateException("Group nahi mila")
@@ -1409,6 +1683,7 @@ class GroupRepository(
                 }
                 val members = membersNow.filter { it != memberUid }
                 remaining = members
+                inviteCodeAtRemoval = snap.getString("inviteCode").orEmpty()
                 // Only the departing member leaves adminIds (stale
                 // non-member entries are dropped too, so a re-added
                 // ex-admin never silently regains admin). The single
@@ -1471,7 +1746,7 @@ class GroupRepository(
                     updates["keyRotationPending"] = true
                     updates["keyRotationClaimBy"] = if (iAmRotator) uid else ""
                     updates["keyRotationClaimedAt"] =
-                        if (iAmRotator) System.currentTimeMillis() else 0L
+                        if (iAmRotator) claimNow else 0L
                 }
                 tx.update(ref, updates)
                 null
@@ -1498,7 +1773,7 @@ class GroupRepository(
             }
 
             if (remaining.isEmpty()) {
-                deleteGroupInternal(groupId, doc.getString("inviteCode").orEmpty())
+                deleteGroupInternal(groupId, inviteCodeAtRemoval)
                 groupKeyCache.remove(cacheKey(groupId))
                 groupVersionKeyCache.remove(cacheKey(groupId))
                 return Result.success(Unit)
@@ -1507,13 +1782,21 @@ class GroupRepository(
             if (iAmRotator && appContext != null) {
                 // I claimed this version in the removal transaction:
                 // mint + wrap for remaining members only, then clear
-                // my claim. Members missing a wrap are retried by
-                // ensureGroupKeyShared. If I die mid-wrap, the stale
-                // takeover bumps the version instead of split-braining.
+                // my claim — but only if every wrap landed. On
+                // partial failure the claim stays pending:
+                // ensureGroupKeyShared retries missing wraps, and a
+                // stale takeover bumps+remints if still unwrapped.
+                // If my own wrap failed, drop the cached key so I
+                // never send messages only my cache can read.
                 val newKey = com.example.data.util.E2eeManager.newGroupKey()
                 cacheGroupKey(groupId, newVersion, newKey)
-                wrapGroupKeyForMembers(groupId, newKey, newVersion, remaining)
-                clearKeyClaim(groupId, newVersion)
+                val failed = wrapGroupKeyForMembers(
+                    groupId, newKey, newVersion, remaining
+                )
+                if (uid in failed) {
+                    groupKeyCache.remove(cacheKey(groupId))
+                }
+                if (failed.isEmpty()) clearKeyClaim(groupId, newVersion)
             } else if (isSelf) {
                 groupKeyCache.remove(cacheKey(groupId))
                 groupVersionKeyCache.remove(cacheKey(groupId))
@@ -1545,10 +1828,42 @@ class GroupRepository(
         return removeMemberFromGroup(groupId, uid, successorUid)
     }
 
-    private suspend fun deleteGroupInternal(groupId: String, inviteCode: String) {
+    /**
+     * Delete the group doc, its messages/keys and its invite lookup.
+     * [knownInviteCode] is only a hint (e.g. captured in the removal
+     * transaction): the code is re-read fresh here and again before
+     * the lookup delete, so a rotation since the caller's pre-read
+     * cannot orphan the live lookup. Failures propagate and the
+     * group doc is deleted last, only after the lookup and
+     * subcollections are gone, so a failed delete stays retryable
+     * instead of leaving an orphaned lookup pointing at a deleted
+     * group. The one tolerated failure is the deleting flag on an
+     * already-empty group: rules deny that update to the last
+     * leaver (no longer a member/admin), and with no members nobody
+     * can send or rotate the code; the invite lookup is deleted
+     * before the sweep so nobody can join the shell either.
+     */
+    private suspend fun deleteGroupInternal(groupId: String, knownInviteCode: String) {
         val ref = db.collection("groups").document(groupId)
-        // Block sends while deleting so messages cannot be recreated
-        // after the sweep.
+        val fresh = ref.get().await()
+        if (!fresh.exists()) {
+            // Group already gone; still remove a lookup that points
+            // at it so the code cannot resurrect anything.
+            if (knownInviteCode.isNotBlank()) {
+                val lookup = db.collection("groupInvites")
+                    .document(knownInviteCode).get().await()
+                if (lookup.getString("groupId") == groupId) {
+                    lookup.reference.delete().await()
+                }
+            }
+            groupKeyCache.remove(cacheKey(groupId))
+            groupVersionKeyCache.remove(cacheKey(groupId))
+            return
+        }
+        val hasMembers = membersOf(fresh).isNotEmpty()
+        // Block sends/joins/rotations while deleting so messages
+        // cannot be recreated after the sweep. Fatal when members
+        // remain; best-effort on the empty shell (see above).
         try {
             ref.update(
                 mapOf(
@@ -1559,7 +1874,23 @@ class GroupRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (hasMembers) throw e
             android.util.Log.w("GroupRepo", "Deleting flag skipped: ${e.message}")
+        }
+        // Invite lookup first, from a fresh read: after this, join
+        // by code fails even while the sweep is still running.
+        val codes = linkedSetOf<String>()
+        if (knownInviteCode.isNotBlank()) codes += knownInviteCode
+        ref.get().await().getString("inviteCode")
+            ?.takeIf { it.isNotBlank() }?.let { codes += it }
+        for (code in codes) {
+            val lookup = db.collection("groupInvites").document(code)
+                .get().await()
+            // Only delete a lookup that still points at this group;
+            // a rotated/reused code belonging elsewhere is not ours.
+            if (lookup.exists() && lookup.getString("groupId") == groupId) {
+                lookup.reference.delete().await()
+            }
         }
         for (sub in listOf("messages", "keys")) {
             var passes = 0
@@ -1572,14 +1903,15 @@ class GroupRepository(
                 batch.commit().await()
                 if (docs.size() < 400) break
             }
-        }
-        if (inviteCode.isNotBlank()) {
-            try {
-                db.collection("groupInvites").document(inviteCode).delete().await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("GroupRepo", "Invite delete skipped: ${e.message}")
+            // Never delete the group doc over a non-empty
+            // subcollection: Firestore does not cascade, and the
+            // orphans would be unreachable. Throwing leaves the
+            // deleting shell retryable.
+            val leftover = ref.collection(sub).limit(1).get().await()
+            if (!leftover.isEmpty) {
+                throw IllegalStateException(
+                    "Group delete adhura hai, dobara try karo"
+                )
             }
         }
         ref.delete().await()
@@ -1921,8 +2253,18 @@ class GroupRepository(
     ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
-            val clean = options.map { it.trim().take(80) }
-                .filter { it.isNotEmpty() }.distinct().take(6)
+            // Case-insensitive dedupe ("Yes"/"yes" are one option,
+            // first spelling kept), matching the UI dialog. More
+            // than 6 options is an error, never a silent truncation
+            // of options 7+.
+            val trimmed = options.map { it.trim().take(80) }
+                .filter { it.isNotEmpty() }
+            if (trimmed.size > 6) {
+                return Result.failure(
+                    IllegalStateException("Poll me zyada se zyada 6 options")
+                )
+            }
+            val clean = trimmed.distinctBy { it.lowercase() }
             if (question.isBlank() || clean.size < 2) {
                 return Result.failure(
                     IllegalStateException("Poll me question aur kam se kam 2 alag options chahiye")
@@ -2060,12 +2402,65 @@ class GroupRepository(
             val groupRef = db.collection("groups").document(groupId)
             val doc = groupDocOrThrow(groupId)
             requireMember(doc, uid)
+            if (doc.getBoolean("deleting") == true) {
+                return Result.failure(
+                    IllegalStateException("Group delete ho raha hai")
+                )
+            }
             val existing = doc.getString("inviteCode").orEmpty()
             if (existing.isNotBlank()) {
-                val lookup = db.collection("groupInvites").document(existing)
-                    .get().await()
+                val lookupRef = db.collection("groupInvites").document(existing)
+                val lookup = lookupRef.get().await()
                 if (lookup.exists() && lookup.getString("groupId") == groupId) {
-                    return Result.success(existing)
+                    val expiresAt = lookup.getTimestamp("expiresAt")
+                    val expired = expiresAt != null &&
+                        expiresAt.toDate().time < System.currentTimeMillis()
+                    if (!expired) return Result.success(existing)
+                    // Expired lookup: returning the code as-is hands
+                    // the admin a code joinGroupByInvite rejects.
+                    // Renewing resurrects it, so admin-only, in a
+                    // transaction that rechecks the group still
+                    // carries this code (not revoked/rotated since).
+                    if (!isAdmin(doc, uid)) {
+                        return Result.failure(
+                            IllegalStateException(
+                                "Invite code expire ho gaya, admin se naya banwao"
+                            )
+                        )
+                    }
+                    val renewed = db.runTransaction { tx ->
+                        val group = tx.get(groupRef)
+                        val current = tx.get(lookupRef)
+                        if (!group.exists() ||
+                            group.getString("inviteCode").orEmpty() != existing ||
+                            group.getBoolean("deleting") == true ||
+                            !current.exists() ||
+                            current.getString("groupId") != groupId
+                        ) {
+                            return@runTransaction false
+                        }
+                        tx.update(
+                            lookupRef,
+                            mapOf(
+                                "expiresAt" to com.google.firebase.Timestamp(
+                                    java.util.Date(
+                                        System.currentTimeMillis() +
+                                            7L * 24 * 3600_000L
+                                    )
+                                )
+                            )
+                        )
+                        true
+                    }.await()
+                    return if (renewed) {
+                        Result.success(existing)
+                    } else {
+                        Result.failure(
+                            IllegalStateException(
+                                "Invite code badal gaya, dobara try karo"
+                            )
+                        )
+                    }
                 }
                 if (!lookup.exists()) {
                     // Repairing a missing lookup resurrects the code, so
@@ -2110,7 +2505,9 @@ class GroupRepository(
                     if (lookup.exists()) return@runTransaction false
                     val group = tx.get(groupRef)
                     if (!group.exists()) throw IllegalStateException("Group nahi mila")
-                    if (group.getString("inviteCode").orEmpty() != existing) {
+                    if (group.getString("inviteCode").orEmpty() != existing ||
+                        group.getBoolean("deleting") == true
+                    ) {
                         return@runTransaction false
                     }
                     tx.set(
@@ -2194,23 +2591,46 @@ class GroupRepository(
             if (cleanCode.isBlank()) {
                 return Result.failure(IllegalStateException("Invite code galat hai"))
             }
-            val invite = db.collection("groupInvites")
-                .document(cleanCode).get().await()
+            val inviteRef = db.collection("groupInvites").document(cleanCode)
+            // Pre-read only to learn which group doc to transact on;
+            // every validity check is repeated inside the transaction
+            // on the server copies, so a revoke/rotate/expire landing
+            // between this read and the transaction still blocks the
+            // join, and an orphaned lookup whose code the group no
+            // longer carries never joins.
+            val invite = inviteRef.get().await()
             val groupId = invite.getString("groupId")
                 ?: return Result.failure(IllegalStateException("Invite code galat hai"))
-            val expiresAt = invite.getTimestamp("expiresAt")
-            if (expiresAt != null &&
-                expiresAt.toDate().time < System.currentTimeMillis()
-            ) {
-                return Result.failure(IllegalStateException("Invite code expire ho gaya"))
-            }
             val ref = db.collection("groups").document(groupId)
             var outcome = "joined"
-            // Transaction: membership + count + pending, no drift on races.
+            // Transaction: invite validity + membership + count +
+            // pending, no drift on races.
             db.runTransaction { tx ->
+                val inviteNow = tx.get(inviteRef)
                 val snap = tx.get(ref)
                 if (!snap.exists()) throw IllegalStateException("Group nahi mila")
+                if (!inviteNow.exists() ||
+                    inviteNow.getString("groupId") != groupId ||
+                    snap.getString("inviteCode").orEmpty() != cleanCode
+                ) {
+                    throw IllegalStateException("Invite code galat hai")
+                }
+                val expiresAt = inviteNow.getTimestamp("expiresAt")
+                if (expiresAt != null &&
+                    expiresAt.toDate().time < System.currentTimeMillis()
+                ) {
+                    throw IllegalStateException("Invite code expire ho gaya")
+                }
+                if (snap.getBoolean("deleting") == true) {
+                    throw IllegalStateException("Group delete ho raha hai")
+                }
                 val members = membersOf(snap)
+                if (members.isEmpty()) {
+                    // Empty shell (last member left, cleanup pending
+                    // or failed): never joinable, even if its invite
+                    // lookup has not been deleted yet.
+                    throw IllegalStateException("Group nahi mila")
+                }
                 if (uid in members) {
                     outcome = "joined"
                     return@runTransaction null
@@ -2226,11 +2646,21 @@ class GroupRepository(
                             "Admin dobara add kare tabhi join hoga."
                     )
                 }
+                @Suppress("UNCHECKED_CAST")
+                val pending = ((snap.get("pendingMembers") as? List<String>)
+                    ?: emptyList()).filter { it.isNotBlank() }.distinct()
                 if (snap.getBoolean("joinApprovalRequired") == true) {
-                    @Suppress("UNCHECKED_CAST")
-                    val pending = ((snap.get("pendingMembers") as? List<String>)
-                        ?: emptyList())
                     if (uid !in pending) {
+                        // Cap the pending list: distinct joiners must
+                        // not be able to grow the group doc without
+                        // bound. (A rejected-member cooldown needs a
+                        // new field + rules change; not faked here.)
+                        if (pending.size >= 100) {
+                            throw IllegalStateException(
+                                "Pending list full hai, admin se bolo pehle " +
+                                    "purani requests clear kare"
+                            )
+                        }
                         tx.update(
                             ref,
                             mapOf(
@@ -2245,15 +2675,12 @@ class GroupRepository(
                     if (updated.size > 256) {
                         throw IllegalStateException("Group full hai")
                     }
-                    @Suppress("UNCHECKED_CAST")
-                    val pending = ((snap.get("pendingMembers") as? List<String>)
-                        ?: emptyList()).filter { it != uid }
                     tx.update(
                         ref,
                         mapOf(
                             "members" to updated,
                             "memberCount" to updated.size.toLong(),
-                            "pendingMembers" to pending,
+                            "pendingMembers" to pending.filter { it != uid },
                             "memberJoinedAt" to memberJoinedAtOf(snap) +
                                 (uid to System.currentTimeMillis()),
                             "updatedAt" to FieldValue.serverTimestamp()
@@ -2340,12 +2767,12 @@ class GroupRepository(
             if (approve) {
                 // Approver re-wraps the group key for the new member.
                 try {
-                    groupKey(groupId, createIfMissing = false)?.let { key ->
-                        val version = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
-                        wrapGroupKeyForMembers(
-                            groupId, key, version, listOf(memberUid)
-                        )
-                    }
+                    groupKeyWithVersion(groupId, createIfMissing = false)
+                        ?.let { (version, key) ->
+                            wrapGroupKeyForMembers(
+                                groupId, key, version, listOf(memberUid)
+                            )
+                        }
                     ensureGroupKeyShared(groupId, force = true)
                 } catch (e: CancellationException) {
                     throw e
