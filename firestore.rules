@@ -280,9 +280,15 @@ service cloud.firestore {
         && request.resource.data.get('uid', '') == uid()
         && request.resource.data.get('userId', '') == handle;
 
-      // Username change frees the old handle (same transaction).
+      // Username change frees the old handle (same transaction): only
+      // the owner, and only when their profile no longer claims this
+      // handle after the transaction commits (getAfter), so a handle
+      // still in use cannot be deleted out from under the profile.
       allow delete: if signedIn()
-        && resource.data.get('uid', '') == uid();
+        && resource.data.get('uid', '') == uid()
+        && (!existsAfter(/databases/$(database)/documents/users/$(uid()))
+            || getAfter(/databases/$(database)/documents/users/$(uid()))
+                .data.get('userId', '') != handle);
     }
 
     // ---------------- FRIEND REQUESTS ----------------
