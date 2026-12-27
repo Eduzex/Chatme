@@ -35,7 +35,7 @@ import javax.crypto.spec.SecretKeySpec
 object E2eeManager {
     private const val ALIAS = "chatme_e2ee_v1"
     private const val PREFS = "chatme_e2ee"
-    private var cachedPublicKeyB64: String? = null
+    @Volatile private var cachedPublicKeyB64: String? = null
 
     @Synchronized
     fun ensureKeyPair(context: Context): String {
@@ -135,14 +135,77 @@ object E2eeManager {
         )
     }
 
+    /**
+     * Decrypt, or null on any failure (wrong/rotated key, corrupt or
+     * truncated ciphertext/IV). Never throws and never returns partial
+     * plaintext: GCM tag verification makes failure all-or-nothing.
+     */
     fun decrypt(key: SecretKeySpec, cipherB64: String, ivB64: String): String? = try {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(
-            Cipher.DECRYPT_MODE, key,
-            GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
-        )
-        String(cipher.doFinal(Base64.decode(cipherB64, Base64.NO_WRAP)), Charsets.UTF_8)
+        if (cipherB64.isBlank() || ivB64.isBlank()) {
+            null
+        } else {
+            val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+            val ct = Base64.decode(cipherB64, Base64.NO_WRAP)
+            if (iv.size != 12 || ct.isEmpty()) {
+                null
+            } else {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                String(cipher.doFinal(ct), Charsets.UTF_8)
+            }
+        }
     } catch (e: Exception) { null }
+
+    /** Human-comparable fingerprint of a public key (safety number). */
+    fun keyFingerprint(publicKeyB64: String): String {
+        if (publicKeyB64.isBlank()) return ""
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(Base64.decode(publicKeyB64, Base64.NO_WRAP))
+            digest.take(16).joinToString("") { "%02X".format(it) }
+                .chunked(4).joinToString(" ")
+        } catch (e: Exception) { "" }
+    }
+
+    /**
+     * Records the partner public key seen on this device. Returns true
+     * when it DIFFERS from the previously recorded key for [partnerUid]
+     * (reinstall / new phone / key substitution) so UI can show a
+     * "security code changed" notice. First sighting records silently.
+     * The changed flag stays set until [acknowledgePartnerKeyChange].
+     */
+    @Synchronized
+    fun notePartnerKey(context: Context, partnerUid: String, publicKeyB64: String): Boolean {
+        if (partnerUid.isBlank() || publicKeyB64.isBlank()) return false
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val seenKey = "partner_key_$partnerUid"
+        val previous = prefs.getString(seenKey, null)
+        if (previous == publicKeyB64) {
+            return prefs.getBoolean("partner_key_changed_$partnerUid", false)
+        }
+        val changed = previous != null
+        prefs.edit()
+            .putString(seenKey, publicKeyB64)
+            .putBoolean("partner_key_changed_$partnerUid", changed)
+            .apply()
+        return changed
+    }
+
+    /** True once a partner key has ever been recorded on this device. */
+    fun hasRecordedPartnerKey(context: Context, partnerUid: String): Boolean =
+        partnerUid.isNotBlank() && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("partner_key_$partnerUid", null) != null
+
+    fun partnerKeyChanged(context: Context, partnerUid: String): Boolean =
+        partnerUid.isNotBlank() && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("partner_key_changed_$partnerUid", false)
+
+    fun acknowledgePartnerKeyChange(context: Context, partnerUid: String) {
+        if (partnerUid.isBlank()) return
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("partner_key_changed_$partnerUid", false)
+            .apply()
+    }
 
     fun newGroupKey(): SecretKeySpec {
         val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -150,6 +213,7 @@ object E2eeManager {
     }
 
     fun groupKeyFromRawB64(b64: String): SecretKeySpec {
+        require(b64.isNotBlank()) { "Bad group key" }
         val raw = Base64.decode(b64, Base64.NO_WRAP)
         require(raw.size == 16 || raw.size == 24 || raw.size == 32) {
             "Bad group key length"

@@ -123,6 +123,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.UUID
 
 @Composable
 fun ChatConversationScreen(
@@ -203,6 +204,54 @@ private fun ChatConversationContent(
     var pendingVoice by remember(chatId) {
         mutableStateOf<Pair<java.io.File, Long>?>(null)
     }
+    // Application-scoped send scope: leaving the chat must not cancel an
+    // in-flight upload/send (rememberCoroutineScope dies with the screen).
+    val appScope = remember {
+        kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate
+        )
+    }
+    var uploadProgress by remember(chatId) { mutableStateOf<Float?>(null) }
+    var sendFailed by remember(chatId) { mutableStateOf(false) }
+    var sendJob by remember(chatId) {
+        mutableStateOf<kotlinx.coroutines.Job?>(null)
+    }
+    // Stable client message id for one send attempt: reused on retry of
+    // the same composer content (repo dedupes on it), reset after success
+    // or when the composer content changes.
+    var clientMessageId by remember(chatId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var lastAttemptFingerprint by remember(chatId) {
+        mutableStateOf<String?>(null)
+    }
+    // Uploaded file kept across a failed/timed-out send so retry does
+    // not re-upload (and orphan) the same attachment.
+    var cachedUpload by remember(chatId) {
+        mutableStateOf<Pair<String,
+            com.example.data.util.AttachmentUploadResult>?>(null)
+    }
+    var viewingImageViewOnce by remember(chatId) { mutableStateOf(false) }
+    var myUser by remember { mutableStateOf<User?>(null) }
+    val iBlockedPartner = partnerUid.isNotEmpty() &&
+        (myUser?.blockedUserIds?.contains(partnerUid) == true)
+    val partnerBlockedMe = currentUserId.isNotEmpty() &&
+        (partnerUser?.blockedUserIds?.contains(currentUserId) == true)
+    val chatBlocked = iBlockedPartner || partnerBlockedMe
+    // Voice: single finalize entry point (manual stop OR recorder
+    // auto-stop at 5 min), guarded so double-stop cannot discard it.
+    var voiceFinalized by remember(chatId) { mutableStateOf(true) }
+    var voiceClientMessageId by remember(chatId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var gifClientMessageId by remember(chatId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var gifAttemptUri by remember(chatId) { mutableStateOf<String?>(null) }
+    var stickerClientMessageId by remember(chatId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var stickerAttemptKey by remember(chatId) { mutableStateOf<String?>(null) }
 
     var messageLimit by remember { mutableStateOf(40L) }
     var isLoadingOlder by remember { mutableStateOf(false) }
@@ -237,11 +286,54 @@ private fun ChatConversationContent(
     val gifPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
-        if (uri != null && !isSending) {
+        if (uri != null && !isSending && !chatBlocked) {
+            // Verify it really is a GIF (some providers return other
+            // types) and cap size before uploading.
+            val gifMime = context.contentResolver.getType(uri)
+                ?.lowercase(Locale.US)
+            if (gifMime != "image/gif") {
+                Toast.makeText(
+                    context, "Ye file GIF nahi hai", Toast.LENGTH_SHORT
+                ).show()
+                return@rememberLauncherForActivityResult
+            }
+            val gifSize = try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(android.provider.OpenableColumns.SIZE),
+                    null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(
+                            android.provider.OpenableColumns.SIZE
+                        )
+                        if (idx >= 0 && !cursor.isNull(idx)) {
+                            cursor.getLong(idx)
+                        } else -1L
+                    } else -1L
+                } ?: -1L
+            } catch (_: Exception) {
+                -1L
+            }
+            if (gifSize > 25L * 1024L * 1024L) {
+                Toast.makeText(
+                    context, "GIF bahut bada hai (25MB se zyada)",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@rememberLauncherForActivityResult
+            }
+            if (gifAttemptUri != uri.toString()) {
+                gifAttemptUri = uri.toString()
+                gifClientMessageId = UUID.randomUUID().toString()
+            }
+            val sentGifClientId = gifClientMessageId
             isSending = true
-            scope.launch {
+            appScope.launch {
               try {
-                val up = com.example.data.util.AttachmentUploadManager.uploadFile(context, uri)
+                val up = com.example.data.util.AttachmentUploadManager.uploadFile(
+                    context.applicationContext, uri,
+                    onProgress = { uploadProgress = it.coerceIn(0f, 1f) }
+                )
                 up.fold(
                     onSuccess = { fr ->
                         val sendRes = chatRepository.sendMediaMessage(
@@ -253,8 +345,13 @@ private fun ChatConversationContent(
                                 streamUrl = fr.streamUrl, downloadUrl = fr.downloadUrl,
                                 thumbnailUrl = fr.thumbnailUrl
                             ),
-                            forceMessageType = "gif"
+                            forceMessageType = "gif",
+                            clientMessageId = sentGifClientId
                         )
+                        if (sendRes.isSuccess) {
+                            gifClientMessageId = UUID.randomUUID().toString()
+                            gifAttemptUri = null
+                        }
                         if (sendRes.isFailure) {
                             Toast.makeText(context, "GIF send nahi hua", Toast.LENGTH_SHORT).show()
                         }
@@ -269,6 +366,7 @@ private fun ChatConversationContent(
                 Toast.makeText(context, "GIF send nahi hua", Toast.LENGTH_SHORT).show()
               } finally {
                 isSending = false
+                uploadProgress = null
               }
             }
         }
@@ -277,17 +375,27 @@ private fun ChatConversationContent(
     // Leaving the chat (or switching chat in two-pane) cancels recording;
     // the mic must not stay hot behind other screens.
     DisposableEffect(chatId) {
-        onDispose { voiceRecorder.cancel() }
+        onDispose {
+            voiceRecorder.onAutoStop = null
+            voiceRecorder.cancel()
+        }
     }
 
     fun startRecording() {
-        if (isRecording || isSending) return
+        if (isRecording || isSending || chatBlocked) return
         try {
             voiceRecorder.cancel() // clear any leaked previous recorder
+            voiceFinalized = false
+            // Recorder owns the 5-min cap: its auto-stop hands the
+            // finished file here to send, instead of the UI timer racing
+            // it and discarding a 5-minute recording.
+            voiceRecorder.onAutoStop = { result -> finalizeVoice(result) }
             voiceRecorder.start(context)
             recordSeconds = 0
             isRecording = true
         } catch (e: Exception) {
+            voiceFinalized = true
+            voiceRecorder.onAutoStop = null
             Toast.makeText(context, "Recording start nahi hui", Toast.LENGTH_SHORT).show()
         }
     }
@@ -302,12 +410,23 @@ private fun ChatConversationContent(
     }
 
     fun uploadVoice(voiceFile: java.io.File, seconds: Long) {
-        if (isSending) return
+        if (isSending) {
+            // Never lose the recording just because another send is busy.
+            pendingVoice = voiceFile to seconds
+            Toast.makeText(
+                context, "Voice note rakha hai — Retry dabao",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val sentVoiceClientId = voiceClientMessageId
         isSending = true
-        scope.launch {
+        // appScope: leaving the chat does not cancel the voice upload.
+        appScope.launch {
             try {
                 val up = com.example.data.util.AttachmentUploadManager.uploadFile(
-                    context, Uri.fromFile(voiceFile)
+                    context.applicationContext, Uri.fromFile(voiceFile),
+                    onProgress = { uploadProgress = it.coerceIn(0f, 1f) }
                 )
                 var sent = false
                 up.fold(
@@ -322,7 +441,8 @@ private fun ChatConversationContent(
                                 thumbnailUrl = fr.thumbnailUrl
                             ),
                             durationOverride = seconds,
-                            forceMessageType = "audio"
+                            forceMessageType = "audio",
+                            clientMessageId = sentVoiceClientId
                         )
                         sent = sendRes.isSuccess
                         if (!sent) {
@@ -342,6 +462,7 @@ private fun ChatConversationContent(
                 if (sent) {
                     voiceFile.delete()
                     pendingVoice = null
+                    voiceClientMessageId = UUID.randomUUID().toString()
                 } else {
                     // Keep the recording so it can be retried, not lost.
                     pendingVoice = voiceFile to seconds
@@ -355,13 +476,17 @@ private fun ChatConversationContent(
                 ).show()
             } finally {
                 isSending = false
+                uploadProgress = null
             }
         }
     }
 
-    fun stopAndSendVoice() {
-        if (!isRecording) return
-        val result = voiceRecorder.stop()
+    // Single finalize path for manual stop and recorder auto-stop.
+    // The guard makes double-stop/dispose harmless: whichever fires
+    // first sends (or keeps) the recording, the other is a no-op.
+    fun finalizeVoice(result: Pair<java.io.File, Long>?) {
+        if (voiceFinalized) return
+        voiceFinalized = true
         isRecording = false
         if (result == null) {
             Toast.makeText(context, "Voice note bahut chhota tha", Toast.LENGTH_SHORT).show()
@@ -370,15 +495,17 @@ private fun ChatConversationContent(
         uploadVoice(result.first, result.second)
     }
 
-    // 5-minute cap actually stops and sends the recording.
+    fun stopAndSendVoice() {
+        if (!isRecording || voiceFinalized) return
+        finalizeVoice(voiceRecorder.stop())
+    }
+
+    // Display timer only. The recorder's own 5-min auto-stop (wired in
+    // startRecording) finalizes and sends; this timer must not race it.
     LaunchedEffect(isRecording) {
         while (isRecording) {
             delay(1000)
-            recordSeconds += 1
-            if (recordSeconds >= 300) {
-                stopAndSendVoice()
-                break
-            }
+            if (recordSeconds < 300) recordSeconds += 1
         }
     }
 
@@ -391,6 +518,47 @@ private fun ChatConversationContent(
                     partnerUser = updatedUser
                 }
         }
+    }
+
+    // My own user doc (blocked list) for the blocked-composer state.
+    LaunchedEffect(currentUserId, gated) {
+        if (!gated && currentUserId.isNotEmpty()) {
+            userRepository.observeUser(currentUserId)
+                .catch { }
+                .collectLatest { me -> myUser = me }
+        }
+    }
+
+    // Chat re-lock: LockGate leaves composition once unlocked, so this
+    // screen owns background re-lock. After >30s in background the chat
+    // gates again (content not composed, preview not shown) until PIN.
+    // Leaving the chat entirely also re-locks: re-entry recomputes
+    // lockRequiredAtEntry and starts gated.
+    var backgroundedAtMs by remember(chatId) { mutableLongStateOf(0L) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, chatId, lockRequiredAtEntry) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    backgroundedAtMs = android.os.SystemClock.elapsedRealtime()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    if (lockRequiredAtEntry && chatUnlocked &&
+                        backgroundedAtMs > 0L &&
+                        android.os.SystemClock.elapsedRealtime() -
+                            backgroundedAtMs > 30_000L
+                    ) {
+                        chatUnlocked = false
+                        viewingImageUrl = null
+                        actionMessage = null
+                    }
+                    backgroundedAtMs = 0L
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Clear unread + mark seen on entering, only after lock unlock.
@@ -560,15 +728,15 @@ private fun ChatConversationContent(
             activity?.window?.addFlags(
                 android.view.WindowManager.LayoutParams.FLAG_SECURE
             )
-        } else {
-            activity?.window?.clearFlags(
-                android.view.WindowManager.LayoutParams.FLAG_SECURE
-            )
         }
+        // When off, do NOT clear: the lock gate / view-once viewer may
+        // own FLAG_SECURE right now.
         onDispose {
-            activity?.window?.clearFlags(
-                android.view.WindowManager.LayoutParams.FLAG_SECURE
-            )
+            if (screenshotBlock) {
+                activity?.window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
         }
     }
 
@@ -653,30 +821,65 @@ private fun ChatConversationContent(
     }
 
     fun sendCurrentMessage() {
-        if (isSending) return
+        if (isSending || chatBlocked) return
         val sentText = inputText
         val sentUri = selectedImageUri
         val sentReply = replyingToMessage
-        val sentViewOnce = viewOnceToggle
+        // View-once only makes sense for photo/video attachments (or a
+        // plain text message); never for documents/audio files.
+        val sentMime = sentUri?.let {
+            context.contentResolver.getType(it)?.lowercase(Locale.US)
+        }.orEmpty()
+        val sentViewOnce = viewOnceToggle &&
+            (sentUri == null || sentMime.startsWith("image/") ||
+                sentMime.startsWith("video/"))
         if (sentText.isBlank() && sentUri == null) return
-        performSendMessage(
+        // Same composer content = same attempt = same clientMessageId,
+        // so a retry after timeout/failure cannot duplicate the message.
+        // Edited content is a new attempt with a fresh id.
+        val fingerprint = listOf(
+            sentText, sentUri?.toString().orEmpty(),
+            sentReply?.messageId.orEmpty(), sentViewOnce.toString()
+        ).joinToString("|")
+        if (fingerprint != lastAttemptFingerprint) {
+            lastAttemptFingerprint = fingerprint
+            clientMessageId = UUID.randomUUID().toString()
+            cachedUpload = null
+        }
+        sendFailed = false
+        sendJob = performSendMessage(
             inputText = sentText,
             selectedImageUri = sentUri,
             replyingToMessage = sentReply,
             chatId = chatId,
             context = context,
             chatRepository = chatRepository,
-            scope = scope,
+            scope = appScope,
             isSending = isSending,
             onSendingStateChange = { isSending = it },
             viewOnce = sentViewOnce,
-            onClearState = {
-                // Clear only what was sent; anything typed/picked during
-                // the upload stays in the composer.
-                if (inputText == sentText) inputText = ""
-                if (selectedImageUri == sentUri) selectedImageUri = null
-                if (replyingToMessage == sentReply) replyingToMessage = null
-                if (viewOnceToggle == sentViewOnce) viewOnceToggle = false
+            clientMessageId = clientMessageId,
+            cachedUpload = cachedUpload
+                ?.takeIf { it.first == fingerprint }?.second,
+            onUploaded = { cachedUpload = fingerprint to it },
+            onProgress = { uploadProgress = it },
+            onResult = { success ->
+                if (success) {
+                    // Clear only what was sent; anything typed/picked
+                    // during the upload stays in the composer.
+                    if (inputText == sentText) inputText = ""
+                    if (selectedImageUri == sentUri) selectedImageUri = null
+                    if (replyingToMessage == sentReply) replyingToMessage = null
+                    if (viewOnceToggle) viewOnceToggle = false
+                    clientMessageId = UUID.randomUUID().toString()
+                    lastAttemptFingerprint = null
+                    cachedUpload = null
+                    sendFailed = false
+                } else {
+                    // Text + attachment stay exactly as they are, with
+                    // an honest failed state and a Retry button.
+                    sendFailed = true
+                }
             }
         )
     }
@@ -850,6 +1053,111 @@ private fun ChatConversationContent(
                     .imePadding()
                     .navigationBarsPadding()
             ) {
+                if (chatBlocked) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (iBlockedPartner) {
+                                "🚫 Tumne is user ko block kiya hai — message nahi bhej sakte"
+                            } else {
+                                "🚫 Is user ne tumhe block kiya hai — message nahi bhej sakte"
+                            },
+                            style = MaterialTheme.typography.bodyMedium
+                                .copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 10.dp
+                            )
+                        )
+                    }
+                }
+                if (sendFailed && !isSending && !chatBlocked) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 8.dp
+                            )
+                        ) {
+                            Text(
+                                "⚠️ Message send nahi hua",
+                                style = MaterialTheme.typography.bodyMedium
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Retry",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .clickable { sendCurrentMessage() }
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+                }
+                if (isSending) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 8.dp
+                            )
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    uploadProgress?.let {
+                                        "Bhej raha hai… ${(it * 100).toInt()}%"
+                                    } ?: "Bhej raha hai…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme
+                                        .onPrimaryContainer
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                val progress = uploadProgress
+                                if (progress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                "Cancel",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme
+                                    .onPrimaryContainer,
+                                modifier = Modifier
+                                    .clickable {
+                                        sendJob?.cancel()
+                                        sendFailed = true
+                                        Toast.makeText(
+                                            context,
+                                            "Send cancel kiya — message yahi rakha hai",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+                }
                 // Reply preview banner
                 AnimatedVisibility(
                     visible = replyingToMessage != null,
@@ -923,14 +1231,36 @@ private fun ChatConversationContent(
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AsyncImage(
-                                    model = imageUri,
-                                    contentDescription = "Selected image preview",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
+                                val previewMime = remember(imageUri) {
+                                    context.contentResolver.getType(imageUri) ?: ""
+                                }
+                                if (previewMime.startsWith("image")) {
+                                    AsyncImage(
+                                        model = imageUri,
+                                        contentDescription = "Selected image preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                } else {
+                                    // Video/PDF/doc: icon, not a blank image box.
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                MaterialTheme.colorScheme.surface
+                                            )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AttachFile,
+                                            contentDescription = "Selected file",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     val mime = remember(imageUri) {
@@ -947,21 +1277,36 @@ private fun ChatConversationContent(
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
                                     Text(
-                                        text = if (isSending) "Upload ho raha hai…"
-                                        else "Send karne par upload hoga",
+                                        text = if (isSending) {
+                                            uploadProgress?.let {
+                                                "Upload ho raha hai… ${(it * 100).toInt()}%"
+                                            } ?: "Upload ho raha hai…"
+                                        } else "Send karne par upload hoga",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                     )
                                     if (isSending) {
                                         Spacer(modifier = Modifier.height(6.dp))
-                                        // Upload manager exposes no % progress.
-                                        LinearProgressIndicator(
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
+                                        val progress = uploadProgress
+                                        if (progress != null) {
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
                                     }
                                 }
                                 IconButton(
+                                    // Disabled while sending: removing the
+                                    // preview must not pretend to cancel
+                                    // an upload that still sends. Use the
+                                    // Cancel button in the sending banner.
                                     onClick = { selectedImageUri = null },
+                                    enabled = !isSending,
                                     modifier = Modifier.size(28.dp)
                                 ) {
                                     Icon(
@@ -975,7 +1320,14 @@ private fun ChatConversationContent(
                     }
                 }
 
-                AnimatedVisibility(visible = selectedImageUri != null) {
+                AnimatedVisibility(
+                    visible = selectedImageUri != null &&
+                        (context.contentResolver.getType(
+                            selectedImageUri ?: Uri.EMPTY
+                        )?.let {
+                            it.startsWith("image/") || it.startsWith("video/")
+                        } == true)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1071,6 +1423,8 @@ private fun ChatConversationContent(
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                 modifier = Modifier
                                     .clickable {
+                                        voiceFinalized = true
+                                        voiceRecorder.onAutoStop = null
                                         voiceRecorder.cancel()
                                         isRecording = false
                                     }
@@ -1106,7 +1460,7 @@ private fun ChatConversationContent(
                 ) {
                     IconButton(
                         onClick = { showStickerPicker = true },
-                        enabled = !isSending
+                        enabled = !isSending && !chatBlocked
                     ) {
                         Icon(
                             imageVector = Icons.Default.EmojiEmotions,
@@ -1121,7 +1475,7 @@ private fun ChatConversationContent(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
-                        enabled = !isSending,
+                        enabled = !isSending && !chatBlocked,
                         modifier = Modifier.testTag("attach_photo_button")
                     ) {
                         Icon(
@@ -1135,7 +1489,7 @@ private fun ChatConversationContent(
                         onClick = {
                             filePickerLauncher.launch("*/*")
                         },
-                        enabled = !isSending,
+                        enabled = !isSending && !chatBlocked,
                         modifier = Modifier.testTag("attach_file_button")
                     ) {
                         Icon(
@@ -1150,8 +1504,15 @@ private fun ChatConversationContent(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it.take(4000) },
+                        enabled = !chatBlocked,
                         placeholder = {
-                            Text(if (selectedImageUri != null) "Add a caption..." else "Type a message...")
+                            Text(
+                                when {
+                                    chatBlocked -> "Block hai — message nahi bhej sakte"
+                                    selectedImageUri != null -> "Add a caption..."
+                                    else -> "Type a message..."
+                                }
+                            )
                         },
                         shape = RoundedCornerShape(24.dp),
                         maxLines = 4,
@@ -1173,11 +1534,18 @@ private fun ChatConversationContent(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val canSend = (inputText.isNotBlank() || selectedImageUri != null) && !isSending
+                    val canSend = (inputText.isNotBlank() || selectedImageUri != null) &&
+                        !isSending && !chatBlocked
 
                     FloatingActionButton(
                         onClick = {
-                            if (!canSend && !isSending) {
+                            if (chatBlocked) {
+                                Toast.makeText(
+                                    context,
+                                    "Block hai — message nahi bhej sakte",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else if (!canSend && !isSending) {
                                 // Mic: tap to record, tap again (or send
                                 // button in banner) to send.
                                 if (isRecording) {
@@ -1309,7 +1677,10 @@ private fun ChatConversationContent(
                                     }
                                 }
                             },
-                            onImageClick = { url -> viewingImageUrl = url }
+                            onImageClick = { url, viewOnce ->
+                                viewingImageUrl = url
+                                viewingImageViewOnce = viewOnce
+                            }
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -1361,12 +1732,26 @@ private fun ChatConversationContent(
             if (showStickerPicker) {
                 StickerGifPicker(
                     onPickSticker = { sticker, animated ->
-                        if (!isSending) {
-                            scope.launch {
+                        if (!isSending && !chatBlocked) {
+                            val attemptKey = sticker + "|" + animated
+                            if (stickerAttemptKey != attemptKey) {
+                                stickerAttemptKey = attemptKey
+                                stickerClientMessageId =
+                                    UUID.randomUUID().toString()
+                            }
+                            val sentStickerClientId = stickerClientMessageId
+                            appScope.launch {
                                 val res = runCatching {
-                                    chatRepository.sendStickerMessage(chatId, sticker, animated)
+                                    chatRepository.sendStickerMessage(
+                                        chatId, sticker, animated,
+                                        clientMessageId = sentStickerClientId
+                                    )
                                 }.getOrNull()
-                                if (res == null || res.isFailure) {
+                                if (res?.isSuccess == true) {
+                                    stickerClientMessageId =
+                                        UUID.randomUUID().toString()
+                                    stickerAttemptKey = null
+                                } else {
                                     Toast.makeText(
                                         context, "Sticker send nahi hua", Toast.LENGTH_SHORT
                                     ).show()
@@ -1386,8 +1771,9 @@ private fun ChatConversationContent(
                     isMine = msg.senderId == currentUserId,
                     // No download of someone else's view-once media, ever.
                     isMedia = msg.messageType != "text" && !msg.deleted &&
-                        !(msg.viewOnce && msg.senderId != currentUserId),
+                        !msg.viewOnce,
                     viewOnce = msg.viewOnce,
+                    messageText = if (msg.viewOnce) "" else msg.text,
                     deleted = msg.deleted,
                     isSystem = msg.messageType == "system",
                     canEdit = msg.senderId == currentUserId &&
@@ -1443,11 +1829,20 @@ private fun ChatConversationContent(
                         }
                     },
                     onDownload = {
-                        downloadMediaToPhone(
-                            context,
-                            msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
-                            msg.fileName
-                        )
+                        if (msg.viewOnce) {
+                            Toast.makeText(
+                                context,
+                                "👁 View-once download nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            downloadMediaToPhone(
+                                context,
+                                msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
+                                msg.fileName,
+                                msg.mimeType
+                            )
+                        }
                     },
                     onDismiss = { actionMessage = null }
                 )
@@ -1528,7 +1923,8 @@ private fun ChatConversationContent(
             viewingImageUrl?.let { imageUrl ->
                 FullScreenImageViewer(
                     imageUrl = imageUrl,
-                    onDismiss = { viewingImageUrl = null }
+                    onDismiss = { viewingImageUrl = null },
+                    viewOnce = viewingImageViewOnce
                 )
             }
         }
@@ -1546,106 +1942,143 @@ private fun performSendMessage(
     isSending: Boolean = false,
     onSendingStateChange: (Boolean) -> Unit,
     viewOnce: Boolean = false,
-    onClearState: () -> Unit
-) {
+    clientMessageId: String,
+    cachedUpload: com.example.data.util.AttachmentUploadResult? = null,
+    onUploaded: (com.example.data.util.AttachmentUploadResult) -> Unit = {},
+    onProgress: (Float?) -> Unit = {},
+    onResult: (Boolean) -> Unit
+): kotlinx.coroutines.Job? {
     val textToSend = inputText.trim()
     val imageUriToSend = selectedImageUri
-    // Guard shared by FAB and keyboard Send: no concurrent/empty sends,
-    // and the composer is cleared only after a successful send.
-    if (isSending || (textToSend.isBlank() && imageUriToSend == null)) return
+    // Guard shared by FAB and keyboard Send: no concurrent/empty sends.
+    // The composer is cleared by the caller ONLY on confirmed success;
+    // failure/timeout/offline keeps text + attachment for retry with
+    // the same clientMessageId.
+    if (isSending || (textToSend.isBlank() && imageUriToSend == null)) {
+        return null
+    }
 
     val replyId = replyingToMessage?.messageId.orEmpty()
     val replySnippet = replyingToMessage?.let { replySnippetFor(it) }.orEmpty()
+    val appContext = context.applicationContext
 
     onSendingStateChange(true)
-    scope.launch {
+    return scope.launch {
         try {
-            if (imageUriToSend != null) {
-                val uploadRes = com.example.data.util.AttachmentUploadManager
-                    .uploadFile(context, imageUriToSend)
-                uploadRes.fold(
-                    onSuccess = { fileResult ->
-                        val sendRes = withTimeoutOrNull(20_000) {
-                            chatRepository.sendMediaMessage(
-                                chatId = chatId,
-                                fileResult = com.example.data.util.ChatMeFileResult(
-                                    fileId = fileResult.fileId,
-                                    fileName = fileResult.fileName,
-                                    mimeType = fileResult.mimeType,
-                                    fileSize = fileResult.fileSize,
-                                    duration = fileResult.duration,
-                                    fileUrl = fileResult.fileUrl,
-                                    streamUrl = fileResult.streamUrl,
-                                    downloadUrl = fileResult.downloadUrl,
-                                    thumbnailUrl = fileResult.thumbnailUrl
-                                ),
-                                caption = textToSend,
-                                replyToMessageId = replyId,
-                                replyToText = replySnippet,
-                                viewOnce = viewOnce
-                            )
-                        }
-                        when {
-                            sendRes == null -> {
-                                // Offline/slow: Firestore queues the write
-                                // locally; it sends when back online.
-                                onClearState()
-                                Toast.makeText(
-                                    context,
-                                    "Network slow/offline hai — message queue me hai, online hote hi jayega",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                            sendRes.isSuccess -> onClearState()
-                            else -> Toast.makeText(
-                                context,
-                                "Failed to send to chat — caption/attachment rakha hai, dobara try karo",
+            val sendRes: Result<Unit>? = if (imageUriToSend != null) {
+                val fileResult = cachedUpload ?: run {
+                    // Photos: strip EXIF/GPS first. If preparation
+                    // fails we abort — the original (with location)
+                    // is never uploaded as a fallback.
+                    val mime = appContext.contentResolver
+                        .getType(imageUriToSend)
+                        ?.lowercase(Locale.US).orEmpty()
+                    val uploadUri: Uri = if (
+                        mime.startsWith("image/") && mime != "image/gif"
+                    ) {
+                        val prepared = runCatching {
+                            com.example.data.util.ImageUtils
+                                .preparePhotoForSend(appContext, imageUriToSend)
+                        }.getOrNull()
+                        if (prepared == null) {
+                            Toast.makeText(
+                                appContext,
+                                "Photo taiyaar nahi hui — message yahi rakha hai, dobara try karo",
                                 Toast.LENGTH_LONG
                             ).show()
+                            onResult(false)
+                            return@launch
                         }
-                    },
-                    onFailure = { error ->
-                        // Keep caption + attachment in the composer.
+                        prepared
+                    } else {
+                        imageUriToSend
+                    }
+                    val uploadRes = com.example.data.util.AttachmentUploadManager
+                        .uploadFile(
+                            appContext, uploadUri,
+                            onProgress = { onProgress(it.coerceIn(0f, 1f)) }
+                        )
+                    val uploaded = uploadRes.getOrNull()
+                    if (uploaded == null) {
                         Toast.makeText(
-                            context,
-                            "Cloud upload failed: ${error.message} — dobara try karo",
+                            appContext,
+                            "Upload failed: " +
+                                (uploadRes.exceptionOrNull()?.message ?: "") +
+                                " — caption/attachment rakha hai, dobara try karo",
                             Toast.LENGTH_LONG
                         ).show()
+                        onResult(false)
+                        return@launch
                     }
-                )
+                    onUploaded(uploaded)
+                    uploaded
+                }
+                withTimeoutOrNull(20_000) {
+                    chatRepository.sendMediaMessage(
+                        chatId = chatId,
+                        fileResult = com.example.data.util.ChatMeFileResult(
+                            fileId = fileResult.fileId,
+                            fileName = fileResult.fileName,
+                            mimeType = fileResult.mimeType,
+                            fileSize = fileResult.fileSize,
+                            duration = fileResult.duration,
+                            fileUrl = fileResult.fileUrl,
+                            streamUrl = fileResult.streamUrl,
+                            downloadUrl = fileResult.downloadUrl,
+                            thumbnailUrl = fileResult.thumbnailUrl
+                        ),
+                        caption = textToSend,
+                        replyToMessageId = replyId,
+                        replyToText = replySnippet,
+                        viewOnce = viewOnce,
+                        clientMessageId = clientMessageId
+                    )
+                }
             } else {
-                val sendRes = withTimeoutOrNull(20_000) {
+                withTimeoutOrNull(20_000) {
                     chatRepository.sendMessage(
                         chatId = chatId,
                         text = textToSend,
                         replyToMessageId = replyId,
-                        replyToText = replySnippet
+                        replyToText = replySnippet,
+                        viewOnce = viewOnce,
+                        clientMessageId = clientMessageId
                     )
                 }
-                when {
-                    sendRes == null -> {
-                        onClearState()
-                        Toast.makeText(
-                            context,
-                            "Network slow/offline hai — message queue me hai, online hote hi jayega",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    sendRes.isSuccess -> onClearState()
-                    else -> Toast.makeText(
-                        context,
-                        "Failed to send message — text rakha hai, dobara try karo",
+            }
+            when {
+                sendRes == null -> {
+                    // Timeout/offline: NOT confirmed, NOT claimed as
+                    // queued. Composer stays; retry reuses the same
+                    // clientMessageId so it cannot duplicate.
+                    Toast.makeText(
+                        appContext,
+                        "Network slow/offline hai — message confirm nahi hua, yahi rakha hai. Retry dabao",
                         Toast.LENGTH_LONG
                     ).show()
+                    onResult(false)
+                }
+                sendRes.isSuccess -> onResult(true)
+                else -> {
+                    Toast.makeText(
+                        appContext,
+                        "Message send nahi hua — text/attachment rakha hai, dobara try karo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    onResult(false)
                 }
             }
         } catch (e: CancellationException) {
+            onResult(false)
             throw e
         } catch (e: Exception) {
             Toast.makeText(
-                context, "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
+                appContext,
+                "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
             ).show()
+            onResult(false)
         } finally {
+            onProgress(null)
             onSendingStateChange(false)
         }
     }
@@ -1677,11 +2110,32 @@ fun MessageBubble(
     onReplyClick: () -> Unit,
     onLongPress: () -> Unit = {},
     onViewOnceOpen: () -> Unit = {},
-    onImageClick: (String) -> Unit
+    onImageClick: (String, Boolean) -> Unit
 ) {
+    val bubbleContext = LocalContext.current
     var viewOnceRevealed by remember(message.stableId()) { mutableStateOf(false) }
-    // Once revealed this session it stays revealed until leaving the chat;
-    // the viewedBy snapshot must not instantly re-hide it.
+    // Re-hide when the bubble leaves composition (scroll away / leave
+    // chat): revealed view-once must not stay revealed all session.
+    DisposableEffect(message.stableId()) {
+        onDispose { viewOnceRevealed = false }
+    }
+    // FLAG_SECURE while revealed view-once media is on screen.
+    DisposableEffect(viewOnceRevealed, message.viewOnce) {
+        val window = (bubbleContext as? android.app.Activity)?.window
+        val alreadySecure = window != null &&
+            (window.attributes.flags and
+                android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0
+        if (message.viewOnce && viewOnceRevealed) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (message.viewOnce && viewOnceRevealed && !alreadySecure) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
+        }
+    }
     val viewOnceHidden = message.viewOnce && !isMine &&
         message.messageType != "text" && !viewOnceRevealed
     val bubbleShape = if (isMine) {
@@ -1733,7 +2187,15 @@ fun MessageBubble(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = { onReplyClick() },
-                onLongClick = { onLongPress() }
+                onLongClick = {
+                    // View-once media: no long-press menu (no forward/
+                    // download/share/save), sender and receiver alike.
+                    if (!(message.viewOnce &&
+                            message.messageType != "text")
+                    ) {
+                        onLongPress()
+                    }
+                }
             ),
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
@@ -1830,7 +2292,8 @@ fun MessageBubble(
                             fileName = message.fileName,
                             fileSize = message.fileSize,
                             duration = message.duration,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -1838,7 +2301,8 @@ fun MessageBubble(
                         VoiceNoteBubble(
                             audioUrl = message.fileUrl.ifBlank { message.streamUrl },
                             durationSec = message.duration,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -1848,20 +2312,28 @@ fun MessageBubble(
                             fileName = message.fileName,
                             fileSize = message.fileSize,
                             mimeType = message.mimeType,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "image", "gif" -> {
-                        val displayUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
+                        val fullUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
+                        // Thumbnail in the bubble (GIF keeps full file so
+                        // it animates); full image only in the viewer.
+                        val displayUrl = if (message.messageType == "gif") {
+                            fullUrl
+                        } else {
+                            message.thumbnailUrl.ifBlank { fullUrl }
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(200.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black.copy(alpha = 0.2f))
-                                .clickable(enabled = displayUrl.isNotBlank()) {
-                                    onImageClick(displayUrl)
+                                .clickable(enabled = fullUrl.isNotBlank()) {
+                                    onImageClick(fullUrl, message.viewOnce)
                                 }
                         ) {
                             AsyncImage(
@@ -1891,15 +2363,16 @@ fun MessageBubble(
                     }
                     else -> {
                         if (message.imageUrl.isNotBlank()) {
-                            val displayUrl = message.imageUrl.ifBlank { message.thumbnailUrl }
+                            val fullUrl = message.imageUrl.ifBlank { message.thumbnailUrl }
+                            val displayUrl = message.thumbnailUrl.ifBlank { fullUrl }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(200.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(Color.Black.copy(alpha = 0.2f))
-                                    .clickable(enabled = displayUrl.isNotBlank()) {
-                                    onImageClick(displayUrl)
+                                    .clickable(enabled = fullUrl.isNotBlank()) {
+                                    onImageClick(fullUrl, message.viewOnce)
                                 }
                             ) {
                                 AsyncImage(

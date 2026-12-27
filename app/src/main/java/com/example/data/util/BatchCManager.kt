@@ -2,6 +2,8 @@ package com.example.data.util
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.view.Window
+import android.view.WindowManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.util.Base64
@@ -22,6 +24,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
+import java.util.WeakHashMap
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -90,9 +94,18 @@ object BatchCPrefs {
                 val parts = stored.split(":")
                 if (parts.size != 4) false else {
                     val iterations = parts[1].toIntOrNull() ?: return false
+                    // Bound stored parameters: a tampered huge iteration
+                    // count must not hang PIN verification.
+                    if (iterations !in 10_000..600_000) return false
                     val salt = Base64.decode(parts[2], Base64.NO_WRAP)
                     val expected = Base64.decode(parts[3], Base64.NO_WRAP)
-                    MessageDigest.isEqual(expected, pbkdf2(pin, salt, iterations))
+                    if (salt.size !in 8..64 || expected.size != 32) {
+                        false
+                    } else {
+                        MessageDigest.isEqual(
+                            expected, pbkdf2(pin, salt, iterations)
+                        )
+                    }
                 }
             } else {
                 // Legacy unsalted-fast SHA-256 (pre-fix): verify, then upgrade.
@@ -129,8 +142,12 @@ object BatchCPrefs {
 
     private fun pbkdf2(pin: String, salt: ByteArray, iterations: Int): ByteArray {
         val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, 256)
-        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(spec).encoded
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     private fun legacyHash(pin: String): String {
@@ -140,6 +157,171 @@ object BatchCPrefs {
     }
 
     private const val PIN_ITERATIONS = 210_000
+
+    // ---- Re-lock after backgrounding (audit: lock never re-locked) ----
+    //
+    // Flow for the UI layer:
+    //   onStop/background  -> BatchCPrefs.markBackgrounded(context)
+    //   onStart/foreground -> if (BatchCPrefs.shouldRelock(context))
+    //                             show the PIN gate again
+    //   PIN/biometric OK   -> BatchCPrefs.markUnlocked(context)
+    // Per-chat gates use markChatUnlocked / isChatUnlockExpired instead.
+
+    /** Default: re-lock after 1 minute in the background. */
+    const val DEFAULT_RELOCK_TIMEOUT_MS = 60_000L
+
+    /** Configured re-lock timeout; 0 = re-lock immediately on background. */
+    fun relockTimeoutMs(context: Context): Long =
+        prefs(context).getLong("relock_timeout_ms", DEFAULT_RELOCK_TIMEOUT_MS)
+            .coerceIn(0L, 60 * 60_000L)
+
+    fun setRelockTimeoutMs(context: Context, timeoutMs: Long) =
+        prefs(context).edit()
+            .putLong("relock_timeout_ms", timeoutMs.coerceIn(0L, 60 * 60_000L))
+            .apply()
+
+    /** Records when the app went to background (call from onStop). */
+    fun markBackgrounded(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        prefs(context).edit().putLong("lock_backgrounded_at", nowMs).apply()
+    }
+
+    fun backgroundedAtMs(context: Context): Long =
+        prefs(context).getLong("lock_backgrounded_at", 0L)
+
+    /** Records a successful app unlock and clears the background stamp. */
+    fun markUnlocked(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        prefs(context).edit()
+            .putLong("lock_last_unlocked_at", nowMs)
+            .remove("lock_backgrounded_at")
+            .apply()
+    }
+
+    fun lastUnlockedAtMs(context: Context): Long =
+        prefs(context).getLong("lock_last_unlocked_at", 0L)
+
+    /**
+     * True when the app lock must be shown again: a lock is configured,
+     * the app was backgrounded after the last unlock, and the background
+     * time reached [timeoutMs] (default: configured timeout).
+     */
+    fun shouldRelock(
+        context: Context,
+        timeoutMs: Long = relockTimeoutMs(context),
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!hasPin(context)) return false
+        if (!appLockEnabled(context)) return false
+        val backgroundedAt = backgroundedAtMs(context)
+        if (backgroundedAt <= 0L) return false
+        if (backgroundedAt < lastUnlockedAtMs(context)) return false
+        return nowMs - backgroundedAt >= timeoutMs.coerceAtLeast(0L)
+    }
+
+    /** Forces re-lock on next foreground check (e.g. "Lock now" button). */
+    fun lockNow(context: Context) {
+        val timeout = relockTimeoutMs(context)
+        markBackgrounded(context, System.currentTimeMillis() - timeout - 1L)
+    }
+
+    /** Records a successful unlock of one locked chat. */
+    fun markChatUnlocked(
+        context: Context,
+        chatId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        prefs(context).edit()
+            .putLong("chat_unlocked_at_$chatId", nowMs)
+            .apply()
+    }
+
+    /**
+     * True when a previously unlocked locked-chat must be gated again
+     * because the app spent at least [timeoutMs] in the background after
+     * that unlock. Chats never unlocked in this install count as expired.
+     */
+    fun isChatUnlockExpired(
+        context: Context,
+        chatId: String,
+        timeoutMs: Long = relockTimeoutMs(context),
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!chatLocked(context, chatId) || !hasPin(context)) return false
+        val unlockedAt = prefs(context).getLong("chat_unlocked_at_$chatId", 0L)
+        if (unlockedAt <= 0L) return true
+        val backgroundedAt = backgroundedAtMs(context)
+        if (backgroundedAt <= unlockedAt) return false
+        return nowMs - backgroundedAt >= timeoutMs.coerceAtLeast(0L)
+    }
+
+    // ---- FLAG_SECURE with reference counting ----
+    //
+    // Several screens toggle FLAG_SECURE independently and clear each
+    // other's flag (audit: chat screen clearing it leaks Recents). All
+    // owners should acquire through here: the flag is set on first
+    // acquire and cleared only when the last handle is released (and
+    // only if it was not already set before the first acquire).
+
+    /** Handle for one FLAG_SECURE acquisition; release exactly once. */
+    class FlagSecureHandle internal constructor(
+        private val onRelease: () -> Unit
+    ) {
+        @Volatile private var released: Boolean = false
+        fun release() {
+            if (released) return
+            released = true
+            onRelease()
+        }
+    }
+
+    private class SecureWindowState(var count: Int, val wasSecure: Boolean)
+
+    private val secureWindows: MutableMap<Window, SecureWindowState> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    /**
+     * Acquires FLAG_SECURE on [window] (null-safe). Keep the returned
+     * handle for as long as the secure content is visible, then call
+     * [FlagSecureHandle.release] (e.g. from DisposableEffect onDispose).
+     */
+    fun acquireFlagSecure(window: Window?): FlagSecureHandle {
+        if (window == null) return FlagSecureHandle {}
+        synchronized(secureWindows) {
+            val existing = secureWindows[window]
+            if (existing == null) {
+                val wasSecure = (window.attributes.flags and
+                    WindowManager.LayoutParams.FLAG_SECURE) != 0
+                secureWindows[window] = SecureWindowState(1, wasSecure)
+                if (!wasSecure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            } else {
+                existing.count++
+            }
+        }
+        return FlagSecureHandle {
+            synchronized(secureWindows) {
+                val state = secureWindows[window] ?: return@FlagSecureHandle
+                state.count--
+                if (state.count <= 0) {
+                    secureWindows.remove(window)
+                    if (!state.wasSecure) {
+                        try {
+                            window.clearFlags(
+                                WindowManager.LayoutParams.FLAG_SECURE
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Call on logout: drops PIN/locks/privacy so the next account on this
@@ -152,7 +334,11 @@ object BatchCPrefs {
             if (key == "pin_hash" || key == "pin_fail_count" ||
                 key == "pin_locked_until" || key == "app_lock" ||
                 key == "hide_seen" || key == "hide_last_seen" ||
-                key.startsWith("chat_lock_")
+                key == "lock_backgrounded_at" ||
+                key == "lock_last_unlocked_at" ||
+                key == "pending_fcm_token" ||
+                key.startsWith("chat_lock_") ||
+                key.startsWith("chat_unlocked_at_")
             ) {
                 editor.remove(key)
             }
@@ -174,14 +360,17 @@ object BatchCPrefs {
 }
 
 fun qrBitmap(content: String, sizePx: Int = 640): Bitmap? = try {
-    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
-    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    for (x in 0 until sizePx) {
-        for (y in 0 until sizePx) {
+    val size = sizePx.coerceIn(64, 2048)
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    for (x in 0 until size) {
+        for (y in 0 until size) {
             bmp.setPixel(x, y, if (matrix[x, y]) AndroidColor.BLACK else AndroidColor.WHITE)
         }
     }
     bmp
+} catch (e: OutOfMemoryError) {
+    null
 } catch (e: Exception) {
     null
 }
@@ -195,9 +384,13 @@ object BackupManager {
 
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
         val spec = PBEKeySpec(password.toCharArray(), salt, 120_000, 256)
-        val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(spec).encoded
-        return SecretKeySpec(raw, "AES")
+        try {
+            val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec).encoded
+            return SecretKeySpec(raw, "AES")
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     suspend fun createBackup(
@@ -254,13 +447,37 @@ object BackupManager {
         try {
             val token = ChatMeCloudClient.getFirebaseToken()
                 ?: return@withContext Result.failure(IllegalStateException("Login required"))
+            val backupUrl = ChatMeCloudClient.fileUrl(fileId)
+            // Token goes only to the exact storage host (audit S8).
+            if (!ChatMeCloudClient.isStorageUrl(backupUrl)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Backup download failed")
+                )
+            }
             val request = Request.Builder()
-                .url(ChatMeCloudClient.fileUrl(fileId))
+                .url(backupUrl)
                 .addHeader("Authorization", "Bearer $token")
                 .build()
             val body = OkHttpClient().newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Backup download failed (${resp.code})")
-                resp.body?.string() ?: throw IllegalStateException("Backup empty hai")
+                // Bounded read: a backup is small JSON, never unbounded.
+                val stream = resp.body?.byteStream()
+                    ?: throw IllegalStateException("Backup empty hai")
+                stream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var total = 0
+                    while (total < 2 * 1024 * 1024) {
+                        val n = input.read(
+                            buffer, 0,
+                            minOf(buffer.size, 2 * 1024 * 1024 - total)
+                        )
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        total += n
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
             }
             val payload = JSONObject(body)
             val salt = Base64.decode(payload.getString("salt"), Base64.NO_WRAP)

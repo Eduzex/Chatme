@@ -108,7 +108,14 @@ private object VoicePlaybackCoordinator {
 }
 
 @Composable
-fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
+fun VoiceNoteBubble(
+    audioUrl: String,
+    durationSec: Long,
+    isMine: Boolean,
+    // View-once voice plays in-app only (it already does); FLAG_SECURE
+    // is held while it plays. No download/share path exists here.
+    viewOnce: Boolean = false
+) {
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val player = remember(audioUrl) { MediaPlayer() }
@@ -124,7 +131,16 @@ fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
     val speedLabels = listOf("1x", "1.5x", "2x")
 
     fun stopForOther() {
-        try { if (isPlaying) player.pause() } catch (_: Exception) {}
+        // Also stop a still-preparing bubble, or it starts playing over
+        // the bubble that just claimed playback.
+        prepareJob?.cancel()
+        prepareJob = null
+        try { if (isPlaying || isLoading) player.pause() } catch (_: Exception) {}
+        try { if (isLoading) player.reset() } catch (_: Exception) {}
+        if (isLoading) {
+            isLoading = false
+            isPrepared = false
+        }
         isPlaying = false
     }
 
@@ -146,6 +162,33 @@ fun VoiceNoteBubble(audioUrl: String, durationSec: Long, isMine: Boolean) {
             prepareJob?.cancel()
             VoicePlaybackCoordinator.release(bubbleId)
             try { player.release() } catch (_: Exception) {}
+        }
+    }
+
+    // Prepare must not hang forever (dead network / expired token):
+    // after 15s in loading, fail cleanly so the next tap retries.
+    LaunchedEffect(isLoading) {
+        if (isLoading) {
+            delay(15_000)
+            if (isLoading && !disposed) failPlayback()
+        }
+    }
+
+    // FLAG_SECURE while a view-once voice note is playing.
+    DisposableEffect(viewOnce, isPlaying) {
+        val window = (context as? android.app.Activity)?.window
+        val alreadySecure = window != null &&
+            (window.attributes.flags and
+                android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0
+        if (viewOnce && isPlaying) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (viewOnce && isPlaying && !alreadySecure) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
         }
     }
 
@@ -727,6 +770,8 @@ fun StatusViewerDialog(
             onDismiss()
         }
     }
+    var statusImageLoading by remember(status.statusId) { mutableStateOf(true) }
+    var statusImageFailed by remember(status.statusId) { mutableStateOf(false) }
     val hasImage = status.imageUrl.isNotBlank()
     // Over a photo, white text on a scrim; over a colour, luminance contrast.
     val textColor = if (hasImage) Color.White else statusTextColor(status.bgColor)
@@ -745,8 +790,24 @@ fun StatusViewerDialog(
                     model = status.imageUrl,
                     contentDescription = "Status photo",
                     contentScale = ContentScale.Fit,
+                    onLoading = { statusImageLoading = true; statusImageFailed = false },
+                    onSuccess = { statusImageLoading = false; statusImageFailed = false },
+                    onError = { statusImageLoading = false; statusImageFailed = true },
                     modifier = Modifier.fillMaxSize()
                 )
+                if (statusImageLoading) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
+                if (statusImageFailed) {
+                    Text(
+                        "Status photo load nahi hui",
+                        color = Color.White,
+                        modifier = Modifier.align(Alignment.Center).padding(24.dp)
+                    )
+                }
             }
             if (status.text.isNotBlank()) {
                 Text(

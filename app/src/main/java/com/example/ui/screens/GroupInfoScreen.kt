@@ -193,8 +193,22 @@ private fun GroupInfoContent(
             isUploadingGroupImage = true
             scope.launch {
                 try {
+                    // Strip EXIF/GPS before upload; never fall back to
+                    // the original photo if preparation fails.
+                    val preparedUri = runCatching {
+                        com.example.data.util.ImageUtils
+                            .preparePhotoForSend(context, uri)
+                    }.getOrNull()
+                    if (preparedUri == null) {
+                        Toast.makeText(
+                            context,
+                            "Photo taiyaar nahi hui, dobara try karo",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
+                    }
                     val cloudRes = com.example.data.util.AttachmentUploadManager
-                        .uploadFile(context, uri, "image")
+                        .uploadFile(context, preparedUri, "image")
                     cloudRes.fold(
                         onSuccess = { res ->
                             val updateRes = runCatching {
@@ -397,7 +411,8 @@ private fun GroupInfoContent(
                         com.example.ui.components.GroupBatchCSection(
                             group = currentGroup,
                             currentUser = currentUser,
-                            groupRepository = groupRepository
+                            groupRepository = groupRepository,
+                            userRepository = userRepository
                         )
                         Spacer(modifier = Modifier.height(18.dp))
                     }

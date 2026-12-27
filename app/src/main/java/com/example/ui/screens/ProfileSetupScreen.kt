@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.repository.UserRepository
 import com.example.ui.components.AvatarSelector
 import com.example.ui.components.PRESET_AVATARS
@@ -57,6 +61,7 @@ import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
@@ -71,10 +76,14 @@ fun ProfileSetupScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    var fullName by remember { mutableStateOf((currentUser?.displayName ?: "").take(50)) }
-    var rawUserId by remember { mutableStateOf("") }
-    var bio by remember { mutableStateOf("") }
-    var selectedAvatar by remember {
+    // Saveable + keyed by account: process death keeps the form, an
+    // account switch never shows the previous account's entries (#36).
+    var fullName by rememberSaveable(currentUser?.uid) {
+        mutableStateOf((currentUser?.displayName ?: "").take(50))
+    }
+    var rawUserId by rememberSaveable(currentUser?.uid) { mutableStateOf("") }
+    var bio by rememberSaveable(currentUser?.uid) { mutableStateOf("") }
+    var selectedAvatar by rememberSaveable(currentUser?.uid) {
         mutableStateOf(currentUser?.photoUrl?.toString()?.ifBlank { null } ?: PRESET_AVATARS.first())
     }
 
@@ -121,7 +130,7 @@ fun ProfileSetupScreen(
         isCheckingAvailability = true
         delay(400) // debounce
         val available = withTimeoutOrNull(10_000) {
-            runCatching { userRepository.isHandleAvailable(cleanHandle) }.getOrNull()
+            checkHandleAvailability(context, cleanHandle, currentUser?.uid)
         }
         isCheckingAvailability = false
         when (available) {
@@ -146,6 +155,7 @@ fun ProfileSetupScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 24.dp, vertical = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -185,7 +195,7 @@ fun ProfileSetupScreen(
             // Full Name input
             OutlinedTextField(
                 value = fullName,
-                onValueChange = { if (it.length <= 50) fullName = it },
+                onValueChange = { fullName = it.take(50) },
                 label = { Text("Full Name") },
                 placeholder = { Text("e.g. Dhiraj Kumar") },
                 singleLine = true,
@@ -204,7 +214,7 @@ fun ProfileSetupScreen(
             // Unique User ID input
             OutlinedTextField(
                 value = rawUserId,
-                onValueChange = { rawUserId = it.trim().removePrefix("@").lowercase() },
+                onValueChange = { rawUserId = it.removePrefix("@").take(31) },
                 label = { Text("Unique User ID") },
                 placeholder = { Text("e.g. dhiraj247") },
                 prefix = { Text("@", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
@@ -259,7 +269,7 @@ fun ProfileSetupScreen(
             // Short Bio
             OutlinedTextField(
                 value = bio,
-                onValueChange = { if (it.length <= 150) bio = it },
+                onValueChange = { bio = it.take(150) },
                 label = { Text("Bio (Optional)") },
                 placeholder = { Text("Hey there! I am using ChatMe Pro.") },
                 maxLines = 3,
@@ -318,9 +328,11 @@ fun ProfileSetupScreen(
                                 "Net slow hai. Save queue me hai, net aate hi ho jayega. Dobara try karo."
                             )
                             result.isSuccess -> onProfileSetupComplete()
-                            else -> snackbarHostState.showSnackbar(
-                                result.exceptionOrNull()?.localizedMessage ?: "Failed to save profile"
-                            )
+                            else -> {
+                                snackbarHostState.showSnackbar(
+                                    "Profile save nahi hua. Net check karke dobara try karo."
+                                )
+                            }
                         }
                     }
                 },
@@ -332,7 +344,7 @@ fun ProfileSetupScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
                     .testTag("continue_profile_button")
             ) {
                 if (isSaving) {
@@ -362,4 +374,26 @@ fun ProfileSetupScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
         )
     }
+}
+
+/**
+ * Tri-state handle check: true = available, false = taken by someone else,
+ * null = check failed (network/permission). UserRepository.isHandleAvailable
+ * returns false on error too, which wrongly showed "already taken"
+ * (audit r2-1 #33), so the usernames doc is read directly here.
+ */
+internal suspend fun checkHandleAvailability(
+    context: android.content.Context,
+    cleanHandle: String,
+    currentUid: String?
+): Boolean? = try {
+    val db = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+        context.applicationContext.getString(R.string.firestore_database_id)
+    )
+    val doc = db.collection("usernames").document(cleanHandle).get().await()
+    if (!doc.exists()) true else doc.getString("uid") == currentUid
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    null
 }

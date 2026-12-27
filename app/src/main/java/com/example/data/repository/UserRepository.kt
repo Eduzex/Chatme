@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.data.model.BlockState
 import com.example.data.model.User
 import com.example.data.util.OperationType
 import com.example.data.util.handleFirestoreError
@@ -12,6 +13,8 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -52,6 +55,8 @@ class UserRepository(
         val uid = auth.currentUser?.uid ?: return
         try {
             val pub = com.example.data.util.E2eeManager.ensureKeyPair(ctx)
+            val existing = db.collection("users").document(uid).get().await()
+            if (existing.exists() && existing.getString("publicKey") == pub) return
             db.collection("users").document(uid).set(
                 mapOf(
                     "publicKey" to pub,
@@ -80,6 +85,7 @@ class UserRepository(
     fun observeUser(uid: String): Flow<User?> = flow {
         val path = "users/$uid"
         var last: User? = null
+        var retryDelayMs = 3_000L
         // Listener errors never crash collectors and never look like
         // "profile deleted": keep last value, resubscribe after a pause.
         while (true) {
@@ -102,7 +108,8 @@ class UserRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.GET, path)
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
@@ -120,6 +127,45 @@ class UserRepository(
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
             null
+        }
+    }
+
+    /** Like [getUserOnce] but distinguishes "no profile" from read error. */
+    suspend fun getUserOnceResult(uid: String): Result<User?> {
+        return try {
+            val doc = db.collection("users").document(uid).get().await()
+            Result.success(
+                if (doc.exists()) {
+                    runCatching { doc.toObject(User::class.java) }
+                        .getOrNull()?.normalised(doc.id)
+                } else null
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$uid")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Like [isHandleAvailable] but a read error is a failure, never
+     * "handle taken" (audit round-2 partial fix). UI should use this.
+     */
+    suspend fun isHandleAvailableResult(handle: String): Result<Boolean> {
+        val cleanHandle = handle.trim().removePrefix("@").lowercase()
+        if (!HANDLE_REGEX.matches(cleanHandle)) return Result.success(false)
+        return try {
+            val doc = db.collection("usernames").document(cleanHandle).get().await()
+            Result.success(
+                if (!doc.exists()) true
+                else doc.getString("uid") == auth.currentUser?.uid
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "usernames/$cleanHandle")
+            Result.failure(e)
         }
     }
 
@@ -273,6 +319,9 @@ class UserRepository(
         }
     }
 
+    @Volatile private var lastPresenceState: Boolean? = null
+    @Volatile private var lastPresenceAtMs: Long = 0L
+
     suspend fun updatePresence(isOnline: Boolean) {
         val uid = auth.currentUser?.uid ?: return
         val path = "users/$uid"
@@ -290,16 +339,26 @@ class UserRepository(
                 ).await()
                 return
             }
+            // Skip repeat writes of the same state within a minute
+            // (heartbeat callers may invoke this often); going offline
+            // always writes so lastSeen is stamped exactly then.
+            val nowMs = System.currentTimeMillis()
+            if (isOnline && lastPresenceState == true &&
+                nowMs - lastPresenceAtMs < 60_000L
+            ) return
             // Merge-set (not update) so presence lands even if the profile
-            // doc was just created / does not exist yet.
-            db.collection("users").document(uid).set(
-                mapOf(
-                    "isOnline" to isOnline,
-                    "lastSeen" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            ).await()
+            // doc was just created / does not exist yet. lastSeen is only
+            // stamped when going OFFLINE; presenceUpdatedAt is the
+            // heartbeat UI uses to detect a killed app stuck "online".
+            val payload = mutableMapOf<String, Any>(
+                "isOnline" to isOnline,
+                "presenceUpdatedAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!isOnline) payload["lastSeen"] = FieldValue.serverTimestamp()
+            db.collection("users").document(uid).set(payload, SetOptions.merge()).await()
+            lastPresenceState = isOnline
+            lastPresenceAtMs = nowMs
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -421,14 +480,21 @@ class UserRepository(
         }
     }
 
-    /** Block/unblock a user for me (users/{uid}.blockedUserIds). */
+    /**
+     * Block/unblock a user for me (users/{uid}.blockedUserIds).
+     * Blocking also removes the friendship and any pending requests
+     * between us, so a blocked user cannot linger in the friends list.
+     * Send paths enforce the block (see [requireNotBlocked]).
+     */
     suspend fun setUserBlocked(targetUid: String, blocked: Boolean): Result<Unit> {
         return try {
             val uid = requireUserId()
             if (targetUid.isBlank() || targetUid == uid) {
                 return Result.failure(IllegalArgumentException("Galat user"))
             }
-            db.collection("users").document(uid).set(
+            val batch = db.batch()
+            batch.set(
+                db.collection("users").document(uid),
                 mapOf(
                     "blockedUserIds" to if (blocked) {
                         FieldValue.arrayUnion(targetUid)
@@ -438,7 +504,14 @@ class UserRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ),
                 SetOptions.merge()
-            ).await()
+            )
+            if (blocked) {
+                batch.delete(db.collection("friends").document("${uid}_$targetUid"))
+                batch.delete(db.collection("friends").document("${targetUid}_$uid"))
+                batch.delete(db.collection("friendRequests").document("${uid}_$targetUid"))
+                batch.delete(db.collection("friendRequests").document("${targetUid}_$uid"))
+            }
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -447,35 +520,82 @@ class UserRepository(
         }
     }
 
+    /**
+     * Block relationship between [uid] and [otherUid] from both stored
+     * block lists. Throws on read failure: callers enforcing blocks
+     * must fail closed, never treat "could not check" as "not blocked".
+     * Note: this needs the other user's blockedUserIds readable; if
+     * rules later split private fields, move this check server-side.
+     */
+    suspend fun blockState(uid: String, otherUid: String): BlockState {
+        if (uid.isBlank() || otherUid.isBlank() || uid == otherUid) {
+            return BlockState.NONE
+        }
+        val myDoc = db.collection("users").document(uid).get().await()
+        val otherDoc = db.collection("users").document(otherUid).get().await()
+        @Suppress("UNCHECKED_CAST")
+        val mine = (myDoc.get("blockedUserIds") as? List<String>) ?: emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val theirs = (otherDoc.get("blockedUserIds") as? List<String>) ?: emptyList()
+        val iBlocked = otherUid in mine
+        val theyBlocked = uid in theirs
+        return when {
+            iBlocked && theyBlocked -> BlockState.BOTH
+            iBlocked -> BlockState.I_BLOCKED_THEM
+            theyBlocked -> BlockState.THEY_BLOCKED_ME
+            else -> BlockState.NONE
+        }
+    }
+
+    /**
+     * Throws IllegalStateException when either side blocked the other.
+     * My own block is named plainly; their block stays generic so the
+     * block itself is not revealed. Read errors propagate (fail closed).
+     */
+    suspend fun requireNotBlocked(uid: String, otherUid: String) {
+        when (blockState(uid, otherUid)) {
+            BlockState.NONE -> Unit
+            BlockState.I_BLOCKED_THEM, BlockState.BOTH -> throw IllegalStateException(
+                "Tumne is user ko block kiya hai. Message bhejne ke liye pehle unblock karo."
+            )
+            BlockState.THEY_BLOCKED_ME -> throw IllegalStateException(
+                "Message bhejna possible nahi hai"
+            )
+        }
+    }
+
     suspend fun getUsersByIds(uids: List<String>): List<User> {
         val clean = uids.filter { it.isNotBlank() }.distinct()
         if (clean.isEmpty()) return emptyList()
-        val result = mutableListOf<User>()
-        for (chunk in clean.chunked(10)) {
-            try {
-                val snapshot = db.collection("users")
-                    .whereIn("uid", chunk)
-                    .get()
-                    .await()
-                result.addAll(
-                    snapshot.documents.mapNotNull { doc ->
-                        runCatching { doc.toObject(User::class.java) }
-                            .getOrNull()?.normalised(doc.id)
+        val byUid = coroutineScope {
+            clean.chunked(30).map { chunk ->
+                async {
+                    val found = mutableMapOf<String, User>()
+                    try {
+                        val snapshot = db.collection("users")
+                            .whereIn("uid", chunk)
+                            .get()
+                            .await()
+                        snapshot.documents.mapNotNull { doc ->
+                            runCatching { doc.toObject(User::class.java) }
+                                .getOrNull()?.normalised(doc.id)
+                        }.forEach { found[it.uid] = it }
+                        // Legacy docs with blank uid field are missed by
+                        // whereIn; fetch those directly.
+                        for (missing in chunk.filter { it !in found }) {
+                            getUserOnce(missing)?.let { found[missing] = it }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        handleFirestoreError(e, OperationType.LIST, "users")
                     }
-                )
-                // Legacy docs with blank uid field are missed by whereIn;
-                // fetch those directly.
-                val found = result.map { it.uid }.toSet()
-                for (missing in chunk.filter { it !in found }) {
-                    getUserOnce(missing)?.let { result.add(it) }
+                    found
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.LIST, "users")
-            }
-        }
-        return result.distinctBy { it.uid }
+            }.map { it.await() }
+        }.fold(mutableMapOf<String, User>()) { acc, m -> acc.putAll(m); acc }
+        // Preserve the caller's order (member lists etc.).
+        return clean.mapNotNull { byUid[it] }
     }
 
     suspend fun updateFcmToken(token: String) {

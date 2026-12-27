@@ -20,6 +20,8 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import android.os.Handler
+import android.os.Looper
 import java.util.Collections
 
 object ChatNotificationManager {
@@ -35,14 +37,160 @@ object ChatNotificationManager {
     @Volatile
     private var activeGroupId: String? = null
 
+    /**
+     * Whether the app UI is currently in the foreground. Suppression of
+     * the open conversation applies ONLY while foreground (audit B14/W2):
+     * backgrounding the app with a chat open must still notify.
+     * MainActivity should call [setAppForeground] from onStart/onStop.
+     * Until wired, entering a conversation implies foreground (old
+     * behaviour), so nothing regresses.
+     */
+    @Volatile
+    private var appInForeground: Boolean = false
+
+    fun setAppForeground(foreground: Boolean) {
+        appInForeground = foreground
+    }
+
+    fun isAppInForeground(): Boolean = appInForeground
+
+    /** Marks [chatId] as the open direct chat (null = none). */
+    fun setActiveChat(chatId: String?, context: Context? = null) {
+        setActiveConversation(chatId, null, context)
+    }
+
+    /** Marks [groupId] as the open group (null = none). */
+    fun setActiveGroup(groupId: String?, context: Context? = null) {
+        setActiveConversation(null, groupId, context)
+    }
+
+    fun activeChatIdOrNull(): String? = activeChatId
+    fun activeGroupIdOrNull(): String? = activeGroupId
+
+    /** True when the user is looking at this conversation right now. */
+    fun isViewingConversation(chatId: String?, groupId: String?): Boolean {
+        if (!appInForeground) return false
+        if (!chatId.isNullOrBlank() && activeChatId == chatId) return true
+        if (!groupId.isNullOrBlank() && activeGroupId == groupId) return true
+        return false
+    }
+
     private var currentUserId: String? = null
     private var groupsListener: ListenerRegistration? = null
     private var chatsListener: ListenerRegistration? = null
     private var friendRequestsListener: ListenerRegistration? = null
 
-    // Deduplication set for already posted notification events
-    private val notifiedEvents = Collections.synchronizedSet(LinkedHashSet<String>())
-    private const val MAX_NOTIFIED_HISTORY = 200
+    // Shared FCM + Firestore-listener deduplication (audit B13): whichever
+    // path claims a message first posts the notification, the other is
+    // dropped. Key -> claim time (ms). Exact messageId keys are kept
+    // 10 minutes; fallback conversation keys only dedupe inside a short
+    // window so a genuinely new message moments later still notifies.
+    private val notifiedEvents =
+        Collections.synchronizedMap(LinkedHashMap<String, Long>())
+    private const val MAX_NOTIFIED_HISTORY = 500
+    private const val DEDUPE_EXACT_TTL_MS = 10 * 60_000L
+    private const val DEDUPE_FALLBACK_WINDOW_MS = 8_000L
+
+    /**
+     * Claims the right to post a notification for one message. Returns
+     * false (do not post) when: the sender is the current user, the user
+     * is foreground-viewing that conversation, or the same message was
+     * already claimed by the other path (FCM vs listener).
+     *
+     * Pass [messageId] whenever available for exact dedupe. Senders
+     * should include messageId in push data and lastMessageId on the
+     * chat/group doc; without it a chat+sender fallback window is used.
+     */
+    fun claimMessageNotification(
+        messageId: String? = null,
+        chatId: String? = null,
+        groupId: String? = null,
+        senderId: String? = null,
+        currentUid: String? = null
+    ): Boolean {
+        if (!senderId.isNullOrBlank() && senderId == currentUid) return false
+        if (isViewingConversation(chatId, groupId)) return false
+        val now = System.currentTimeMillis()
+        synchronized(notifiedEvents) {
+            pruneNotifiedLocked(now)
+            if (!messageId.isNullOrBlank()) {
+                val key = "msg:$messageId"
+                if (notifiedEvents.containsKey(key)) return false
+                notifiedEvents[key] = now
+                // Also seed the fallback key so the listener path (which
+                // may not know the messageId) dedupes against this claim.
+                fallbackKey(chatId, groupId, senderId)?.let {
+                    notifiedEvents[it] = now
+                }
+                return true
+            }
+            val key = fallbackKey(chatId, groupId, senderId) ?: return true
+            val claimedAt = notifiedEvents[key]
+            if (claimedAt != null && now - claimedAt < DEDUPE_FALLBACK_WINDOW_MS) {
+                return false
+            }
+            notifiedEvents[key] = now
+            return true
+        }
+    }
+
+    private fun fallbackKey(
+        chatId: String?,
+        groupId: String?,
+        senderId: String?
+    ): String? {
+        val conv = when {
+            !chatId.isNullOrBlank() -> "chat:$chatId"
+            !groupId.isNullOrBlank() -> "grp:$groupId"
+            else -> return null
+        }
+        return "conv:$conv:${senderId.orEmpty()}"
+    }
+
+    private fun pruneNotifiedLocked(now: Long) {
+        val iterator = notifiedEvents.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value > DEDUPE_EXACT_TTL_MS) iterator.remove()
+        }
+        while (notifiedEvents.size >= MAX_NOTIFIED_HISTORY) {
+            val firstKey = notifiedEvents.keys.iterator().next()
+            notifiedEvents.remove(firstKey)
+        }
+    }
+
+    /** True when this conversation is PIN-locked on this device. */
+    fun isConversationLocked(context: Context, conversationId: String?): Boolean {
+        if (conversationId.isNullOrBlank()) return false
+        return try {
+            BatchCPrefs.chatLocked(context, conversationId) &&
+                BatchCPrefs.hasPin(context)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Notification-safe preview: locked chats and encrypted messages never
+     * show plaintext (or ciphertext) in a notification.
+     */
+    fun notificationPreview(
+        context: Context,
+        conversationId: String?,
+        rawPreview: String
+    ): String {
+        if (isConversationLocked(context, conversationId)) return "🔒 New message"
+        val preview = rawPreview.trim()
+        if (preview.isBlank()) return "New message"
+        if (preview.startsWith("🔒")) return "🔒 New message"
+        // Ciphertext-looking blob (long, spaceless, base64-ish): mask it.
+        if (preview.length >= 40 && !preview.contains(' ') &&
+            preview.all { it.isLetterOrDigit() || it in "+/=_-" }
+        ) {
+            return "🔒 New message"
+        }
+        return preview
+    }
 
     fun init(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -95,13 +243,19 @@ object ChatNotificationManager {
             }
 
             notificationManager.createNotificationChannels(listOf(groupChannel, chatChannel, friendChannel))
-            Log.d(TAG, "Notification channels initialized successfully")
+            // App-start housekeeping: stale upload/photo/voice temp sweep
+            // (audit B3). Cheap directory listing, safe to repeat.
+            try { ChatMeCloudClient.cleanupStaleTempFiles(context) } catch (_: Exception) {}
         }
     }
 
     fun setActiveConversation(chatId: String?, groupId: String?, context: Context? = null) {
         activeChatId = chatId
         activeGroupId = groupId
+        // Entering a conversation happens in the foreground; onStop wiring
+        // (setAppForeground(false)) is what later re-enables notifications
+        // for the still-open chat when the app is backgrounded.
+        if (chatId != null || groupId != null) appInForeground = true
 
         // If user entered a conversation, dismiss its active notifications
         context?.let { ctx ->
@@ -120,7 +274,7 @@ object ChatNotificationManager {
         if (currentUserId == uid && groupsListener != null &&
             chatsListener != null && friendRequestsListener != null
         ) {
-            Log.d(TAG, "Already listening for notifications for uid: $uid")
+            Log.d(TAG, "Already listening for notifications")
             return
         }
 
@@ -140,11 +294,13 @@ object ChatNotificationManager {
             .whereArrayContains("members", uid)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    Log.e(TAG, "Error listening to groups for notifications", error)
+                    Log.e(TAG, "Error listening to groups for notifications")
                     groupsListener?.remove(); groupsListener = null
+                    scheduleListenerRestart(appContext, uid)
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
+                restartAttempt = 0
 
                 if (isGroupsInitial) {
                     // Record existing states without notifying
@@ -152,7 +308,7 @@ object ChatNotificationManager {
                         val group = runCatching { doc.toObject(Group::class.java) }
                             .getOrNull() ?: continue
                         group.lastMessageTime?.let { t ->
-                            recordEventKey("${group.groupId}:${t.seconds}:${group.lastMessage}")
+                            recordEventKey("grp:${group.groupId}:${t.seconds}")
                         }
                     }
                     isGroupsInitial = false
@@ -175,18 +331,20 @@ object ChatNotificationManager {
             .whereArrayContains("participants", uid)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    Log.e(TAG, "Error listening to chats for notifications", error)
+                    Log.e(TAG, "Error listening to chats for notifications")
                     chatsListener?.remove(); chatsListener = null
+                    scheduleListenerRestart(appContext, uid)
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
+                restartAttempt = 0
 
                 if (isChatsInitial) {
                     for (doc in snapshot.documents) {
                         val chat = runCatching { doc.toObject(Chat::class.java) }
                             .getOrNull() ?: continue
                         chat.lastMessageTime?.let { t ->
-                            recordEventKey("${chat.chatId}:${t.seconds}:${chat.lastMessage}")
+                            recordEventKey("chat:${chat.chatId}:${t.seconds}")
                         }
                     }
                     isChatsInitial = false
@@ -210,11 +368,13 @@ object ChatNotificationManager {
             .whereEqualTo("status", "pending")
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    Log.e(TAG, "Error listening to friend requests for notifications", error)
+                    Log.e(TAG, "Error listening to friend requests for notifications")
                     friendRequestsListener?.remove(); friendRequestsListener = null
+                    scheduleListenerRestart(appContext, uid)
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
+                restartAttempt = 0
 
                 if (isRequestsInitial) {
                     isRequestsInitial = false
@@ -231,7 +391,7 @@ object ChatNotificationManager {
                 }
             }
 
-        Log.d(TAG, "Notification manager started for user: $uid")
+        Log.d(TAG, "Notification manager started")
     }
 
     private fun handleGroupUpdate(
@@ -242,25 +402,39 @@ object ChatNotificationManager {
     ) {
         val gid = group.groupId.ifBlank { group.id }
         if (gid.isBlank()) return
-
-        // Skip if sender is self
-        if (group.lastMessageSenderId == currentUid || group.lastMessageSenderId.isBlank()) return
-
-        // Skip if user is currently inside this group
-        if (activeGroupId == gid) return
+        if (group.lastMessageSenderId == currentUid ||
+            group.lastMessageSenderId.isBlank()
+        ) return
 
         val messageTime = group.lastMessageTime
         if (messageTime != null &&
             messageTime.seconds < startTime.seconds - 5
         ) return
-        val eventKey = "grp:$gid:${messageTime?.seconds ?: 0}:${group.lastMessage}"
-        if (!recordEventKey(eventKey)) {
-            return // Already notified
-        }
+        // Exact replay guard for this listener, then the shared claim that
+        // dedupes against FCM and suppresses the open conversation.
+        val eventKey = "grp:$gid:${messageTime?.seconds ?: 0}:${group.lastMessageSenderId}"
+        if (!recordEventKey(eventKey)) return
+        if (!claimMessageNotification(
+                chatId = null, groupId = gid,
+                senderId = group.lastMessageSenderId, currentUid = currentUid
+            )
+        ) return
 
-        val groupTitle = group.groupName.ifBlank { "Group Message" }
-        val senderLabel = if (group.lastMessageSenderName.isNotBlank()) "${group.lastMessageSenderName}: " else ""
-        val preview = senderLabel + group.lastMessage.ifBlank { "New message in group" }
+        val locked = isConversationLocked(context, gid)
+        val groupTitle = if (locked) "ChatMe"
+            else group.groupName.ifBlank { "Group Message" }
+        val senderLabel = if (!locked && group.lastMessageSenderName.isNotBlank()) {
+            "${group.lastMessageSenderName}: "
+        } else {
+            ""
+        }
+        val preview = if (locked) {
+            "🔒 New message"
+        } else {
+            senderLabel + notificationPreview(
+                context, gid, group.lastMessage.ifBlank { "New message in group" }
+            )
+        }
 
         showSystemNotification(
             context = context,
@@ -270,8 +444,8 @@ object ChatNotificationManager {
             message = preview,
             intentExtras = mapOf(
                 "groupId" to gid,
-                "groupName" to group.groupName,
-                "groupImage" to group.groupImage
+                "groupName" to if (locked) "" else group.groupName,
+                "groupImage" to if (locked) "" else group.groupImage
             )
         )
     }
@@ -284,31 +458,37 @@ object ChatNotificationManager {
     ) {
         val cid = chat.chatId.ifBlank { chat.id }
         if (cid.isBlank()) return
+        if (chat.lastMessageSenderId == currentUid ||
+            chat.lastMessageSenderId.isBlank()
+        ) return
 
-        // Skip if sender is self
-        if (chat.lastMessageSenderId == currentUid || chat.lastMessageSenderId.isBlank()) return
-
-        // Skip if user is currently viewing this chat
-        if (activeChatId == cid) return
-
-        // Check freshness (ignore stale replays from before listening started)
         val messageTime = chat.lastMessageTime
         if (messageTime != null &&
             messageTime.seconds < startTime.seconds - 5
         ) return
-        val eventKey = "chat:$cid:${messageTime?.seconds ?: 0}:${chat.lastMessage}"
-        if (!recordEventKey(eventKey)) {
-            return // Already notified
-        }
+        val eventKey = "chat:$cid:${messageTime?.seconds ?: 0}:${chat.lastMessageSenderId}"
+        if (!recordEventKey(eventKey)) return
+        if (!claimMessageNotification(
+                chatId = cid, groupId = null,
+                senderId = chat.lastMessageSenderId, currentUid = currentUid
+            )
+        ) return
 
+        val locked = isConversationLocked(context, cid)
         val partnerUid = chat.participants.firstOrNull { it != currentUid }.orEmpty()
         val partnerData = chat.participantDetails[partnerUid]
-        val partnerName = partnerData?.get("name")?.ifBlank { null }
-            ?: partnerData?.get("fullName")?.ifBlank { null }
-            ?: partnerData?.get("userId")
-            ?: "Friend"
-        val partnerAvatar = partnerData?.get("profileImage").orEmpty()
-        val preview = chat.lastMessage.ifBlank { "New message" }
+        val partnerName = if (locked) {
+            "ChatMe"
+        } else {
+            partnerData?.get("name")?.ifBlank { null }
+                ?: partnerData?.get("fullName")?.ifBlank { null }
+                ?: partnerData?.get("userId")
+                ?: "Friend"
+        }
+        val partnerAvatar = if (locked) "" else partnerData?.get("profileImage").orEmpty()
+        val preview = notificationPreview(
+            context, cid, chat.lastMessage.ifBlank { "New message" }
+        )
 
         showSystemNotification(
             context = context,
@@ -319,7 +499,7 @@ object ChatNotificationManager {
             intentExtras = mapOf(
                 "chatId" to cid,
                 "senderId" to partnerUid,
-                "senderName" to partnerName,
+                "senderName" to if (locked) "" else partnerName,
                 "senderImage" to partnerAvatar
             )
         )
@@ -335,7 +515,9 @@ object ChatNotificationManager {
 
         showSystemNotification(
             context = context,
-            notificationId = req.requestId.hashCode(),
+            notificationId = req.requestId.ifBlank {
+                "freq:${req.senderId}:${req.receiverId}"
+            }.hashCode(),
             channelId = CHANNEL_FRIENDS,
             title = title,
             message = body,
@@ -386,7 +568,7 @@ object ChatNotificationManager {
 
             val notificationManager = NotificationManagerCompat.from(context)
             notificationManager.notify(notificationId, builder.build())
-            Log.d(TAG, "Notification delivered: [$channelId] $title -> $message")
+            Log.d(TAG, "Notification delivered on channel $channelId")
         } catch (e: SecurityException) {
             Log.w(TAG, "Notification permission not granted yet: ${e.message}")
         } catch (e: Exception) {
@@ -395,18 +577,43 @@ object ChatNotificationManager {
     }
 
     private fun recordEventKey(key: String): Boolean {
+        val now = System.currentTimeMillis()
         synchronized(notifiedEvents) {
-            if (notifiedEvents.contains(key)) return false
-            if (notifiedEvents.size >= MAX_NOTIFIED_HISTORY) {
-                val firstKey = notifiedEvents.iterator().next()
-                notifiedEvents.remove(firstKey)
-            }
-            notifiedEvents.add(key)
+            pruneNotifiedLocked(now)
+            if (notifiedEvents.containsKey(key)) return false
+            notifiedEvents[key] = now
             return true
         }
     }
 
+    // Listener restart with backoff (audit B15): a transient Firestore
+    // error must not kill notifications until the next login.
+    private val restartHandler = Handler(Looper.getMainLooper())
+    @Volatile private var restartScheduled: Boolean = false
+    @Volatile private var restartAttempt: Int = 0
+
+    private fun scheduleListenerRestart(context: Context, uid: String) {
+        if (restartScheduled) return
+        restartScheduled = true
+        restartAttempt++
+        val delayMs = minOf(30_000L * restartAttempt, 5 * 60_000L)
+        val appContext = context.applicationContext
+        restartHandler.postDelayed({
+            restartScheduled = false
+            // Only restart for the same signed-in user still being listened to.
+            if (currentUserId != uid) return@postDelayed
+            groupsListener?.remove(); groupsListener = null
+            chatsListener?.remove(); chatsListener = null
+            friendRequestsListener?.remove(); friendRequestsListener = null
+            currentUserId = null
+            startListening(appContext, uid)
+        }, delayMs)
+    }
+
     fun stopListening() {
+        restartHandler.removeCallbacksAndMessages(null)
+        restartScheduled = false
+        restartAttempt = 0
         groupsListener?.remove()
         groupsListener = null
         chatsListener?.remove()
@@ -416,6 +623,7 @@ object ChatNotificationManager {
         currentUserId = null
         activeChatId = null
         activeGroupId = null
+        appInForeground = false
         synchronized(notifiedEvents) { notifiedEvents.clear() }
         Log.d(TAG, "Stopped notification listeners")
     }

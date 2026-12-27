@@ -127,7 +127,66 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            db.collection("friendRequests").document(requestId).set(payload).await()
+            val requestRef = db.collection("friendRequests").document(requestId)
+            val reverseRef = db.collection("friendRequests")
+                .document("${receiver.uid}_$uid")
+            val friendRef = db.collection("friends")
+                .document("${uid}_${receiver.uid}")
+            val myRef = db.collection("users").document(uid)
+            val receiverRef = db.collection("users").document(receiver.uid)
+            db.runTransaction { tx ->
+                if (tx.get(friendRef).exists()) {
+                    throw IllegalStateException(
+                        "You are already friends with @${receiver.userId}."
+                    )
+                }
+                @Suppress("UNCHECKED_CAST")
+                val myBlockedNow =
+                    (tx.get(myRef).get("blockedUserIds") as? List<String>)
+                        ?: emptyList()
+                if (receiver.uid in myBlockedNow) {
+                    throw IllegalStateException("Pehle is user ko unblock karo")
+                }
+                @Suppress("UNCHECKED_CAST")
+                val theirBlockedNow =
+                    (tx.get(receiverRef).get("blockedUserIds") as? List<String>)
+                        ?: emptyList()
+                if (uid in theirBlockedNow) {
+                    throw IllegalStateException("Request bhejna possible nahi hai")
+                }
+                val existingNow = tx.get(requestRef)
+                if (existingNow.exists()) {
+                    when (existingNow.getString("status")) {
+                        "pending" -> throw IllegalStateException(
+                            "Friend request has already been sent."
+                        )
+                        "accepted" -> throw IllegalStateException(
+                            "You are already friends with @${receiver.userId}."
+                        )
+                        "rejected" -> {
+                            val updated = existingNow.getTimestamp("updatedAt")
+                            if (updated != null &&
+                                System.currentTimeMillis() -
+                                updated.toDate().time < 24 * 60 * 60_000L
+                            ) {
+                                throw IllegalStateException(
+                                    "Request reject hui thi, 24 ghante baad dobara try karo"
+                                )
+                            }
+                        }
+                    }
+                }
+                val reverseNow = tx.get(reverseRef)
+                if (reverseNow.exists() &&
+                    reverseNow.getString("status") == "pending"
+                ) {
+                    throw IllegalStateException(
+                        "Is user ki request pehle se aayi hai, use accept karo"
+                    )
+                }
+                tx.set(requestRef, payload)
+                null
+            }.await()
 
             try {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
@@ -157,6 +216,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
 
     fun observeIncomingRequests(uid: String): Flow<List<FriendRequest>> = flow {
         var last: List<FriendRequest> = emptyList()
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -184,13 +244,15 @@ class FriendRepository(private val db: FirebaseFirestore) {
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "friendRequests")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
 
     fun observeOutgoingRequests(uid: String): Flow<List<FriendRequest>> = flow {
         var last: List<FriendRequest> = emptyList()
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -220,7 +282,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "friendRequests")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
@@ -264,10 +327,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     IllegalStateException("You cannot accept your own request.")
                 )
             }
-            val sortedParticipants = listOf(uid, request.senderId).sorted()
-            val chatId = "${sortedParticipants[0]}_${sortedParticipants[1]}"
             val requestRef = db.collection("friendRequests").document(requestId)
-            val chatRef = db.collection("chats").document(chatId)
+            var serverSenderId = request.senderId
 
             // Transaction: re-check status/receiver on the server copy, and
             // never overwrite an existing chat's metadata.
@@ -286,6 +347,30 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 if (senderId.isBlank() || senderId == uid) {
                     throw IllegalStateException("Galat request")
                 }
+                serverSenderId = senderId
+                // Block check on server copies: a blocked pair can
+                // never become friends via a stale request object.
+                @Suppress("UNCHECKED_CAST")
+                val myBlocked =
+                    (tx.get(db.collection("users").document(uid))
+                        .get("blockedUserIds") as? List<String>) ?: emptyList()
+                if (senderId in myBlocked) {
+                    throw IllegalStateException(
+                        "Tumne is user ko block kiya hai. Pehle unblock karo."
+                    )
+                }
+                @Suppress("UNCHECKED_CAST")
+                val theirBlocked =
+                    (tx.get(db.collection("users").document(senderId))
+                        .get("blockedUserIds") as? List<String>) ?: emptyList()
+                if (uid in theirBlocked) {
+                    throw IllegalStateException("Request accept possible nahi hai")
+                }
+                // Chat id/participants derived from the SERVER sender,
+                // never from the passed-in (possibly stale) object.
+                val sortedParticipants = listOf(uid, senderId).sorted()
+                val chatId = "${sortedParticipants[0]}_${sortedParticipants[1]}"
+                val chatRef = db.collection("chats").document(chatId)
                 val chatDoc = tx.get(chatRef)
 
                 tx.update(
@@ -370,7 +455,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
 
             try {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
-                    targetUserId = request.senderId,
+                    targetUserId = serverSenderId,
                     title = "Friend Request Accepted",
                     body = "${currentUser.fullName} accepted your friend request!",
                     data = mapOf(
@@ -429,6 +514,7 @@ class FriendRepository(private val db: FirebaseFirestore) {
 
     fun observeFriends(uid: String): Flow<List<Friend>> = flow {
         var last: List<Friend> = emptyList()
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -459,7 +545,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "friends")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }

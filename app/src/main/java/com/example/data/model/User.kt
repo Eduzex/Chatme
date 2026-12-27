@@ -27,7 +27,10 @@ data class User(
     // Batch C privacy + backup pointer (fileId only, never a link)
     val hideLastSeen: Boolean = false,
     val hideSeen: Boolean = false,
-    val backupFileId: String = ""
+    val backupFileId: String = "",
+    // Last presence heartbeat; UI should treat isOnline as stale when
+    // this is old (killed app never writes offline).
+    @ServerTimestamp val presenceUpdatedAt: Timestamp? = null
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "uid" to uid,
@@ -50,3 +53,6 @@ data class User(
         "backupFileId" to backupFileId
     ).filterValues { it != null }
 }
+
+/** Block relationship between me and another user, from stored block lists. */
+enum class BlockState { NONE, I_BLOCKED_THEM, THEY_BLOCKED_ME, BOTH }

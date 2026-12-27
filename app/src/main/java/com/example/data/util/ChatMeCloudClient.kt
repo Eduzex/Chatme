@@ -7,20 +7,35 @@ import android.webkit.MimeTypeMap
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 
 data class ChatMeFileResult(
     val fileId: String,
@@ -49,6 +64,9 @@ object ChatMeCloudClient {
     /** Hidden-API storage proxy (Cloudflare Worker). No key in the app. */
     const val STORAGE_BASE = "https://chatme-storage.abhishekraxel.workers.dev"
 
+    /** The ONLY host a Firebase ID token may ever be attached to (storage). */
+    const val STORAGE_HOST = "chatme-storage.abhishekraxel.workers.dev"
+
     /** Legacy push-notification backend (not storage). */
     private const val PUSH_BASE_URL = "https://app-fijq9ap4p8n5.appmedo.com"
 
@@ -59,11 +77,38 @@ object ChatMeCloudClient {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(180, TimeUnit.SECONDS)
+        // Manual retry() below owns retries; transport retry stacking on a
+        // 19MB chunk POST can block for tens of minutes (audit P5).
+        .retryOnConnectionFailure(false)
         .build()
+
+    // Serialises whole uploads: at most one chunk stream in flight, so a
+    // chat upload + avatar/status/backup upload cannot stack buffers (C2).
+    private val uploadMutex = Mutex()
 
     fun fileUrl(fileId: String) = "$STORAGE_BASE/file/${Uri.encode(fileId)}"
     fun thumbUrl(fileId: String) = "$STORAGE_BASE/thumb/${Uri.encode(fileId)}"
-    fun isStorageUrl(url: String) = url.startsWith(STORAGE_BASE)
+
+    /**
+     * True ONLY for https URLs whose host is exactly [STORAGE_HOST].
+     * A prefix check would leak the Firebase ID token to lookalike hosts
+     * such as `chatme-storage...workers.dev.evil.com` (audit S8), so the
+     * URI is parsed and scheme + host compared exactly; user-info and
+     * non-default ports are rejected too.
+     */
+    fun isStorageUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val uri = try { Uri.parse(url) } catch (_: Exception) { return false }
+        return isStorageUri(uri)
+    }
+
+    fun isStorageUri(uri: Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.host.equals(STORAGE_HOST, ignoreCase = true)) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val port = uri.port
+        return port == -1 || port == 443
+    }
 
     /** Extract vault fileId from a Worker file/thumb URL, or null. */
     fun fileIdFromUrl(url: String): String? {
@@ -81,7 +126,7 @@ object ChatMeCloudClient {
         var name = rawName.orEmpty()
             .substringAfterLast('/')
             .substringAfterLast('\\')
-            .replace(Regex("[\\u0000-\\u001F\\u007F<>:\"|?*]"), "_")
+            .replace(Regex("[\\u0000-\\u001F\\u007F<>:\"|?*\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "_"
             .trim()
             .trimStart('.')
             .trim()
@@ -95,7 +140,14 @@ object ChatMeCloudClient {
             }
             if (!ext.isNullOrBlank()) name = "$name.$ext"
         }
-        return name.take(180)
+        if (name.length <= 180) return name
+        // Truncate the stem, never the extension (audit S17).
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0 && name.length - dot <= 11) {
+            name.take(180 - (name.length - dot)) + name.substring(dot)
+        } else {
+            name.take(180)
+        }
     }
 
     /** MIME type for a filename extension, or null if unknown. */
@@ -105,37 +157,78 @@ object ChatMeCloudClient {
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
     }
 
-    // Short in-memory token cache so image loading does not stampede Firebase.
+    // In-memory token cache so image loading does not stampede Firebase.
+    // Expiry comes from the token's own `exp` claim (minus 5 min), NOT from
+    // fetch time: getIdToken(false) can return a token already ~55 min old,
+    // and caching that for another 45 min served expired tokens (audit B6).
     @Volatile private var cachedToken: String? = null
-    @Volatile private var cachedTokenAtMs: Long = 0L
+    @Volatile private var cachedTokenExpiresAtMs: Long = 0L
     @Volatile private var cachedTokenUid: String? = null
+    private val tokenMutex = Mutex()
+
+    private fun tokenExpiryMs(token: String): Long {
+        val payload = token.split('.').getOrNull(1) ?: return 0L
+        return try {
+            val padded = payload + "=".repeat((4 - payload.length % 4) % 4)
+            val json = String(
+                Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP),
+                Charsets.UTF_8
+            )
+            val expSec = JSONObject(json).optLong("exp", 0L)
+            if (expSec > 0L) expSec * 1000L else 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun cacheToken(token: String, uid: String) {
+        cachedToken = token
+        cachedTokenUid = uid
+        val exp = tokenExpiryMs(token)
+        // Unknown exp: trust the cache only briefly.
+        cachedTokenExpiresAtMs = if (exp > 0L) exp else
+            System.currentTimeMillis() + 10 * 60_000L
+    }
+
+    private fun cachedTokenIfFresh(uid: String): String? {
+        val cached = cachedToken ?: return null
+        if (cachedTokenUid != uid) return null
+        return if (System.currentTimeMillis() < cachedTokenExpiresAtMs - 5 * 60_000L) {
+            cached
+        } else {
+            null
+        }
+    }
+
+    /** Drops the cached token (call after a 401 before force-refreshing). */
+    fun invalidateCachedToken() {
+        cachedToken = null
+        cachedTokenUid = null
+        cachedTokenExpiresAtMs = 0L
+    }
 
     suspend fun getFirebaseToken(forceRefresh: Boolean = false): String? {
         val uid = Firebase.auth.currentUser?.uid ?: run {
-            cachedToken = null
-            cachedTokenUid = null
+            invalidateCachedToken()
             return null
         }
-        val cached = cachedToken
-        if (!forceRefresh && cached != null && cachedTokenUid == uid &&
-            System.currentTimeMillis() - cachedTokenAtMs < 45 * 60_000L
-        ) {
-            return cached
-        }
-        return try {
-            val token = Firebase.auth.currentUser
-                ?.getIdToken(forceRefresh)?.await()?.token
-            if (token != null) {
-                cachedToken = token
-                cachedTokenAtMs = System.currentTimeMillis()
-                cachedTokenUid = uid
+        if (!forceRefresh) cachedTokenIfFresh(uid)?.let { return it }
+        // Single-flight: concurrent image loads share one Firebase fetch.
+        return tokenMutex.withLock {
+            if (!forceRefresh) cachedTokenIfFresh(uid)?.let { return@withLock it }
+            // Account may have switched while waiting for the lock.
+            val user = Firebase.auth.currentUser
+            if (user == null || user.uid != uid) return@withLock null
+            try {
+                val token = user.getIdToken(forceRefresh).await()?.token
+                if (token != null) cacheToken(token, uid)
+                token
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to fetch Firebase ID token", e)
+                null
             }
-            token
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch Firebase ID token", e)
-            null
         }
     }
 
@@ -143,49 +236,83 @@ object ChatMeCloudClient {
      * Blocking token fetch for OkHttp interceptors / DownloadManager setup.
      * Must not be called on the main thread.
      */
-    fun getFirebaseTokenBlocking(): String? {
+    fun getFirebaseTokenBlocking(forceRefresh: Boolean = false): String? {
         val uid = Firebase.auth.currentUser?.uid ?: return null
-        val cached = cachedToken
-        if (cached != null && cachedTokenUid == uid &&
-            System.currentTimeMillis() - cachedTokenAtMs < 45 * 60_000L
-        ) {
-            return cached
-        }
+        if (!forceRefresh) cachedTokenIfFresh(uid)?.let { return it }
         return try {
             val user = Firebase.auth.currentUser ?: return null
-            val token = Tasks.await(user.getIdToken(false), 15, TimeUnit.SECONDS)?.token
-            if (token != null) {
-                cachedToken = token
-                cachedTokenAtMs = System.currentTimeMillis()
-                cachedTokenUid = uid
-            }
+            if (user.uid != uid) return null
+            val token = Tasks.await(
+                user.getIdToken(forceRefresh), 15, TimeUnit.SECONDS
+            )?.token
+            if (token != null) cacheToken(token, uid)
             token
         } catch (e: Exception) {
             null
         }
     }
 
-    /** Short-lived signed URL for external players; never shown in the UI. */
+    /** Reads at most [maxBytes] of a response body (audit P5: unbounded). */
+    private fun readBodyLimited(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        return body.byteStream().use { input ->
+            val buffer = ByteArray(8192)
+            val out = java.io.ByteArrayOutputStream()
+            var total = 0
+            while (total < maxBytes) {
+                val n = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+                if (n < 0) break
+                out.write(buffer, 0, n)
+                total += n
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    /**
+     * Executes [call] so coroutine cancellation actually cancels the OkHttp
+     * call instead of leaving a blocking execute() uploading (audit B4).
+     */
+    private suspend fun executeCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { try { call.cancel() } catch (_: Exception) {} }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            })
+        }
+
+    /**
+     * Short-lived signed URL for external players; never shown in the UI.
+     * TTL is 10 minutes (was 1 hour): a signed URL is a bearer capability
+     * handed to other apps, so keep its life short (audit S16).
+     */
     suspend fun signedUrl(fileId: String): String? = withContext(Dispatchers.IO) {
         try {
             var token = getFirebaseToken() ?: return@withContext null
             repeat(2) { attempt ->
                 val request = Request.Builder()
-                    .url("$STORAGE_BASE/sign/${Uri.encode(fileId)}?ttl=3600")
+                    .url("$STORAGE_BASE/sign/${Uri.encode(fileId)}?ttl=600")
                     .addHeader("Authorization", "Bearer $token")
                     .get()
                     .build()
-                val result = httpClient.newCall(request).execute().use { res ->
+                val result = executeCancellable(httpClient.newCall(request)).use { res ->
                     when {
                         res.isSuccessful ->
-                            JSONObject(res.body?.string().orEmpty())
+                            JSONObject(readBodyLimited(res.body, 16 * 1024))
                                 .optString("url").ifBlank { null }
                         res.code == 401 && attempt == 0 -> "RETRY_401"
                         else -> null
                     }
                 }
                 if (result != "RETRY_401") return@withContext result
-                token = getFirebaseToken(forceRefresh = true) ?: return@withContext null
+                invalidateCachedToken()
+                token = getFirebaseToken(forceRefresh = true)
+                    ?: return@withContext null
             }
             null
         } catch (e: CancellationException) {
@@ -196,17 +323,25 @@ object ChatMeCloudClient {
         }
     }
 
+    /** HTTP failure carrying its status so retry() can decide (audit B5). */
+    private class HttpStatusException(val code: Int, message: String) :
+        IOException(message)
+
     private fun friendlyError(code: Int, body: String): Exception {
-        val message = try {
-            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
+        // Never surface raw server text to the user (audit W4/L2); [body] is
+        // only inspected by callers that need the already-complete signal.
         return when {
-            code == 503 -> IOException("Storage abhi setup nahi hua hai, thodi der baad try karo")
+            code == 503 -> HttpStatusException(
+                code, "Storage abhi setup nahi hua hai, thodi der baad try karo"
+            )
             code == 401 -> Exception("Login expire ho gaya, app dobara kholo")
-            message.isNotBlank() && code < 500 -> Exception(message)
-            code >= 500 -> IOException("storage $code")
+            code == 413 -> Exception("File bahut badi hai")
+            code == 429 -> HttpStatusException(
+                code, "Bahut zyada try ho gaya, thodi der baad try karo"
+            )
+            code >= 500 -> HttpStatusException(
+                code, "Storage me dikkat hai, dobara try karo"
+            )
             else -> Exception("File bhejna fail ho gaya ($code), dobara try karo")
         }
     }
@@ -219,7 +354,14 @@ object ChatMeCloudClient {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                delay(delayMs)
+                // Retry transport errors plus 408/429/5xx; other 4xx are
+                // final (audit B5).
+                if (e is HttpStatusException &&
+                    e.code != 408 && e.code != 429 && e.code < 500
+                ) {
+                    throw e
+                }
+                delay(delayMs + Random.nextLong(0, 500))
                 delayMs *= 2
             }
         }
@@ -227,36 +369,81 @@ object ChatMeCloudClient {
     }
 
     /**
-     * POST with a fresh (cached/refreshing) Firebase token per call, so a
-     * long upload never dies on the 1-hour token expiry; one forced refresh
-     * + retry on 401. Returns (statusCode, body).
+     * Streams exactly [length] bytes of [file] starting at [offset] with a
+     * small buffer, so a 19MB chunk never needs a 19MB heap buffer (C2).
+     * A fresh body is created per attempt, so retries re-read from disk.
+     */
+    private class FileSegmentRequestBody(
+        private val file: File,
+        private val offset: Long,
+        private val length: Long,
+        private val mediaType: MediaType?
+    ) : RequestBody() {
+        override fun contentType(): MediaType? = mediaType
+        override fun contentLength(): Long = length
+        override fun writeTo(sink: BufferedSink) {
+            FileInputStream(file).use { input ->
+                var skipped = 0L
+                while (skipped < offset) {
+                    val n = input.skip(offset - skipped)
+                    if (n <= 0L) {
+                        if (input.read() < 0) break
+                        skipped++
+                    } else {
+                        skipped += n
+                    }
+                }
+                val buffer = ByteArray(128 * 1024)
+                var remaining = length
+                while (remaining > 0) {
+                    val n = input.read(
+                        buffer, 0, minOf(buffer.size.toLong(), remaining).toInt()
+                    )
+                    if (n < 0) throw IOException("File upload ke beech me badal gayi")
+                    sink.write(buffer, 0, n)
+                    remaining -= n
+                }
+            }
+        }
+    }
+
+    /**
+     * POST to the storage Worker with a fresh (cached/refreshing) Firebase
+     * token per call, so a long upload never dies on the 1-hour token
+     * expiry; one forced refresh + retry on 401. The token is attached
+     * ONLY when [url] is exactly the storage host (audit S8).
+     * Returns (statusCode, body).
      */
     private suspend fun postAuthed(
         url: String,
-        bodyBytes: ByteArray,
-        contentType: String,
-        byteCount: Int = bodyBytes.size
+        bodyFactory: () -> RequestBody
     ): Pair<Int, String> {
+        require(isStorageUrl(url)) { "Refusing to send token to non-storage host" }
         var token = getFirebaseToken()
             ?: throw Exception("Login expire ho gaya, app dobara kholo")
         repeat(2) { attempt ->
             val req = Request.Builder()
                 .url(url)
                 .addHeader("Authorization", "Bearer $token")
-                .post(
-                    bodyBytes.toRequestBody(
-                        contentType.toMediaTypeOrNull(), 0, byteCount
-                    )
-                )
+                .post(bodyFactory())
                 .build()
-            val result = httpClient.newCall(req).execute().use { res ->
-                res.code to res.body?.string().orEmpty()
+            val result = executeCancellable(httpClient.newCall(req)).use { res ->
+                res.code to readBodyLimited(res.body, 64 * 1024)
             }
             if (result.first != 401 || attempt == 1) return result
+            invalidateCachedToken()
             token = getFirebaseToken(forceRefresh = true)
                 ?: throw Exception("Login expire ho gaya, app dobara kholo")
         }
         throw IOException("unreachable")
+    }
+
+    private suspend fun postAuthed(
+        url: String,
+        bodyBytes: ByteArray,
+        contentType: String
+    ): Pair<Int, String> = postAuthed(url) {
+        bodyBytes.toRequestBody(contentType.toMediaTypeOrNull())
     }
 
     suspend fun uploadFile(
@@ -266,17 +453,30 @@ object ChatMeCloudClient {
         chatId: String? = null,
         onProgress: ((Float) -> Unit)? = null
     ): Result<ChatMeFileResult> = withContext(Dispatchers.IO) {
+        // One upload at a time process-wide (audit C2); a queued upload is
+        // still cancellable while it waits for the mutex.
+        uploadMutex.withLock {
         var tempFile: File? = null
         try {
+            ensureActive()
+            onProgress?.invoke(0f)
             if (getFirebaseToken() == null) {
                 return@withContext Result.failure(
                     Exception("Login expire ho gaya, app dobara kholo")
                 )
             }
             val rawName = getFileNameFromUri(context, uri)
-            val mimeType = context.contentResolver.getType(uri)
+            val declaredMime = context.contentResolver.getType(uri)
                 ?: mimeTypeForFileName(rawName)
                 ?: "application/octet-stream"
+            // Never store active-content types inline (audit S13): a renamed
+            // HTML/SVG must download as an opaque file, not render.
+            val mimeType = when (declaredMime.lowercase().substringBefore(';').trim()) {
+                "text/html", "application/xhtml+xml", "image/svg+xml",
+                "text/javascript", "application/javascript" ->
+                    "application/octet-stream"
+                else -> declaredMime
+            }
             val fileName = sanitizeDownloadFileName(rawName, mimeType)
 
             // Size check BEFORE copying anything into cache.
@@ -290,9 +490,11 @@ object ChatMeCloudClient {
             val localFile: File = if (uri.scheme == "file" && filePath != null) {
                 File(filePath)
             } else {
-                tempFile = createTempFileFromUri(context, uri)
-                    ?: return@withContext Result.failure(Exception("File padh nahi paya"))
-                tempFile
+                // Typed failures (too big / no space / unreadable) reach the
+                // user instead of one generic message (audit B20).
+                val created = createTempFileFromUri(context, uri, declaredSize)
+                tempFile = created
+                created
             }
             val fileSize = localFile.length()
             if (fileSize <= 0L) {
@@ -321,29 +523,24 @@ object ChatMeCloudClient {
                 }
             }
 
-            // 2) chunks (exactly 19MB except last, retry-safe, fresh token each)
-            localFile.inputStream().buffered().use { input ->
-                val buffer = ByteArray(minOf(CHUNK_SIZE, fileSize).toInt())
-                for (index in 0 until chunkCount) {
-                    val expected = minOf(CHUNK_SIZE, fileSize - index * CHUNK_SIZE).toInt()
-                    var read = 0
-                    while (read < expected) {
-                        val n = input.read(buffer, read, expected - read)
-                        if (n < 0) break
-                        read += n
-                    }
-                    if (read != expected) {
-                        throw IOException("File upload ke beech me badal gayi, dobara try karo")
-                    }
-                    retry {
-                        val (code, body) = postAuthed(
-                            "$STORAGE_BASE/upload-chunk?file_id=${Uri.encode(fileId)}&index=$index",
-                            buffer, "application/octet-stream", byteCount = read
+            // 2) chunks (exactly 19MB except last, retry-safe, fresh token
+            // each). Streamed from disk in 128KB pieces: no 19MB buffer.
+            for (index in 0 until chunkCount) {
+                ensureActive()
+                val offset = index * CHUNK_SIZE
+                val expected = minOf(CHUNK_SIZE, fileSize - offset)
+                retry {
+                    val (code, body) = postAuthed(
+                        "$STORAGE_BASE/upload-chunk?file_id=${Uri.encode(fileId)}&index=$index"
+                    ) {
+                        FileSegmentRequestBody(
+                            localFile, offset, expected,
+                            "application/octet-stream".toMediaTypeOrNull()
                         )
-                        if (code !in 200..299) throw friendlyError(code, body)
                     }
-                    onProgress?.invoke((index + 1).toFloat() / chunkCount)
+                    if (code !in 200..299) throw friendlyError(code, body)
                 }
+                onProgress?.invoke((index + 1).toFloat() / chunkCount)
             }
 
             // 3) complete (a lost success response must not fail the upload)
@@ -353,8 +550,13 @@ object ChatMeCloudClient {
                 val (code, body) = postAuthed(
                     "$STORAGE_BASE/upload-complete", completeJson, "application/json"
                 )
-                val alreadyComplete = code == 409 ||
-                    body.contains("already", ignoreCase = true)
+                // Only an explicit already-complete signal counts as
+                // success; a bare 409 / any "already" text must not fake
+                // a completed upload (audit B5).
+                val alreadyComplete = code == 409 && (
+                    body.contains("already_complete", ignoreCase = true) ||
+                        body.contains("already completed", ignoreCase = true)
+                    )
                 if (code !in 200..299 && !alreadyComplete) {
                     throw friendlyError(code, body)
                 }
@@ -382,6 +584,7 @@ object ChatMeCloudClient {
         } finally {
             tempFile?.delete()
         }
+        }
     }
 
     suspend fun sendPushNotification(
@@ -406,7 +609,8 @@ object ChatMeCloudClient {
                 .addHeader("Authorization", "Bearer $token")
                 .post(jsonBody.toString().toRequestBody("application/json".toMediaTypeOrNull()))
                 .build()
-            httpClient.newCall(request).execute().use { response ->
+            executeCancellable(httpClient.newCall(request)).use { response ->
+                readBodyLimited(response.body, 16 * 1024)
                 response.isSuccessful
             }
         } catch (e: CancellationException) {
@@ -423,6 +627,7 @@ object ChatMeCloudClient {
             val cutoff = System.currentTimeMillis() - 24 * 60 * 60_000L
             context.cacheDir.listFiles()?.forEach { f ->
                 if ((f.name.startsWith("upload_") || f.name.startsWith("voice_") ||
+                        f.name.startsWith("photo_") ||
                         f.name.startsWith("chatme-backup-")) &&
                     f.lastModified() < cutoff
                 ) {
@@ -466,16 +671,30 @@ object ChatMeCloudClient {
         return name.ifBlank { "attachment" }
     }
 
-    private fun createTempFileFromUri(context: Context, uri: Uri): File? {
+    /**
+     * Copies [uri] into cache with a hard size bound. Throws a typed,
+     * user-readable error (too big / no space / unreadable) instead of
+     * swallowing everything into null (audit B20).
+     */
+    private fun createTempFileFromUri(
+        context: Context,
+        uri: Uri,
+        declaredSize: Long?
+    ): File {
+        val usable = try { context.cacheDir.usableSpace } catch (_: Exception) { 0L }
+        if (declaredSize != null && usable in 1 until declaredSize) {
+            throw IOException("Phone me jagah kam hai, kuch space khaali karo")
+        }
         var file: File? = null
-        return try {
-            val inputStream = context.contentResolver.openInputStream(uri) ?: return null
+        try {
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("File padh nahi paya")
             val tmp = File.createTempFile("upload_", ".tmp", context.cacheDir)
             file = tmp
             inputStream.use { input ->
                 FileOutputStream(tmp).use { output ->
-                    // Bounded copy: abort (and clean up) past the size cap even
-                    // if the provider lied about / omitted the declared size.
+                    // Bounded copy: abort (and clean up) past the size cap
+                    // even if the provider lied about / omitted the size.
                     val buffer = ByteArray(128 * 1024)
                     var total = 0L
                     while (true) {
@@ -489,10 +708,18 @@ object ChatMeCloudClient {
                     }
                 }
             }
-            tmp
+            return tmp
+        } catch (e: IOException) {
+            file?.delete()
+            // Disk-full surfaces as a generic IOException from write().
+            val msg = e.message.orEmpty()
+            if (msg.contains("No space", ignoreCase = true)) {
+                throw IOException("Phone me jagah kam hai, kuch space khaali karo")
+            }
+            throw e
         } catch (e: Exception) {
             file?.delete()
-            null
+            throw IOException("File padh nahi paya")
         }
     }
 }

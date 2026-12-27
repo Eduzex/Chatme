@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.model.Group
 import com.example.data.model.GroupMessage
+import com.example.data.model.SendOutcome
 import com.example.data.model.User
 import com.example.data.util.OperationType
 import com.example.data.util.handleFirestoreError
@@ -15,14 +16,18 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class GroupRepository(
     private val db: FirebaseFirestore,
@@ -43,10 +48,31 @@ class GroupRepository(
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
     }
 
-    // groupId -> (keyVersion, key)
+    // "myUid|groupId" -> (keyVersion, key). Uid-keyed so an account
+    // switch never serves the previous account's group key, and
+    // concurrent because collectors/send/approve flows race.
     private val groupKeyCache =
-        mutableMapOf<String, Pair<Long, javax.crypto.spec.SecretKeySpec>>()
-    private val keyShareAttemptAt = mutableMapOf<String, Long>()
+        ConcurrentHashMap<String, Pair<Long, javax.crypto.spec.SecretKeySpec>>()
+    // "myUid|groupId" -> (keyVersion -> key) for decrypting history
+    // encrypted under older generations after rotation.
+    private val groupVersionKeyCache =
+        ConcurrentHashMap<String, ConcurrentHashMap<Long, javax.crypto.spec.SecretKeySpec>>()
+    private val keyShareAttemptAt = ConcurrentHashMap<String, Long>()
+    private val sendsInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private fun cacheKey(groupId: String): String =
+        "${auth.currentUser?.uid.orEmpty()}|$groupId"
+
+    private fun cacheGroupKey(
+        groupId: String, version: Long, key: javax.crypto.spec.SecretKeySpec
+    ) {
+        val ck = cacheKey(groupId)
+        val current = groupKeyCache[ck]
+        if (current == null || version >= current.first) {
+            groupKeyCache[ck] = version to key
+        }
+        groupVersionKeyCache.getOrPut(ck) { ConcurrentHashMap() }[version] = key
+    }
 
     private fun membersOf(doc: DocumentSnapshot): List<String> =
         (doc.get("members") as? List<*>)?.mapNotNull { it?.toString() }
@@ -55,9 +81,13 @@ class GroupRepository(
     private fun adminsOf(doc: DocumentSnapshot): List<String> {
         val admins = (doc.get("adminIds") as? List<*>)
             ?.mapNotNull { it?.toString() }?.filter { it.isNotBlank() }
-            ?: emptyList()
+            ?.distinct() ?: emptyList()
+        if (admins.isNotEmpty()) return admins
+        // Legacy group with no admin list: creator is the admin. Once
+        // adminIds exists it is the only truth, so a creator who left
+        // (and was removed from adminIds) does not regain admin.
         val creator = doc.getString("createdBy").orEmpty()
-        return (admins + listOfNotNull(creator.takeIf { it.isNotBlank() })).distinct()
+        return listOfNotNull(creator.takeIf { it.isNotBlank() })
     }
 
     private fun isAdmin(doc: DocumentSnapshot, uid: String): Boolean =
@@ -90,6 +120,116 @@ class GroupRepository(
      * keyVersion; a wrap older than the group version (post-rotation) is
      * never used.
      */
+    /** Unwrap a keys/{uid} or keys/{uid}_v{n} doc with my identity key. */
+    private suspend fun unwrapGroupKeyDoc(
+        doc: DocumentSnapshot
+    ): javax.crypto.spec.SecretKeySpec? {
+        val ctx = appContext ?: return null
+        val uid = auth.currentUser?.uid ?: return null
+        return try {
+            val wrapperUid = doc.getString("wrappedBy").orEmpty()
+            if (wrapperUid.isBlank()) return null
+            val wrapperPub = if (wrapperUid == uid) {
+                com.example.data.util.E2eeManager.ensureKeyPair(ctx)
+            } else {
+                db.collection("users").document(wrapperUid).get().await()
+                    .getString("publicKey").orEmpty()
+            }
+            val shared = com.example.data.util.E2eeManager.sharedKey(ctx, wrapperPub)
+                ?: return null
+            val rawB64 = com.example.data.util.E2eeManager.decrypt(
+                shared,
+                doc.getString("wrappedKey").orEmpty(),
+                doc.getString("iv").orEmpty()
+            ) ?: return null
+            com.example.data.util.E2eeManager.groupKeyFromRawB64(rawB64)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Key for a specific generation, for decrypting pre-rotation
+     * history. Reads my per-version archive wrap keys/{uid}_v{version}
+     * (written alongside every current wrap), falling back to the
+     * current wrap when it matches. Legacy messages carry version 0
+     * and were encrypted under generation 1 (or the current one).
+     */
+    private suspend fun groupKeyForVersion(
+        groupId: String, version: Long, currentVersion: Long
+    ): javax.crypto.spec.SecretKeySpec? {
+        val uid = auth.currentUser?.uid ?: return null
+        val ck = cacheKey(groupId)
+        groupVersionKeyCache[ck]?.get(version)?.let { return it }
+        val candidates = if (version > 0L) listOf(version)
+        else listOf(1L, currentVersion).filter { it > 0L }.distinct()
+        val keysCol = db.collection("groups").document(groupId).collection("keys")
+        for (candidate in candidates) {
+            groupVersionKeyCache[ck]?.get(candidate)?.let {
+                groupVersionKeyCache.getOrPut(ck) { ConcurrentHashMap() }[version] = it
+                return it
+            }
+            try {
+                val archive = keysCol.document("${uid}_v$candidate").get().await()
+                val key = if (archive.exists()) unwrapGroupKeyDoc(archive) else null
+                if (key != null) {
+                    cacheGroupKey(groupId, candidate, key)
+                    groupVersionKeyCache.getOrPut(ck) { ConcurrentHashMap() }[version] = key
+                    return key
+                }
+                if (candidate == currentVersion) {
+                    val current = keysCol.document(uid).get().await()
+                    if (current.exists() &&
+                        (current.getLong("keyVersion") ?: 1L) == candidate
+                    ) {
+                        val currentKey = unwrapGroupKeyDoc(current)
+                        if (currentKey != null) {
+                            cacheGroupKey(groupId, candidate, currentKey)
+                            return currentKey
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("GroupRepo", "Old key load skipped: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    /** Clear a rotation/creation claim only if it is still mine+version. */
+    private suspend fun clearKeyClaim(groupId: String, version: Long) {
+        val uid = auth.currentUser?.uid ?: return
+        val groupRef = db.collection("groups").document(groupId)
+        try {
+            db.runTransaction { tx ->
+                val snap = tx.get(groupRef)
+                if (snap.exists() &&
+                    snap.getString("keyRotationClaimBy") == uid &&
+                    (snap.getLong("keyVersion") ?: 0L) == version
+                ) {
+                    tx.update(
+                        groupRef,
+                        mapOf(
+                            "keyRotationPending" to false,
+                            "keyRotationClaimBy" to "",
+                            "keyRotationClaimedAt" to 0L,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                null
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("GroupRepo", "Key claim clear skipped: ${e.message}")
+        }
+    }
+
     private suspend fun groupKey(
         groupId: String,
         createIfMissing: Boolean
@@ -102,7 +242,7 @@ class GroupRepository(
             val groupDoc = groupRef.get().await()
             if (!groupDoc.exists()) return null
             var version = groupDoc.getLong("keyVersion") ?: 0L
-            val cached = groupKeyCache[groupId]
+            val cached = groupKeyCache[cacheKey(groupId)]
             if (cached != null && version > 0 && cached.first == version) {
                 return cached.second
             }
@@ -111,34 +251,22 @@ class GroupRepository(
                 val wrapVersion = myDoc.getLong("keyVersion") ?: 1L
                 if (version == 0L) version = wrapVersion // legacy group
                 if (wrapVersion < version) {
-                    // Rotated (e.g. someone left): a remaining member claims
-                    // the pending rotation and mints the new key.
+                    // Rotated: claim the pending rotation if nobody has.
+                    // If rotation already completed and I simply missed
+                    // the wrap, claim returns null and a holder re-wraps
+                    // via ensureGroupKeyShared — never mint a rival key.
                     return claimPendingRotation(groupId, groupDoc)
                 }
                 if (cached != null && cached.first == wrapVersion) {
                     return cached.second
                 }
-                val wrapperUid = myDoc.getString("wrappedBy").orEmpty()
-                val wrapperPub = if (wrapperUid == uid) {
-                    com.example.data.util.E2eeManager.ensureKeyPair(ctx)
-                } else {
-                    db.collection("users").document(wrapperUid).get().await()
-                        .getString("publicKey").orEmpty()
-                }
-                val shared = com.example.data.util.E2eeManager.sharedKey(ctx, wrapperPub)
-                    ?: return null
-                val rawB64 = com.example.data.util.E2eeManager.decrypt(
-                    shared,
-                    myDoc.getString("wrappedKey").orEmpty(),
-                    myDoc.getString("iv").orEmpty()
-                ) ?: return null
-                val key = com.example.data.util.E2eeManager.groupKeyFromRawB64(rawB64)
-                groupKeyCache[groupId] = wrapVersion to key
+                val key = unwrapGroupKeyDoc(myDoc) ?: return null
+                cacheGroupKey(groupId, wrapVersion, key)
                 return key
             }
             if (version > 0L) {
-                // Key exists but no wrap for me; if a rotation is pending I
-                // may be the member who must mint the new key.
+                // Key exists but no wrap for me; if a rotation/creation
+                // claim is pending and stale/unclaimed, I may mint it.
                 claimPendingRotation(groupId, groupDoc)?.let { return it }
                 return null
             }
@@ -147,18 +275,24 @@ class GroupRepository(
             val existing = keysCol.limit(1).get().await()
             if (!existing.isEmpty) return null
             requireMember(groupDoc, uid)
-            // Claim creation atomically on the group doc.
+            // Claim creation atomically, WITH a pending claim: if I die
+            // before wrapping, a stale takeover bumps the version and
+            // mints instead of the group staying locked forever.
             val claimed = db.runTransaction { tx ->
                 val snap = tx.get(groupRef)
                 if (!snap.exists()) return@runTransaction false
                 if ((snap.getLong("keyVersion") ?: 0L) > 0L) {
                     return@runTransaction false
                 }
+                if (uid !in membersOf(snap)) return@runTransaction false
                 tx.update(
                     groupRef,
                     mapOf(
                         "keyVersion" to 1L,
                         "keyCreatedBy" to uid,
+                        "keyRotationPending" to true,
+                        "keyRotationClaimBy" to uid,
+                        "keyRotationClaimedAt" to System.currentTimeMillis(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -166,8 +300,9 @@ class GroupRepository(
             }.await()
             if (!claimed) return null
             val key = com.example.data.util.E2eeManager.newGroupKey()
-            groupKeyCache[groupId] = 1L to key
+            cacheGroupKey(groupId, 1L, key)
             wrapGroupKeyForMembers(groupId, key, 1L, membersOf(groupDoc))
+            clearKeyClaim(groupId, 1L)
             key
         } catch (e: CancellationException) {
             throw e
@@ -178,10 +313,19 @@ class GroupRepository(
     }
 
     /**
-     * After a member leaves, keyVersion is bumped and keyRotationPending
-     * set; the first remaining member to open/send claims it (transaction,
-     * stale-claim takeover after 2 min), mints the new key and wraps it for
-     * the remaining members. The leaver never learns the new key.
+     * Claim a pending rotation/creation exactly once per version.
+     *
+     * The remover claims in the removal transaction itself, and the
+     * creator claims in the creation transaction, so the normal path
+     * has exactly one minter per version. The first claim of an
+     * unclaimed pending rotation (member left on their own) mints at
+     * the already-bumped version. ANY takeover of an existing claim
+     * (stale >2 min, claimer died/restarted — even if the claimer was
+     * me) BUMPS keyVersion first: the previous claimer may already
+     * have wrapped a divergent key for some members at the old
+     * version, and minting a second key at that same version is what
+     * split groups permanently. Old-version wraps stay readable via
+     * per-version archives, so no history is orphaned either way.
      */
     private suspend fun claimPendingRotation(
         groupId: String,
@@ -201,19 +345,24 @@ class GroupRepository(
                 ) {
                     return@runTransaction false
                 }
+                members = membersOf(snap)
+                if (uid !in members) return@runTransaction false
                 val claimBy = snap.getString("keyRotationClaimBy").orEmpty()
                 val claimedAt = snap.getLong("keyRotationClaimedAt") ?: 0L
                 val stale = System.currentTimeMillis() - claimedAt > 120_000L
-                if (claimBy.isNotBlank() && claimBy != uid && !stale) {
+                if (claimBy.isNotBlank() && !stale) {
+                    // A live claimer (possibly me in another flow) owns
+                    // this version; adopt their key via wrap instead.
                     return@runTransaction false
                 }
-                claimedVersion = snap.getLong("keyVersion") ?: 0L
-                if (claimedVersion <= 0L) return@runTransaction false
-                members = membersOf(snap)
-                if (uid !in members) return@runTransaction false
+                val version = snap.getLong("keyVersion") ?: 0L
+                if (version <= 0L) return@runTransaction false
+                claimedVersion = if (claimBy.isNotBlank()) version + 1 else version
                 tx.update(
                     groupRef,
                     mapOf(
+                        "keyVersion" to claimedVersion,
+                        "keyRotationPending" to true,
                         "keyRotationClaimBy" to uid,
                         "keyRotationClaimedAt" to System.currentTimeMillis(),
                         "updatedAt" to FieldValue.serverTimestamp()
@@ -228,27 +377,20 @@ class GroupRepository(
         }
         if (!claimed) return null
         val newKey = com.example.data.util.E2eeManager.newGroupKey()
-        groupKeyCache[groupId] = claimedVersion to newKey
+        cacheGroupKey(groupId, claimedVersion, newKey)
         wrapGroupKeyForMembers(groupId, newKey, claimedVersion, members)
-        try {
-            groupRef.update(
-                mapOf(
-                    "keyRotationPending" to false,
-                    "keyRotationClaimBy" to "",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("GroupRepo", "Rotation flag clear skipped: ${e.message}")
-        }
+        clearKeyClaim(groupId, claimedVersion)
         return newKey
     }
 
     /**
-     * Wrap [key] for members who have no wrap at [version] yet. Never
-     * overwrites a wrap of the same/newer version. Returns wraps written.
+     * Wrap [key] for members who have no wrap at [version] yet. Writes
+     * the current wrap keys/{uid} AND the per-version archive
+     * keys/{uid}_v{version} in one transaction, so pre-rotation
+     * history stays decryptable after later rotations. Never
+     * overwrites a current wrap of the same/newer version, and never
+     * overwrites an existing archive (first wrap of a version wins).
+     * Returns wraps written.
      */
     private suspend fun wrapGroupKeyForMembers(
         groupId: String,
@@ -279,26 +421,42 @@ class GroupRepository(
                 val wrapped = com.example.data.util.E2eeManager.encrypt(
                     shared, com.example.data.util.E2eeManager.rawKeyB64(key)
                 )
-                // Transactional create/upgrade: a concurrent wrapper with the
-                // same version cannot be overwritten by a divergent key.
+                val fields = mapOf(
+                    "wrappedKey" to wrapped.cipherB64,
+                    "iv" to wrapped.ivB64,
+                    "wrappedBy" to uid,
+                    "keyVersion" to version,
+                    "uid" to memberUid,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
                 val didWrite = db.runTransaction { tx ->
                     val ref = keysCol.document(memberUid)
+                    val archiveRef = keysCol.document("${memberUid}_v$version")
                     val snap = tx.get(ref)
-                    if (snap.exists() &&
-                        (snap.getLong("keyVersion") ?: 1L) >= version
-                    ) {
+                    val archive = tx.get(archiveRef)
+                    val snapVersion = snap.getLong("keyVersion") ?: 1L
+                    // Preserve the outgoing generation: if this member's
+                    // current wrap (possibly legacy, pre-archive) has no
+                    // per-version archive yet, copy it before upgrading
+                    // so their old history stays decryptable.
+                    val oldArchiveRef =
+                        keysCol.document("${memberUid}_v$snapVersion")
+                    val oldArchive = if (snap.exists() && snapVersion < version) {
+                        tx.get(oldArchiveRef)
+                    } else null
+                    if (snap.exists() && snapVersion >= version) {
                         return@runTransaction false
                     }
-                    tx.set(
-                        ref,
-                        mapOf(
-                            "wrappedKey" to wrapped.cipherB64,
-                            "iv" to wrapped.ivB64,
-                            "wrappedBy" to uid,
-                            "keyVersion" to version,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
+                    if (oldArchive != null && !oldArchive.exists()) {
+                        val oldFields = snap.data?.toMutableMap()
+                        if (oldFields != null) {
+                            oldFields["uid"] = memberUid
+                            oldFields["keyVersion"] = snapVersion
+                            tx.set(oldArchiveRef, oldFields)
+                        }
+                    }
+                    tx.set(ref, fields)
+                    if (!archive.exists()) tx.set(archiveRef, fields)
                     true
                 }.await()
                 if (didWrite) written++
@@ -311,19 +469,14 @@ class GroupRepository(
         return written
     }
 
-    /**
-     * If I hold the group key, wrap it for members missing a current wrap
-     * (invite-join / approval / late public key). Throttled per group.
-     * Call on group open; also invoked internally on send/observe.
-     */
     suspend fun ensureGroupKeyShared(groupId: String, force: Boolean = false) {
         if (groupId.isBlank() || appContext == null) return
-        val last = keyShareAttemptAt[groupId] ?: 0L
+        val last = keyShareAttemptAt[cacheKey(groupId)] ?: 0L
         if (!force && System.currentTimeMillis() - last < 60_000L) return
-        keyShareAttemptAt[groupId] = System.currentTimeMillis()
+        keyShareAttemptAt[cacheKey(groupId)] = System.currentTimeMillis()
         try {
             val key = groupKey(groupId, createIfMissing = false) ?: return
-            val version = groupKeyCache[groupId]?.first ?: return
+            val version = groupKeyCache[cacheKey(groupId)]?.first ?: return
             val groupDoc = groupDocOrThrow(groupId)
             wrapGroupKeyForMembers(groupId, key, version, membersOf(groupDoc))
         } catch (e: CancellationException) {
@@ -367,7 +520,7 @@ class GroupRepository(
         payload["encrypted"] = true
         payload["encText"] = enc.cipherB64
         payload["encIv"] = enc.ivB64
-        payload["keyVersion"] = groupKeyCache[groupId]?.first ?: 1L
+        payload["keyVersion"] = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
         payload["replyToText"] =
             if ((payload["replyToText"] as? String).isNullOrBlank()) "" else "🔒"
         return true
@@ -429,6 +582,7 @@ class GroupRepository(
 
     fun observeUserGroups(uid: String): Flow<List<Group>> = flow {
         var last: List<Group> = emptyList()
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -449,6 +603,13 @@ class GroupRepository(
                                         )
                                     }
                             }.distinctBy { it.groupId }
+                                .map { group ->
+                                    val locked = appContext?.let {
+                                        com.example.data.util.BatchCPrefs
+                                            .chatLocked(it, group.groupId)
+                                    } == true
+                                    group.withMaskedPreview(locked)
+                                }
                                 .sortedByDescending { it.lastMessageTime }
                             last = list
                             list
@@ -460,13 +621,15 @@ class GroupRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "groups")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
 
     fun observeGroup(groupId: String): Flow<Group?> = flow {
         var last: Group? = null
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -496,13 +659,15 @@ class GroupRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.GET, "groups/$groupId")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
 
     fun observeGroupMessages(groupId: String, limit: Long = 40): Flow<List<GroupMessage>> = flow {
         var last: List<GroupMessage> = emptyList()
+        var retryDelayMs = 3_000L
         while (true) {
             try {
                 emitAll(
@@ -515,29 +680,61 @@ class GroupRepository(
                             // Existing members re-wrap for anyone missing the
                             // key (join/approve/late key) — throttled.
                             ensureGroupKeyShared(groupId)
-                            val key = groupKey(groupId, createIfMissing = false)
-                            val list = snapshot.documents.mapNotNull { doc ->
+                            val currentKey = groupKey(groupId, createIfMissing = false)
+                            val raw = snapshot.documents.mapNotNull { doc ->
                                 runCatching { doc.toObject(GroupMessage::class.java) }
                                     .getOrNull()?.let {
-                                        if (it.messageId.isBlank()) {
-                                            it.copy(messageId = doc.id)
-                                        } else it
+                                        it.copy(
+                                            messageId = it.messageId.ifBlank { doc.id },
+                                            pending = doc.metadata.hasPendingWrites()
+                                        )
                                     }
                             }.distinctBy { it.messageId }
                                 .filter { it.expiresAt == null || it.expiresAt > now }
-                                .map { msg ->
-                                    if (msg.encrypted && msg.encText.isNotBlank()) {
-                                        val plain = key?.let {
-                                            com.example.data.util.E2eeManager
-                                                .decrypt(it, msg.encText, msg.encIv)
-                                        }
-                                        msg.copy(text = plain ?: "🔒 Encrypted message")
-                                    } else msg
-                                }
-                                .reversed()
+                            // Decrypt each message with ITS key generation:
+                            // pre-rotation history uses archived wraps.
+                            val currentVersion =
+                                groupKeyCache[cacheKey(groupId)]?.first
+                                    ?: raw.maxOfOrNull { it.keyVersion } ?: 0L
+                            val keysByVersion = mutableMapOf<Long, javax.crypto.spec.SecretKeySpec?>()
+                            for (version in raw
+                                .filter { it.encrypted && it.encText.isNotBlank() }
+                                .map { it.keyVersion }.distinct()
+                            ) {
+                                keysByVersion[version] =
+                                    if (version == currentVersion && currentKey != null) {
+                                        currentKey
+                                    } else {
+                                        groupKeyForVersion(
+                                            groupId, version, currentVersion
+                                        ) ?: currentKey
+                                    }
+                            }
+                            val list = raw.map { msg ->
+                                if (msg.encrypted && msg.encText.isNotBlank()) {
+                                    val plain = keysByVersion[msg.keyVersion]?.let {
+                                        com.example.data.util.E2eeManager
+                                            .decrypt(it, msg.encText, msg.encIv)
+                                    }
+                                    msg.copy(
+                                        text = plain ?: "🔒 Encrypted message",
+                                        decryptFailed = plain == null
+                                    )
+                                } else msg
+                            }.sortedWith(
+                                compareBy<GroupMessage> { msg ->
+                                    val ts = msg.timestamp
+                                    when {
+                                        ts != null ->
+                                            ts.seconds * 1_000_000_000L + ts.nanoseconds
+                                        msg.pending -> Long.MAX_VALUE
+                                        else -> 0L
+                                    }
+                                }.thenBy { it.messageId }
+                            )
                             last = list
                             list
-                        }
+                        }.flowOn(Dispatchers.Default)
                 )
                 break
             } catch (e: CancellationException) {
@@ -545,7 +742,8 @@ class GroupRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, "groups/$groupId/messages")
                 emit(last)
-                delay(3_000)
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(60_000L)
             }
         }
     }
@@ -628,6 +826,34 @@ class GroupRepository(
         }
     }
 
+    private fun validatedClientMessageId(clientMessageId: String): String? {
+        val id = clientMessageId.trim()
+        if (id.isEmpty()) return UUID.randomUUID().toString()
+        if (id.length > 128 || id == "." || id == ".." ||
+            !id.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }
+        ) return null
+        return id
+    }
+
+    /** Typing heartbeat for group chat (UI: call debounced, clear on send). */
+    suspend fun setGroupTyping(groupId: String, typing: Boolean): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            if (groupId.isBlank()) {
+                return Result.failure(IllegalArgumentException("Group nahi mila"))
+            }
+            db.collection("groups").document(groupId).update(
+                "typing.$uid",
+                if (typing) System.currentTimeMillis() else FieldValue.delete()
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     /**
      * Shared send path: membership + onlyAdminsMessage enforcement, atomic
      * message+group-summary batch, generic push body.
@@ -639,13 +865,16 @@ class GroupRepository(
         preview: String,
         pushBody: String,
         encryptText: String
-    ): Result<Unit> {
+    ): Result<SendOutcome> {
         val uid = requireUserId()
         if (groupId.isBlank()) {
             return Result.failure(IllegalArgumentException("Group nahi mila"))
         }
         val groupDoc = groupDocOrThrow(groupId)
         requireMember(groupDoc, uid)
+        if (groupDoc.getBoolean("deleting") == true) {
+            return Result.failure(IllegalStateException("Group delete ho raha hai"))
+        }
         if (groupDoc.getBoolean("onlyAdminsMessage") == true && !isAdmin(groupDoc, uid)) {
             return Result.failure(
                 IllegalStateException("Is group me sirf admin message bhej sakte hain")
@@ -657,7 +886,7 @@ class GroupRepository(
         val members = membersOf(groupDoc)
         val targetUids = members.filter { it != uid }
         val updateMap = mutableMapOf<String, Any>(
-            "lastMessage" to if (wasEncrypted) "🔒 Message" else preview,
+            "lastMessage" to if (wasEncrypted) "🔒 Message" else preview.take(120),
             "lastMessageSenderId" to uid,
             "lastMessageSenderName" to sender.fullName,
             "lastMessageTime" to FieldValue.serverTimestamp(),
@@ -667,16 +896,51 @@ class GroupRepository(
         for (targetUid in targetUids) {
             updateMap["unreadCount.$targetUid"] = FieldValue.increment(1)
         }
-        val batch = db.batch()
-        batch.set(
-            db.collection("groups").document(groupId)
-                .collection("messages").document(messageId),
-            payload
-        )
-        batch.update(db.collection("groups").document(groupId), updateMap)
-        batch.commit().await()
-
+        // Idempotent commit, same contract as direct chat: client id
+        // is the doc id, retry writes nothing again, batch queues
+        // offline and a slow ack is honestly Queued, not Sent.
+        val flightKey = "$groupId/$messageId"
+        if (!sendsInFlight.add(flightKey)) {
+            return Result.failure(
+                IllegalStateException("Ye message already bheja ja raha hai")
+            )
+        }
+        val outcome: SendOutcome
         try {
+            val msgRef = db.collection("groups").document(groupId)
+                .collection("messages").document(messageId)
+            val existing = try {
+                withTimeoutOrNull(5_000L) { msgRef.get().await() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                try {
+                    msgRef.get(com.google.firebase.firestore.Source.CACHE).await()
+                } catch (e2: CancellationException) {
+                    throw e2
+                } catch (e2: Exception) { null }
+            }
+            if (existing != null && existing.exists()) {
+                if (existing.getString("senderId") != uid) {
+                    return Result.failure(
+                        IllegalStateException("Message id pehle se istemal me hai")
+                    )
+                }
+                return Result.success(SendOutcome.AlreadyAccepted)
+            }
+            val batch = db.batch()
+            batch.set(msgRef, payload)
+            batch.update(db.collection("groups").document(groupId), updateMap)
+            val acked = withTimeoutOrNull(15_000L) {
+                batch.commit().await()
+                true
+            }
+            outcome = if (acked == true) SendOutcome.Sent else SendOutcome.Queued
+        } finally {
+            sendsInFlight.remove(flightKey)
+        }
+
+        if (outcome == SendOutcome.Sent) try {
             if (targetUids.isNotEmpty()) {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
                     targetUserIds = targetUids,
@@ -696,16 +960,19 @@ class GroupRepository(
         } catch (e: Exception) {
             // Ignore notification failure
         }
-        return Result.success(Unit)
+        return Result.success(outcome)
     }
 
     private fun baseGroupPayload(
         sender: User,
         groupId: String,
         uid: String,
-        text: String
+        text: String,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
     ): MutableMap<String, Any> = mutableMapOf(
-        "messageId" to UUID.randomUUID().toString(),
+        "messageId" to (validatedClientMessageId(clientMessageId)
+            ?: throw IllegalArgumentException("Galat message id")),
         "groupId" to groupId,
         "senderId" to uid,
         "senderName" to sender.fullName,
@@ -714,8 +981,16 @@ class GroupRepository(
         "timestamp" to FieldValue.serverTimestamp(),
         "seen" to false,
         "delivered" to false
-    )
+    ).also { payload ->
+        payload["clientMessageId"] = payload["messageId"] as String
+        if (forwarded) payload["forwarded"] = true
+    }
 
+    /**
+     * Send a group text message. Stable [clientMessageId] makes
+     * timeout/offline retries idempotent; success means sent OR
+     * safely queued offline (see SendOutcome via the WithOutcome API).
+     */
     suspend fun sendGroupMessage(
         sender: User,
         groupId: String,
@@ -723,14 +998,33 @@ class GroupRepository(
         replyToMessageId: String = "",
         replyToText: String = "",
         replyToSenderName: String = "",
-        viewOnce: Boolean = false
-    ): Result<Unit> {
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<Unit> = sendGroupMessageWithOutcome(
+        sender, groupId, text, replyToMessageId, replyToText,
+        replyToSenderName, viewOnce, clientMessageId, forwarded
+    ).map { }
+
+    suspend fun sendGroupMessageWithOutcome(
+        sender: User,
+        groupId: String,
+        text: String,
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSenderName: String = "",
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
             if (text.isBlank()) {
                 return Result.failure(IllegalArgumentException("Message khaali hai"))
             }
-            val payload = baseGroupPayload(sender, groupId, uid, text.trim())
+            val payload = baseGroupPayload(
+                sender, groupId, uid, text.trim(), clientMessageId, forwarded
+            )
             if (replyToMessageId.isNotEmpty()) {
                 payload["replyToMessageId"] = replyToMessageId
                 payload["replyToText"] = replyToText.take(200)
@@ -759,14 +1053,36 @@ class GroupRepository(
         replyToMessageId: String = "",
         replyToText: String = "",
         replyToSenderName: String = "",
-        viewOnce: Boolean = false
-    ): Result<Unit> {
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<Unit> = sendGroupImageMessageWithOutcome(
+        sender, groupId, imageUrl, thumbnailUrl, caption,
+        replyToMessageId, replyToText, replyToSenderName, viewOnce,
+        clientMessageId, forwarded
+    ).map { }
+
+    suspend fun sendGroupImageMessageWithOutcome(
+        sender: User,
+        groupId: String,
+        imageUrl: String,
+        thumbnailUrl: String = imageUrl,
+        caption: String = "",
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSenderName: String = "",
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
             if (imageUrl.isBlank()) {
                 return Result.failure(IllegalArgumentException("Photo nahi mili"))
             }
-            val payload = baseGroupPayload(sender, groupId, uid, caption.trim())
+            val payload = baseGroupPayload(
+                sender, groupId, uid, caption.trim(), clientMessageId, forwarded
+            )
             payload["messageType"] = "image"
             payload["imageUrl"] = imageUrl
             payload["thumbnailUrl"] = thumbnailUrl.ifBlank { imageUrl }
@@ -797,8 +1113,27 @@ class GroupRepository(
         replyToMessageId: String = "",
         replyToText: String = "",
         replyToSenderName: String = "",
-        viewOnce: Boolean = false
-    ): Result<Unit> {
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<Unit> = sendGroupMediaMessageWithOutcome(
+        sender, groupId, fileResult, caption, replyToMessageId,
+        replyToText, replyToSenderName, viewOnce, clientMessageId,
+        forwarded
+    ).map { }
+
+    suspend fun sendGroupMediaMessageWithOutcome(
+        sender: User,
+        groupId: String,
+        fileResult: com.example.data.util.ChatMeFileResult,
+        caption: String = "",
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSenderName: String = "",
+        viewOnce: Boolean = false,
+        clientMessageId: String = "",
+        forwarded: Boolean = false
+    ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
             val mediaType = when {
@@ -807,7 +1142,9 @@ class GroupRepository(
                 fileResult.mimeType.startsWith("audio/") -> "audio"
                 else -> "document"
             }
-            val payload = baseGroupPayload(sender, groupId, uid, caption.trim())
+            val payload = baseGroupPayload(
+                sender, groupId, uid, caption.trim(), clientMessageId, forwarded
+            )
             payload["messageType"] = mediaType
             payload["imageUrl"] = fileResult.fileUrl
             payload["thumbnailUrl"] = fileResult.thumbnailUrl
@@ -886,11 +1223,20 @@ class GroupRepository(
             if (toAdd.isEmpty()) return Result.success(Unit)
             val ref = db.collection("groups").document(groupId)
             val doc = groupDocOrThrow(groupId)
-            requireMember(doc, uid)
+            // Admin-only: adding someone grants them the group key and
+            // history, so a random member must not add strangers.
+            requireAdmin(doc, uid)
+            val userRepo = UserRepository(db, appContext)
+            for (targetUid in toAdd) {
+                if (targetUid != uid) userRepo.requireNotBlocked(uid, targetUid)
+            }
             // Transaction: membership + count + pending together, no lost updates.
             db.runTransaction { tx ->
                 val snap = tx.get(ref)
                 if (!snap.exists()) throw IllegalStateException("Group nahi mila")
+                if (uid !in adminsOf(snap)) {
+                    throw IllegalStateException("Sirf admin member add kar sakta hai")
+                }
                 val members = membersOf(snap)
                 val updated = (members + toAdd).distinct()
                 if (updated.size > 256) {
@@ -913,7 +1259,7 @@ class GroupRepository(
             // Re-wrap the group E2EE key for new members if I have it.
             try {
                 groupKey(groupId, createIfMissing = false)?.let { key ->
-                    val version = groupKeyCache[groupId]?.first ?: 1L
+                    val version = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
                     wrapGroupKeyForMembers(groupId, key, version, toAdd)
                 }
             } catch (e: CancellationException) {
@@ -954,47 +1300,92 @@ class GroupRepository(
                 return Result.failure(IllegalStateException("Ye member group me nahi hai"))
             }
 
-            // Transaction: members/admins/pending/unread/count + key-version
-            // bump (rotation claim) atomically.
+            // One transaction: membership/admins/pending/unread/count,
+            // creator transfer, key-version bump AND the rotation claim.
+            // When an admin removes someone, the remover claims the
+            // rotation here — nobody else can mint a rival key at this
+            // version. Authority is rechecked on the server copy.
             var remaining: List<String> = emptyList()
             var newVersion = 0L
+            var iAmRotator = false
             db.runTransaction { tx ->
                 val snap = tx.get(ref)
                 if (!snap.exists()) throw IllegalStateException("Group nahi mila")
-                val members = membersOf(snap).filter { it != memberUid }
+                val membersNow = membersOf(snap)
+                if (memberUid !in membersNow) {
+                    throw IllegalStateException("Ye member group me nahi hai")
+                }
+                if (uid !in membersNow) {
+                    throw IllegalStateException("Tum is group ke member nahi ho")
+                }
+                if (!isSelf && uid !in adminsOf(snap)) {
+                    throw IllegalStateException("Sirf admin member hata sakta hai")
+                }
+                if (!isSelf && snap.getString("createdBy") == memberUid) {
+                    throw IllegalStateException(
+                        "Group banane wale ko nahi hataya ja sakta"
+                    )
+                }
+                val members = membersNow.filter { it != memberUid }
                 remaining = members
-                var admins = adminsOf(snap).filter { it != memberUid }
-                // Never leave a non-empty group admin-less: promote the
-                // longest-standing remaining member.
-                if (members.isNotEmpty() && admins.none { it in members }) {
+                var admins = adminsOf(snap).filter { it in members }
+                if (members.isNotEmpty() && admins.isEmpty()) {
                     admins = listOf(members.first())
                 }
                 @Suppress("UNCHECKED_CAST")
                 val pending = ((snap.get("pendingMembers") as? List<String>)
                     ?: emptyList()).filter { it != memberUid }
                 val currentVersion = snap.getLong("keyVersion") ?: 0L
-                newVersion = if (currentVersion > 0L) currentVersion + 1 else 0L
+                // Legacy unversioned key counts as generation 1.
+                val legacyWraps = if (currentVersion == 0L) {
+                    tx.get(ref.collection("keys").limit(1))
+                } else null
+                newVersion = when {
+                    members.isEmpty() -> 0L
+                    currentVersion > 0L -> currentVersion + 1
+                    legacyWraps != null && !legacyWraps.isEmpty -> 2L
+                    else -> 0L
+                }
+                iAmRotator = newVersion > 0L && !isSelf
                 val updates = mutableMapOf<String, Any>(
                     "members" to members,
                     "memberCount" to members.size.toLong(),
-                    "adminIds" to admins.filter { it in members },
+                    "adminIds" to admins,
                     "pendingMembers" to pending,
                     "unreadCount.$memberUid" to FieldValue.delete(),
+                    "typing.$memberUid" to FieldValue.delete(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                if (snap.getString("createdBy") == memberUid) {
+                    // Transfer creator so the leaver cannot regain admin.
+                    updates["createdBy"] =
+                        admins.firstOrNull() ?: members.firstOrNull() ?: ""
+                }
                 if (newVersion > 0L) {
                     updates["keyVersion"] = newVersion
                     updates["keyRotationPending"] = true
-                    updates["keyRotationClaimBy"] = ""
-                    updates["keyRotationClaimedAt"] = 0L
+                    updates["keyRotationClaimBy"] = if (iAmRotator) uid else ""
+                    updates["keyRotationClaimedAt"] =
+                        if (iAmRotator) System.currentTimeMillis() else 0L
                 }
                 tx.update(ref, updates)
                 null
             }.await()
 
-            // Removed member's wrap is deleted either way.
+            // Removed member's wraps (current + archives) are deleted.
             try {
                 ref.collection("keys").document(memberUid).delete().await()
+                var passes = 0
+                while (passes < 5) {
+                    passes++
+                    val archives = ref.collection("keys")
+                        .whereEqualTo("uid", memberUid).limit(400).get().await()
+                    if (archives.isEmpty) break
+                    val batch = db.batch()
+                    archives.documents.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                    if (archives.size() < 400) break
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1002,37 +1393,25 @@ class GroupRepository(
             }
 
             if (remaining.isEmpty()) {
-                // Last member gone: delete the whole group, no resurrectable shell.
                 deleteGroupInternal(groupId, doc.getString("inviteCode").orEmpty())
-                groupKeyCache.remove(groupId)
+                groupKeyCache.remove(cacheKey(groupId))
+                groupVersionKeyCache.remove(cacheKey(groupId))
                 return Result.success(Unit)
             }
 
-            // Rotate: fresh key wrapped for remaining members only. Members
-            // whose wrap could not be written yet are retried by
-            // ensureGroupKeyShared (their wrap version is now stale).
-            if (newVersion > 0L && appContext != null && !isSelf) {
+            if (iAmRotator && appContext != null) {
+                // I claimed this version in the removal transaction:
+                // mint + wrap for remaining members only, then clear
+                // my claim. Members missing a wrap are retried by
+                // ensureGroupKeyShared. If I die mid-wrap, the stale
+                // takeover bumps the version instead of split-braining.
                 val newKey = com.example.data.util.E2eeManager.newGroupKey()
-                groupKeyCache[groupId] = newVersion to newKey
+                cacheGroupKey(groupId, newVersion, newKey)
                 wrapGroupKeyForMembers(groupId, newKey, newVersion, remaining)
-                try {
-                    ref.update(
-                        mapOf(
-                            "keyRotationPending" to false,
-                            "keyRotationClaimBy" to "",
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    android.util.Log.w("GroupRepo", "Rotation flag clear skipped")
-                }
-            } else if (newVersion > 0L) {
-                // I left: drop my cached key; the first remaining member to
-                // open/send claims the pending rotation and mints a key I
-                // never see (claimPendingRotation).
-                groupKeyCache.remove(groupId)
+                clearKeyClaim(groupId, newVersion)
+            } else if (isSelf) {
+                groupKeyCache.remove(cacheKey(groupId))
+                groupVersionKeyCache.remove(cacheKey(groupId))
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1054,14 +1433,30 @@ class GroupRepository(
 
     private suspend fun deleteGroupInternal(groupId: String, inviteCode: String) {
         val ref = db.collection("groups").document(groupId)
+        // Block sends while deleting so messages cannot be recreated
+        // after the sweep.
+        try {
+            ref.update(
+                mapOf(
+                    "deleting" to true,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("GroupRepo", "Deleting flag skipped: ${e.message}")
+        }
         for (sub in listOf("messages", "keys")) {
-            repeat(20) {
+            var passes = 0
+            while (passes < 20) {
+                passes++
                 val docs = ref.collection(sub).limit(400).get().await()
-                if (docs.isEmpty) return@repeat
+                if (docs.isEmpty) break
                 val batch = db.batch()
                 docs.documents.forEach { batch.delete(it.reference) }
                 batch.commit().await()
-                if (docs.size() < 400) return@repeat
+                if (docs.size() < 400) break
             }
         }
         if (inviteCode.isNotBlank()) {
@@ -1074,6 +1469,8 @@ class GroupRepository(
             }
         }
         ref.delete().await()
+        groupKeyCache.remove(cacheKey(groupId))
+        groupVersionKeyCache.remove(cacheKey(groupId))
     }
 
     suspend fun deleteGroup(groupId: String): Result<Unit> {
@@ -1082,7 +1479,8 @@ class GroupRepository(
             val doc = groupDocOrThrow(groupId)
             requireAdmin(doc, uid)
             deleteGroupInternal(groupId, doc.getString("inviteCode").orEmpty())
-            groupKeyCache.remove(groupId)
+            groupKeyCache.remove(cacheKey(groupId))
+            groupVersionKeyCache.remove(cacheKey(groupId))
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1112,19 +1510,24 @@ class GroupRepository(
         }
     }
 
-    suspend fun toggleGroupReaction(groupId: String, message: GroupMessage, emoji: String) {
-        val uid = auth.currentUser?.uid ?: return
+    /** Returns Result so UI can surface failure (was silent Unit). */
+    suspend fun toggleGroupReaction(
+        groupId: String, message: GroupMessage, emoji: String
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Login nahi hai"))
         val messageId = message.messageId.ifBlank { message.id }
         if (groupId.isBlank() || messageId.isBlank() || emoji.isBlank() ||
             message.deleted
-        ) return
+        ) return Result.failure(IllegalArgumentException("Reaction nahi lag sakta"))
         val ref = db.collection("groups").document(groupId)
             .collection("messages").document(messageId)
-        try {
+        return try {
+            requireMember(groupDocOrThrow(groupId), uid)
             db.runTransaction { tx ->
                 val doc = tx.get(ref)
                 if (!doc.exists() || doc.getBoolean("deleted") == true) {
-                    return@runTransaction null
+                    throw IllegalStateException("Message nahi mila")
                 }
                 @Suppress("UNCHECKED_CAST")
                 val reactions = (doc.get("reactions") as? Map<String, String>)
@@ -1136,10 +1539,12 @@ class GroupRepository(
                 }
                 null
             }.await()
+            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             android.util.Log.w("GroupRepo", "Reaction failed: ${e.message}")
+            Result.failure(e)
         }
     }
 
@@ -1158,14 +1563,28 @@ class GroupRepository(
                     IllegalStateException("Only your own message can be edited")
                 )
             }
+            if (message.messageType == "poll") {
+                return Result.failure(
+                    IllegalStateException("Poll edit nahi hota")
+                )
+            }
             if (newText.isBlank()) {
                 return Result.failure(IllegalArgumentException("Message khaali nahi ho sakta"))
             }
-            if (newText.trim() == "🔒 Encrypted message") {
+            if (message.decryptFailed || newText.trim() == "🔒 Encrypted message") {
                 return Result.failure(
                     IllegalStateException("Encrypted message abhi khul nahi raha, edit nahi hoga")
                 )
             }
+            val sentAt = message.timestamp?.toDate()?.time
+            if (sentAt != null &&
+                System.currentTimeMillis() - sentAt > 15 * 60_000L
+            ) {
+                return Result.failure(
+                    IllegalStateException("Message sirf 15 minute ke andar edit hota hai")
+                )
+            }
+            requireMember(groupDocOrThrow(groupId), uid)
             val payload = mutableMapOf<String, Any>(
                 "text" to newText.trim(), "edited" to true
             )
@@ -1175,26 +1594,33 @@ class GroupRepository(
                 payload["encText"] = ""
                 payload["encIv"] = ""
             }
-            val batch = db.batch()
-            batch.update(
-                db.collection("groups").document(groupId)
-                    .collection("messages").document(messageId),
-                payload
-            )
-            val latest = db.collection("groups").document(groupId)
-                .collection("messages")
-                .orderBy("timestamp", Query.Direction.DESCENDING)
-                .limit(1).get().await()
-            if (latest.documents.firstOrNull()?.id == messageId) {
-                batch.update(
-                    db.collection("groups").document(groupId),
-                    mapOf(
-                        "lastMessage" to if (encrypted) "🔒 Message" else newText.trim(),
-                        "updatedAt" to FieldValue.serverTimestamp()
+            val msgRef = db.collection("groups").document(groupId)
+                .collection("messages").document(messageId)
+            val groupRef = db.collection("groups").document(groupId)
+            val latestQuery = groupRef.collection("messages")
+                .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+            db.runTransaction { tx ->
+                val doc = tx.get(msgRef)
+                if (!doc.exists() || doc.getString("senderId") != uid ||
+                    doc.getBoolean("deleted") == true ||
+                    doc.getString("messageType") == "poll"
+                ) {
+                    throw IllegalStateException("Message edit nahi ho sakta")
+                }
+                val latest = tx.get(latestQuery)
+                tx.update(msgRef, payload)
+                if (latest.documents.firstOrNull()?.id == messageId) {
+                    tx.update(
+                        groupRef,
+                        mapOf(
+                            "lastMessage" to if (encrypted) "🔒 Message"
+                            else newText.trim().take(120),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                )
-            }
-            batch.commit().await()
+                }
+                null
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1215,36 +1641,61 @@ class GroupRepository(
                     IllegalStateException("Only your own message can be deleted")
                 )
             }
-            val batch = db.batch()
-            batch.update(
-                db.collection("groups").document(groupId)
-                    .collection("messages").document(messageId),
-                mapOf(
-                    "deleted" to true, "text" to "", "encText" to "", "encIv" to "",
-                    "encrypted" to false,
-                    "imageUrl" to "", "thumbnailUrl" to "", "fileUrl" to "",
-                    "streamUrl" to "", "downloadUrl" to "", "replyToText" to "",
-                    "fileId" to "", "fileName" to "", "mimeType" to "",
-                    "fileSize" to 0L, "duration" to 0L,
-                    "pollQuestion" to "", "pollOptions" to emptyList<String>(),
-                    "pollVotes" to emptyMap<String, Long>(),
-                    "reactions" to emptyMap<String, String>()
-                )
-            )
-            val latest = db.collection("groups").document(groupId)
-                .collection("messages")
-                .orderBy("timestamp", Query.Direction.DESCENDING)
-                .limit(1).get().await()
-            if (latest.documents.firstOrNull()?.id == messageId) {
-                batch.update(
-                    db.collection("groups").document(groupId),
+            requireMember(groupDocOrThrow(groupId), uid)
+            val msgRef = db.collection("groups").document(groupId)
+                .collection("messages").document(messageId)
+            val groupRef = db.collection("groups").document(groupId)
+            val latestQuery = groupRef.collection("messages")
+                .orderBy("timestamp", Query.Direction.DESCENDING).limit(1)
+            db.runTransaction { tx ->
+                val doc = tx.get(msgRef)
+                if (!doc.exists() || doc.getString("senderId") != uid) {
+                    throw IllegalStateException("Message delete nahi ho sakta")
+                }
+                val latest = tx.get(latestQuery)
+                tx.update(
+                    msgRef,
                     mapOf(
-                        "lastMessage" to "Message deleted",
-                        "updatedAt" to FieldValue.serverTimestamp()
+                        "deleted" to true, "text" to "", "encText" to "",
+                        "encIv" to "", "encrypted" to false,
+                        "imageUrl" to "", "thumbnailUrl" to "", "fileUrl" to "",
+                        "streamUrl" to "", "downloadUrl" to "",
+                        "replyToText" to "", "fileId" to "", "fileName" to "",
+                        "mimeType" to "", "fileSize" to 0L, "duration" to 0L,
+                        "pollQuestion" to "", "pollOptions" to emptyList<String>(),
+                        "pollVotes" to emptyMap<String, Long>(),
+                        "reactions" to emptyMap<String, String>()
                     )
                 )
+                if (latest.documents.firstOrNull()?.id == messageId) {
+                    tx.update(
+                        groupRef,
+                        mapOf(
+                            "lastMessage" to "Message deleted",
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                null
+            }.await()
+            try {
+                val quoting = groupRef.collection("messages")
+                    .whereEqualTo("replyToMessageId", messageId)
+                    .limit(400).get().await()
+                val docs = quoting.documents
+                    .filter { it.getBoolean("deleted") != true }
+                if (docs.isNotEmpty()) {
+                    val batch = db.batch()
+                    docs.forEach {
+                        batch.update(it.reference, "replyToText", "Deleted message")
+                    }
+                    batch.commit().await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("GroupRepo", "Quote scrub skipped: ${e.message}")
             }
-            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1258,6 +1709,7 @@ class GroupRepository(
         val messageId = message.messageId.ifBlank { message.id }
         if (groupId.isBlank() || messageId.isBlank() || uid in message.viewedBy) return
         try {
+            requireMember(groupDocOrThrow(groupId), uid)
             db.collection("groups").document(groupId)
                 .collection("messages").document(messageId)
                 .update("viewedBy", FieldValue.arrayUnion(uid)).await()
@@ -1268,8 +1720,45 @@ class GroupRepository(
         }
     }
 
+    private suspend fun refreshGroupPreview(groupId: String) {
+        try {
+            val groupRef = db.collection("groups").document(groupId)
+            val latest = groupRef.collection("messages")
+                .orderBy("timestamp", Query.Direction.DESCENDING)
+                .limit(1).get().await()
+                .documents.firstOrNull()
+            val preview = when {
+                latest == null -> ""
+                latest.getBoolean("deleted") == true -> "Message deleted"
+                latest.getBoolean("encrypted") == true -> "🔒 Message"
+                else -> when (latest.getString("messageType")) {
+                    "image" -> "📷 Photo"
+                    "video" -> "🎥 Video"
+                    "audio" -> "🎵 Voice"
+                    "document" -> "📄 Document"
+                    "poll" -> "📊 Poll"
+                    else -> latest.getString("text").orEmpty().take(120)
+                }
+            }
+            val groupDoc = groupRef.get().await()
+            if (groupDoc.exists() && groupDoc.getString("lastMessage") != preview) {
+                groupRef.update(
+                    mapOf(
+                        "lastMessage" to preview,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("GroupRepo", "Preview refresh skipped: ${e.message}")
+        }
+    }
+
     suspend fun cleanupExpiredGroupMessages(groupId: String) {
         if (groupId.isBlank()) return
+        var deletedAny = false
         try {
             repeat(5) {
                 val now = com.google.firebase.Timestamp.now()
@@ -1280,6 +1769,7 @@ class GroupRepository(
                 val batch = db.batch()
                 expired.documents.forEach { batch.delete(it.reference) }
                 batch.commit().await()
+                deletedAny = true
                 if (expired.size() < 400) return
             }
         } catch (e: CancellationException) {
@@ -1287,11 +1777,22 @@ class GroupRepository(
         } catch (e: Exception) {
             android.util.Log.w("GroupRepo", "Expiry cleanup skipped: ${e.message}")
         }
+        if (deletedAny) refreshGroupPreview(groupId)
     }
 
     // ---- Batch C: polls, admin permissions, invite/join approval ----
 
-    suspend fun createPoll(groupId: String, question: String, options: List<String>): Result<Unit> {
+    suspend fun createPoll(
+        groupId: String, question: String, options: List<String>,
+        clientMessageId: String = ""
+    ): Result<Unit> = createPollWithOutcome(
+        groupId, question, options, clientMessageId
+    ).map { }
+
+    suspend fun createPollWithOutcome(
+        groupId: String, question: String, options: List<String>,
+        clientMessageId: String = ""
+    ): Result<SendOutcome> {
         return try {
             val uid = requireUserId()
             val clean = options.map { it.trim().take(80) }
@@ -1309,40 +1810,26 @@ class GroupRepository(
                 )
             }
             val me = db.collection("users").document(uid).get().await()
-            val messageId = UUID.randomUUID().toString()
-            val payload = mutableMapOf<String, Any>(
-                "messageId" to messageId, "groupId" to groupId,
-                "senderId" to uid,
-                "senderName" to (me.getString("fullName") ?: ""),
-                "senderProfileImage" to (me.getString("profileImage") ?: ""),
-                "text" to question.trim().take(300), "messageType" to "poll",
-                "pollQuestion" to question.trim().take(300), "pollOptions" to clean,
-                "pollVotes" to emptyMap<String, Long>(),
-                "timestamp" to FieldValue.serverTimestamp(),
-                "seen" to false, "delivered" to false
+            val sender = User(
+                uid = uid,
+                fullName = me.getString("fullName") ?: "",
+                profileImage = me.getString("profileImage") ?: ""
             )
-            applyGroupExpiry(groupDoc, payload)
-            val members = membersOf(groupDoc)
-            val updateMap = mutableMapOf<String, Any>(
-                "lastMessage" to "📊 " + question.trim().take(100),
-                "lastMessageSenderId" to uid,
-                "lastMessageSenderName" to (me.getString("fullName") ?: ""),
-                "lastMessageTime" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-                "unreadCount.$uid" to 0L
+            val payload = baseGroupPayload(
+                sender, groupId, uid, question.trim().take(300), clientMessageId
             )
-            for (targetUid in members.filter { it != uid }) {
-                updateMap["unreadCount.$targetUid"] = FieldValue.increment(1)
-            }
-            val batch = db.batch()
-            batch.set(
-                db.collection("groups").document(groupId)
-                    .collection("messages").document(messageId),
-                payload
+            payload["messageType"] = "poll"
+            payload["pollQuestion"] = question.trim().take(300)
+            payload["pollOptions"] = clean
+            payload["pollVotes"] = emptyMap<String, Long>()
+            // Generic preview/push: poll question never leaks into the
+            // chat list or notification. Poll body itself is still
+            // plaintext (encryption deferred, needs UI/model design).
+            commitGroupMessage(
+                sender, groupId, payload,
+                preview = "📊 Poll", pushBody = "📊 New poll",
+                encryptText = ""
             )
-            batch.update(db.collection("groups").document(groupId), updateMap)
-            batch.commit().await()
-            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1455,11 +1942,23 @@ class GroupRepository(
                     return Result.success(existing)
                 }
                 if (!lookup.exists()) {
-                    // Repair broken code (lookup write died earlier).
+                    // Repairing a missing lookup resurrects the code, so
+                    // it is admin-only: a revoked code stays revoked
+                    // for non-admins.
+                    if (!isAdmin(doc, uid)) {
+                        return Result.failure(
+                            IllegalStateException("Invite code admin se dobara banwao")
+                        )
+                    }
                     db.collection("groupInvites").document(existing).set(
                         mapOf(
                             "groupId" to groupId,
-                            "createdAt" to FieldValue.serverTimestamp()
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "expiresAt" to com.google.firebase.Timestamp(
+                                java.util.Date(
+                                    System.currentTimeMillis() + 7L * 24 * 3600_000L
+                                )
+                            )
                         )
                     ).await()
                     return Result.success(existing)
@@ -1492,7 +1991,12 @@ class GroupRepository(
                         lookupRef,
                         mapOf(
                             "groupId" to groupId,
-                            "createdAt" to FieldValue.serverTimestamp()
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "expiresAt" to com.google.firebase.Timestamp(
+                                java.util.Date(
+                                    System.currentTimeMillis() + 7L * 24 * 3600_000L
+                                )
+                            )
                         )
                     )
                     tx.update(
@@ -1650,6 +2154,9 @@ class GroupRepository(
             db.runTransaction { tx ->
                 val snap = tx.get(ref)
                 if (!snap.exists()) throw IllegalStateException("Group nahi mila")
+                if (uid !in adminsOf(snap)) {
+                    throw IllegalStateException("Sirf admin approve kar sakta hai")
+                }
                 @Suppress("UNCHECKED_CAST")
                 val pending = ((snap.get("pendingMembers") as? List<String>)
                     ?: emptyList())
@@ -1686,7 +2193,7 @@ class GroupRepository(
                 // Approver re-wraps the group key for the new member.
                 try {
                     groupKey(groupId, createIfMissing = false)?.let { key ->
-                        val version = groupKeyCache[groupId]?.first ?: 1L
+                        val version = groupKeyCache[cacheKey(groupId)]?.first ?: 1L
                         wrapGroupKeyForMembers(
                             groupId, key, version, listOf(memberUid)
                         )

@@ -126,7 +126,23 @@ fun CreateGroupScreen(
             isUploadingCustom = true
             scope.launch {
                 try {
-                    val cloudRes = AttachmentUploadManager.uploadFile(context, uri, "image")
+                    // Strip EXIF/GPS before upload; never fall back to
+                    // the original photo if preparation fails.
+                    val preparedUri = runCatching {
+                        com.example.data.util.ImageUtils
+                            .preparePhotoForSend(context, uri)
+                    }.getOrNull()
+                    if (preparedUri == null) {
+                        Toast.makeText(
+                            context,
+                            "Photo taiyaar nahi hui, dobara try karo",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
+                    }
+                    val cloudRes = AttachmentUploadManager.uploadFile(
+                        context, preparedUri, "image"
+                    )
                     cloudRes.fold(
                         onSuccess = { res ->
                             selectedAvatar = res.fileUrl

@@ -101,29 +101,36 @@ fun ChatsScreen(
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var chats by remember { mutableStateOf<List<Chat>>(emptyList()) }
-    var groups by remember { mutableStateOf<List<Group>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var loadError by remember { mutableStateOf<String?>(null) }
+    var searchQuery by rememberSaveable(currentUser.uid) { mutableStateOf("") }
+    var chats by remember(currentUser.uid) { mutableStateOf<List<Chat>>(emptyList()) }
+    var groups by remember(currentUser.uid) { mutableStateOf<List<Group>>(emptyList()) }
+    var isLoading by remember(currentUser.uid) { mutableStateOf(true) }
+    // Per-source errors: a chats success must not clear a groups error (#24).
+    var chatsError by remember(currentUser.uid) { mutableStateOf<String?>(null) }
+    var groupsError by remember(currentUser.uid) { mutableStateOf<String?>(null) }
+    val loadError = chatsError ?: groupsError
     var retryTick by remember { mutableIntStateOf(0) }
     // 0: All, 1: Direct, 2: Groups, 3: Unread, 4: Favourites
-    var selectedFilterIndex by rememberSaveable { mutableIntStateOf(0) }
-    var selectedChatForPin by remember { mutableStateOf<Chat?>(null) }
-    var selectedGroupForArchive by remember { mutableStateOf<Group?>(null) }
-    var showArchived by rememberSaveable { mutableStateOf(false) }
+    var selectedFilterIndexRaw by rememberSaveable(currentUser.uid) { mutableIntStateOf(0) }
+    val selectedFilterIndex = selectedFilterIndexRaw.coerceIn(0, 4)
+    var selectedChatForPin by remember(currentUser.uid) { mutableStateOf<Chat?>(null) }
+    var selectedGroupForArchive by remember(currentUser.uid) { mutableStateOf<Group?>(null) }
+    var showArchived by rememberSaveable(currentUser.uid) { mutableStateOf(false) }
 
     BackHandler(enabled = showArchived) { showArchived = false }
     // Batch B status
     val context = LocalContext.current
-    var statuses by remember { mutableStateOf<List<Status>>(emptyList()) }
-    var showStatusComposer by remember { mutableStateOf(false) }
-    var viewingStatus by remember { mutableStateOf<Status?>(null) }
+    var statuses by remember(currentUser.uid) { mutableStateOf<List<Status>>(emptyList()) }
+    var showStatusComposer by remember(currentUser.uid) { mutableStateOf(false) }
+    var viewingStatus by remember(currentUser.uid) { mutableStateOf<Status?>(null) }
+    var postingStatus by remember(currentUser.uid) { mutableStateOf(false) }
     val statusPhotoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && !postingStatus) {
+            postingStatus = true
             scope.launch {
+              try {
                 val up = com.example.data.util.AttachmentUploadManager
                     .uploadFile(context, uri)
                 up.fold(
@@ -152,6 +159,9 @@ fun ChatsScreen(
                         ).show()
                     }
                 )
+              } finally {
+                postingStatus = false
+              }
             }
         }
     }
@@ -161,20 +171,21 @@ fun ChatsScreen(
             isLoading = false
             return@LaunchedEffect
         }
-        isLoading = true
+        // Retry keeps the visible list instead of blanking it (#24).
+        if (chats.isEmpty() && groups.isEmpty()) isLoading = true
         launch {
             try {
                 chatRepository.observeUserChats(currentUser.uid).collectLatest { fetchedChats ->
                     chats = fetchedChats.filter { it.chatId.isNotBlank() }
                         .distinctBy { it.chatId }
                     isLoading = false
-                    loadError = null
+                    chatsError = null
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 isLoading = false
-                loadError = "Chats load nahi hue. Net check karke dobara try karo."
+                chatsError = "Chats load nahi hue. Net check karke dobara try karo."
             }
         }
         launch {
@@ -187,7 +198,7 @@ fun ChatsScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                loadError = "Groups load nahi hue. Net check karke dobara try karo."
+                groupsError = "Groups load nahi hue. Net check karke dobara try karo."
             }
         }
         launch {
@@ -207,7 +218,11 @@ fun ChatsScreen(
     val archivedIds = currentUser.archivedChatIds.toSet()
     val filteredChats = chats.filter { chat ->
         if (searchQuery.isBlank()) true
-        else {
+        else if (com.example.data.util.BatchCPrefs.chatLocked(context, chat.chatId)) {
+            // Locked chats are excluded from search matching entirely:
+            // name/handle/message must not act as a content oracle (#76).
+            false
+        } else {
             val partnerDetails = chat.participantDetails.entries
                 .firstOrNull { it.key != currentUser.uid }?.value
             val partnerName = partnerDetails?.get("name").orEmpty()
@@ -221,7 +236,12 @@ fun ChatsScreen(
 
     val filteredGroups = groups.filter { group ->
         if (searchQuery.isBlank()) true
-        else {
+        else if (com.example.data.util.BatchCPrefs.chatLocked(
+                context, group.groupId.ifBlank { group.id }
+            )
+        ) {
+            false
+        } else {
             group.groupName.contains(searchQuery, ignoreCase = true) ||
                     group.description.contains(searchQuery, ignoreCase = true) ||
                     group.lastMessage.contains(searchQuery, ignoreCase = true)
@@ -252,13 +272,11 @@ fun ChatsScreen(
         else -> visibleGroups
     }
     val totalUnread = chats.filter { it.chatId !in archivedIds }
-        .sumOf { it.unreadCount[currentUser.uid] ?: 0L } +
+        .sumOf { (it.unreadCount[currentUser.uid] ?: 0L).coerceAtLeast(0L) } +
         groups.filter { it.groupId.ifBlank { it.id } !in archivedIds }
-            .sumOf { it.unreadCount[currentUser.uid] ?: 0L }
-
-    LaunchedEffect(archivedCount) {
-        if (archivedCount == 0) showArchived = false
-    }
+            .sumOf { (it.unreadCount[currentUser.uid] ?: 0L).coerceAtLeast(0L) }
+    // Archived view stays open at 0 (empty text shows); it must not kick
+    // the user out while searching/unarchiving the last chat (#25).
 
     Box(
         modifier = Modifier
@@ -295,17 +313,19 @@ fun ChatsScreen(
 
                     Spacer(modifier = Modifier.width(4.dp))
 
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = if (totalUnread > 99) "99+" else "$totalUnread",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                    if (totalUnread > 0) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = if (totalUnread > 99) "99+" else "$totalUnread",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
                         }
                     }
                 }
@@ -314,7 +334,7 @@ fun ChatsScreen(
             // Search bar
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
+                onValueChange = { searchQuery = it.take(100) },
                 placeholder = { Text("Search conversations...") },
                 leadingIcon = {
                     Icon(
@@ -354,7 +374,7 @@ fun ChatsScreen(
             ) {
                 FilterChip(
                     selected = selectedFilterIndex == 0,
-                    onClick = { selectedFilterIndex = 0 },
+                    onClick = { selectedFilterIndexRaw = 0 },
                     label = { Text("All (${visibleChats.size + visibleGroups.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -364,7 +384,7 @@ fun ChatsScreen(
                 )
                 FilterChip(
                     selected = selectedFilterIndex == 3,
-                    onClick = { selectedFilterIndex = 3 },
+                    onClick = { selectedFilterIndexRaw = 3 },
                     label = { Text("Unread ($totalUnread)") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -374,7 +394,7 @@ fun ChatsScreen(
                 )
                 FilterChip(
                     selected = selectedFilterIndex == 4,
-                    onClick = { selectedFilterIndex = 4 },
+                    onClick = { selectedFilterIndexRaw = 4 },
                     label = { Text("Favourites") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -384,7 +404,7 @@ fun ChatsScreen(
                 )
                 FilterChip(
                     selected = selectedFilterIndex == 1,
-                    onClick = { selectedFilterIndex = 1 },
+                    onClick = { selectedFilterIndexRaw = 1 },
                     label = { Text("Direct (${visibleChats.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -394,7 +414,7 @@ fun ChatsScreen(
                 )
                 FilterChip(
                     selected = selectedFilterIndex == 2,
-                    onClick = { selectedFilterIndex = 2 },
+                    onClick = { selectedFilterIndexRaw = 2 },
                     label = { Text("Groups (${visibleGroups.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -556,9 +576,9 @@ fun ChatsScreen(
                     if (archivedCount > 0 && !searching) {
                         item {
                             val archivedUnread = archivedChats.sumOf {
-                                it.unreadCount[currentUser.uid] ?: 0L
+                                (it.unreadCount[currentUser.uid] ?: 0L).coerceAtLeast(0L)
                             } + archivedGroups.sumOf {
-                                it.unreadCount[currentUser.uid] ?: 0L
+                                (it.unreadCount[currentUser.uid] ?: 0L).coerceAtLeast(0L)
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth()
@@ -616,7 +636,7 @@ fun ChatsScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "PINNED CHATS (${pinnedList.size}/3)",
+                                    text = "PINNED CHATS (${pinnedList.size.coerceAtMost(3)}/3)",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 1.sp
@@ -780,8 +800,7 @@ fun ChatsScreen(
                                 }
                                 if (res.isFailure) {
                                     snackbarHostState.showSnackbar(
-                                        res.exceptionOrNull()?.localizedMessage
-                                            ?: "Failed to update pinned chats"
+                                        "Pin update nahi hua, dobara try karo"
                                     )
                                 }
                             }
@@ -817,8 +836,7 @@ fun ChatsScreen(
                                 if (res.isSuccess) {
                                     if (target) "Chat archived 🗄️" else "Chat unarchived ✅"
                                 } else {
-                                    res.exceptionOrNull()?.localizedMessage
-                                        ?: "Archive nahi hua"
+                                    "Archive nahi hua, dobara try karo"
                                 }
                             )
                         }
@@ -840,7 +858,14 @@ fun ChatsScreen(
             val isCurrentlyArchived = archivedIds.contains(groupId)
             AlertDialog(
                 onDismissRequest = { selectedGroupForArchive = null },
-                title = { Text(group.groupName.ifBlank { "Group" }) },
+                title = {
+                    Text(
+                        if (com.example.data.util.BatchCPrefs.chatLocked(
+                                context, groupId
+                            )
+                        ) "🔒 Locked" else group.groupName.ifBlank { "Group" }
+                    )
+                },
                 text = {
                     Text(
                         if (isCurrentlyArchived)
@@ -864,8 +889,7 @@ fun ChatsScreen(
                                 if (res.isSuccess) {
                                     if (target) "Group archived 🗄️" else "Group unarchived ✅"
                                 } else {
-                                    res.exceptionOrNull()?.localizedMessage
-                                        ?: "Archive nahi hua"
+                                    "Archive nahi hua, dobara try karo"
                                 }
                             )
                         }
@@ -889,6 +913,8 @@ fun ChatsScreen(
         if (showStatusComposer) {
             StatusComposerDialog(
                 onPostText = { text, bg ->
+                    if (postingStatus) return@StatusComposerDialog
+                    postingStatus = true
                     showStatusComposer = false
                     scope.launch {
                         val posted = try {
@@ -898,6 +924,7 @@ fun ChatsScreen(
                         } catch (e: Exception) {
                             Result.failure(e)
                         }
+                        postingStatus = false
                         android.widget.Toast.makeText(
                             context,
                             if (posted.isSuccess) "Status lag gaya ✅"
@@ -907,6 +934,7 @@ fun ChatsScreen(
                     }
                 },
                 onPickPhoto = {
+                    showStatusComposer = false
                     statusPhotoLauncher.launch(
                         PickVisualMediaRequest(
                             ActivityResultContracts.PickVisualMedia.ImageOnly
@@ -944,19 +972,28 @@ fun ChatCard(
     val partnerHandle = partnerDetails?.get("userId").orEmpty()
     val partnerAvatar = partnerDetails?.get("profileImage").orEmpty()
 
-    // Locked chats must not leak their preview in the list.
+    // Locked chats must not leak preview or identity in the list (#76):
+    // name, avatar, time, unread and streak are all masked.
     val isLockedChat = com.example.data.util.BatchCPrefs
         .chatLocked(cardContext, chat.chatId)
-    val lastMsgText = if (isLockedChat) "🔒 Locked chat"
+    val displayName = if (isLockedChat) "🔒 Locked" else partnerName
+    val displayAvatar = if (isLockedChat) "" else partnerAvatar
+    val lastMsgText = if (isLockedChat) "🔒 Locked"
         else chat.lastMessage.ifBlank { "Started a conversation" }
     // Streak flame only while the streak is alive (today/yesterday).
-    val streakAlive = chat.streakCount > 0 && run {
-        val today = java.time.LocalDate.now().toString()
-        val yesterday = java.time.LocalDate.now().minusDays(1).toString()
+    // Calendar instead of java.time: minSdk 24 has no java.time without
+    // desugaring (audit top-20 #15).
+    val streakAlive = !isLockedChat && chat.streakCount > 0 && run {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val cal = java.util.Calendar.getInstance()
+        val today = fmt.format(cal.time)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        val yesterday = fmt.format(cal.time)
         chat.streakLastDate == today || chat.streakLastDate == yesterday
     }
-    val formattedTime = formatTimestamp(chat.lastMessageTime)
-    val unread = (chat.unreadCount[currentUserId] ?: 0L)
+    val formattedTime = if (isLockedChat) "" else formatTimestamp(chat.lastMessageTime)
+    val unread = if (isLockedChat) 0L
+        else (chat.unreadCount[currentUserId] ?: 0L).coerceAtLeast(0L)
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -977,7 +1014,12 @@ fun ChatCard(
             )
             .onFocusChanged { cardFocused = it.isFocused }
             .combinedClickable(
-                onClick = { onChatClick(partnerUid, partnerName, partnerAvatar) },
+                // Blank/self-only participants: row is inert (#27).
+                onClick = {
+                    if (partnerUid.isNotBlank()) {
+                        onChatClick(partnerUid, partnerName, partnerAvatar)
+                    }
+                },
                 onLongClick = onLongClick
             )
             .testTag("chat_card_${chat.chatId}")
@@ -989,8 +1031,8 @@ fun ChatCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             UserAvatar(
-                imageUrl = partnerAvatar,
-                name = partnerName,
+                imageUrl = displayAvatar,
+                name = displayName,
                 size = 52.dp
             )
 
@@ -1003,7 +1045,7 @@ fun ChatCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = partnerName +
+                        text = displayName +
                             (if (streakAlive) "  🔥${chat.streakCount}" else "") +
                             (if (isArchived) "  🗄️ Archived" else ""),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -1039,7 +1081,7 @@ fun ChatCard(
                         modifier = Modifier.weight(1f)
                     )
 
-                    if (isPinned) {
+                    if (isPinned && !isLockedChat) {
                         Spacer(modifier = Modifier.width(6.dp))
                         Icon(
                             imageVector = Icons.Outlined.PushPin,
@@ -1082,12 +1124,18 @@ fun GroupCard(
     onLongClick: () -> Unit = {}
 ) {
     var cardFocused by remember { mutableStateOf(false) }
-    val unread = group.unreadCount[currentUserId] ?: 0L
-    val lastMsgText = if (group.lastMessageSenderName.isNotEmpty() && group.lastMessage.isNotEmpty()) {
-        "${group.lastMessageSenderName}: ${group.lastMessage}"
-    } else group.lastMessage.ifBlank { "Group created" }
+    val cardContext = LocalContext.current
+    val isLockedGroup = com.example.data.util.BatchCPrefs
+        .chatLocked(cardContext, group.groupId.ifBlank { group.id })
+    val unread = if (isLockedGroup) 0L
+        else (group.unreadCount[currentUserId] ?: 0L).coerceAtLeast(0L)
+    val displayName = if (isLockedGroup) "🔒 Locked" else group.groupName
+    val lastMsgText = if (isLockedGroup) "🔒 Locked"
+        else if (group.lastMessageSenderName.isNotEmpty() && group.lastMessage.isNotEmpty()) {
+            "${group.lastMessageSenderName}: ${group.lastMessage}"
+        } else group.lastMessage.ifBlank { "Group created" }
 
-    val formattedTime = formatTimestamp(group.lastMessageTime)
+    val formattedTime = if (isLockedGroup) "" else formatTimestamp(group.lastMessageTime)
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -1111,8 +1159,8 @@ fun GroupCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             UserAvatar(
-                imageUrl = group.groupImage,
-                name = group.groupName,
+                imageUrl = if (isLockedGroup) "" else group.groupImage,
+                name = displayName,
                 size = 52.dp
             )
 
@@ -1129,13 +1177,14 @@ fun GroupCard(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = group.groupName +
-                                if (isArchived) "  🗄️ Archived" else "",
+                            text = displayName +
+                                if (isArchived && !isLockedGroup) "  🗄️ Archived" else "",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (!isLockedGroup) {
                         Spacer(modifier = Modifier.width(6.dp))
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -1148,6 +1197,7 @@ fun GroupCard(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
+                        }
                         }
                     }
 
@@ -1204,17 +1254,32 @@ fun formatTimestamp(timestamp: Timestamp?): String {
     if (timestamp == null) return ""
     val date = timestamp.toDate()
     val now = Date()
-    val diff = now.time - date.time
-    val msgDay = java.time.Instant.ofEpochMilli(date.time)
-        .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
-    val today = java.time.LocalDate.now()
+    // Future timestamps (clock skew) render as "Just now", never a
+    // future time-of-day. Calendar only: java.time needs API 26/desugar.
+    val diff = (now.time - date.time).coerceAtLeast(0L)
+    fun startOfDay(timeMs: Long): Long {
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = timeMs
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+    val msgDayStart = startOfDay(date.time)
+    val todayStart = startOfDay(now.time)
+    val dayDiff = (todayStart - msgDayStart) / (24L * 60 * 60 * 1000)
+    val msgYear = java.util.Calendar.getInstance().apply { time = date }
+        .get(java.util.Calendar.YEAR)
+    val thisYear = java.util.Calendar.getInstance()
+        .get(java.util.Calendar.YEAR)
 
     return when {
-        diff in 0 until 60 * 1000 -> "Just now"
-        msgDay == today ->
+        diff < 60 * 1000 -> "Just now"
+        dayDiff == 0L ->
             SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
-        msgDay == today.minusDays(1) -> "Yesterday"
-        msgDay.year == today.year ->
+        dayDiff == 1L -> "Yesterday"
+        msgYear == thisYear ->
             SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
         else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(date)
     }

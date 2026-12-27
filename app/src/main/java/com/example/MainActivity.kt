@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -76,11 +78,13 @@ import com.example.ui.theme.LinkUpMessengerTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
 sealed class AppDestination {
@@ -119,10 +123,12 @@ private fun encodeDestination(dest: AppDestination): String = when (dest) {
     is AppDestination.EditProfile -> "editProfile"
     is AppDestination.Settings -> "settings"
     is AppDestination.ChatDetail -> listOf(
-        "chat", dest.chatId, dest.partnerUid, dest.partnerName, dest.partnerAvatar
+        "chat", dest.chatId.take(128), dest.partnerUid.take(128),
+        dest.partnerName.take(80), dest.partnerAvatar.take(500)
     ).joinToString("|") { Uri.encode(it) }
     is AppDestination.GroupChatDetail -> listOf(
-        "group", dest.groupId, dest.groupName, dest.groupImage
+        "group", dest.groupId.take(128), dest.groupName.take(80),
+        dest.groupImage.take(500)
     ).joinToString("|") { Uri.encode(it) }
     is AppDestination.GroupInfoDetail -> listOf(
         "groupInfo", dest.groupId
@@ -166,6 +172,52 @@ private fun destinationKey(dest: AppDestination): String = when (dest) {
     else -> dest::class.simpleName ?: "dest"
 }
 
+/** External intents (deep link / notification) expire after 10 minutes. */
+private const val EXTERNAL_INTENT_TTL_MS = 10 * 60 * 1000L
+
+private fun namedFirestore(context: Context): FirebaseFirestore =
+    FirebaseFirestore.getInstance(
+        context.applicationContext.getString(R.string.firestore_database_id)
+    )
+
+/**
+ * True only if the profile doc really exists. Throws on error, so callers
+ * can tell "no profile yet" apart from "load failed" (audit r2-1 #7:
+ * UserRepository.getUserOnce returns null for both).
+ */
+private suspend fun profileDocExists(context: Context, uid: String): Boolean =
+    namedFirestore(context).collection("users").document(uid).get().await().exists()
+
+/**
+ * An external chat/group destination is honoured only if the signed-in
+ * user is actually a participant/member (audit r2-1 #74: the exported
+ * activity must not trust extras from other apps).
+ */
+private suspend fun isExternalDestinationMember(
+    context: Context,
+    uid: String,
+    dest: AppDestination
+): Boolean = try {
+    val db = namedFirestore(context)
+    when (dest) {
+        is AppDestination.ChatDetail -> {
+            val doc = db.collection("chats").document(dest.chatId).get().await()
+            doc.exists() &&
+                (doc.get("participants") as? List<*>)?.contains(uid) == true &&
+                (doc.get("participants") as? List<*>)?.contains(dest.partnerUid) == true
+        }
+        is AppDestination.GroupChatDetail -> {
+            val doc = db.collection("groups").document(dest.groupId).get().await()
+            doc.exists() && (doc.get("members") as? List<*>)?.contains(uid) == true
+        }
+        else -> true
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    false
+}
+
 class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     private lateinit var userRepository: UserRepository
@@ -173,6 +225,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private var externalHomeTab by mutableStateOf<String?>(null)
     private var externalSearchHandle by mutableStateOf<String?>(null)
     private var externalGroupCode by mutableStateOf<String?>(null)
+    // When the external intent arrived (elapsedRealtime) and which account
+    // was signed in then: stale / other-account intents are discarded.
+    private var externalReceivedAtElapsed by mutableLongStateOf(0L)
+    private var externalBoundUid by mutableStateOf<String?>(null)
+
+    companion object {
+        // Coil loader is process-wide; rebuilding it per onCreate drops the
+        // memory cache and leaks OkHttpClients (audit r2-1 #85).
+        private var coilLoaderInstalled = false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -181,7 +243,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // Storage Worker media needs the Firebase ID token header; the vault
         // key/address never reaches the app. applicationContext: the global
         // Coil loader must not leak this Activity across rotations.
-        coil.Coil.setImageLoader(
+        if (!coilLoaderInstalled) {
+            coilLoaderInstalled = true
+            coil.Coil.setImageLoader(
             coil.ImageLoader.Builder(applicationContext)
                 .components { add(coil.decode.GifDecoder.Factory()) }
                 .okHttpClient {
@@ -203,7 +267,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         .build()
                 }
                 .build()
-        )
+            )
+        }
         userRepository = UserRepository(this)
         ChatNotificationManager.init(this)
 
@@ -253,11 +318,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                             externalHomeTab = externalHomeTab,
                             externalSearchHandle = externalSearchHandle,
                             externalGroupCode = externalGroupCode,
+                            externalReceivedAtElapsed = externalReceivedAtElapsed,
+                            externalBoundUid = externalBoundUid,
                             onConsumedExternalDestination = {
                                 externalDestination = null
                                 externalHomeTab = null
                                 externalSearchHandle = null
                                 externalGroupCode = null
+                                externalReceivedAtElapsed = 0L
+                                externalBoundUid = null
                             },
                             onThemeModeChanged = { newMode ->
                                 themeMode = newMode
@@ -280,10 +349,27 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     private fun parseExternalIntent(intent: android.content.Intent?) {
         if (intent == null) return
+        try {
+            parseExternalIntentInternal(intent)
+        } catch (e: Exception) {
+        } finally {
+            // Consume-and-clear: the same intent must never replay after
+            // process death / Activity recreate (audit r2-1 #4, #5).
+            intent.data = null
+            intent.replaceExtras(android.os.Bundle())
+            setIntent(android.content.Intent())
+        }
+    }
+
+    private fun parseExternalIntentInternal(intent: android.content.Intent) {
+        externalReceivedAtElapsed = SystemClock.elapsedRealtime()
+        externalBoundUid = Firebase.auth.currentUser?.uid
         // chatme://user/<handle> and chatme://group/<code> deep links.
+        // Scheme/host are case-insensitive; only the first path segment is
+        // the handle/code (trailing path/query is ignored, audit #22).
         val data = intent.data
-        if (data != null && data.scheme == "chatme") {
-            when (data.host) {
+        if (data != null && data.scheme?.lowercase() == "chatme") {
+            when (data.host?.lowercase()) {
                 "user" -> {
                     val handle = data.pathSegments.firstOrNull()
                         ?.trim()?.removePrefix("@")?.lowercase().orEmpty()
@@ -296,7 +382,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
                 "group" -> {
                     val code = data.pathSegments.firstOrNull()?.trim().orEmpty()
-                    if (code.isNotBlank()) {
+                    if (code.matches(Regex("^[A-Za-z0-9_-]{1,64}$"))) {
                         externalGroupCode = code
                         externalDestination = AppDestination.Home
                     }
@@ -304,14 +390,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
             }
         }
+        // Exported activity: any app can send these extras. Ids must look
+        // like Firestore ids (membership is re-checked before opening),
+        // names are capped and avatar URLs must be https (audit #74, #81).
+        val idPattern = Regex("^[A-Za-z0-9_-]{1,128}$")
         val type = intent.getStringExtra("type")
-        val chatId = intent.getStringExtra("chatId")
-        val groupId = intent.getStringExtra("groupId")
-        val senderId = intent.getStringExtra("senderId")
-        val senderName = intent.getStringExtra("senderName") ?: "Friend"
-        val senderImage = intent.getStringExtra("senderImage") ?: ""
-        val groupName = intent.getStringExtra("groupName") ?: "Group"
-        val groupImage = intent.getStringExtra("groupImage") ?: ""
+        val chatId = intent.getStringExtra("chatId")?.takeIf { idPattern.matches(it) }
+        val groupId = intent.getStringExtra("groupId")?.takeIf { idPattern.matches(it) }
+        val senderId = intent.getStringExtra("senderId")?.takeIf { idPattern.matches(it) }
+        val senderName = (intent.getStringExtra("senderName") ?: "Friend").take(80)
+        val senderImage = intent.getStringExtra("senderImage")
+            ?.takeIf { it.startsWith("https://") }?.take(500) ?: ""
+        val groupName = (intent.getStringExtra("groupName") ?: "Group").take(80)
+        val groupImage = intent.getStringExtra("groupImage")
+            ?.takeIf { it.startsWith("https://") }?.take(500) ?: ""
 
         externalDestination = when {
             // Never open a chat with a blank partner/chat id.
@@ -336,6 +428,8 @@ fun LinkUpMessengerApp(
     externalHomeTab: String? = null,
     externalSearchHandle: String? = null,
     externalGroupCode: String? = null,
+    externalReceivedAtElapsed: Long = 0L,
+    externalBoundUid: String? = null,
     onConsumedExternalDestination: () -> Unit,
     onThemeModeChanged: (AppThemeMode) -> Unit,
     onAppearanceChanged: () -> Unit = {}
@@ -360,6 +454,9 @@ fun LinkUpMessengerApp(
     }
     // Group chat under GroupInfo, so Back returns to the group.
     var lastGroupChatEncoded by rememberSaveable { mutableStateOf("") }
+    // Which account the restored destination belongs to: a destination
+    // saved by account A must never reopen for account B.
+    var destinationOwnerUid by rememberSaveable { mutableStateOf("") }
 
     var homeTabRequest by remember { mutableStateOf<String?>(null) }
     var homeTabTick by rememberSaveable { mutableIntStateOf(0) }
@@ -368,10 +465,79 @@ fun LinkUpMessengerApp(
 
     // External destinations are queued until splash + auth + profile have
     // resolved, so a notification tap is never overwritten or lost.
+    // Deep links NEVER auto-act: group join / friend search need an
+    // explicit confirmation, bound to the account that was signed in when
+    // the link arrived and expiring after 10 minutes (audit r2-1 #4-#6).
     var pendingExternal by remember { mutableStateOf<AppDestination?>(null) }
     var pendingExternalTab by remember { mutableStateOf<String?>(null) }
     var pendingSearchHandle by remember { mutableStateOf<String?>(null) }
     var pendingGroupCode by remember { mutableStateOf<String?>(null) }
+    var pendingReceivedAtElapsed by remember { mutableLongStateOf(0L) }
+    var pendingBoundUid by remember { mutableStateOf<String?>(null) }
+    var confirmGroupCode by remember { mutableStateOf<String?>(null) }
+    var confirmSearchHandle by remember { mutableStateOf<String?>(null) }
+    var confirmBoundUid by remember { mutableStateOf<String?>(null) }
+    var confirmReceivedAtElapsed by remember { mutableLongStateOf(0L) }
+    var joinInFlight by remember { mutableStateOf(false) }
+
+    fun clearPendingExternal() {
+        pendingExternal = null
+        pendingExternalTab = null
+        pendingSearchHandle = null
+        pendingGroupCode = null
+        pendingReceivedAtElapsed = 0L
+        pendingBoundUid = null
+        confirmGroupCode = null
+        confirmSearchHandle = null
+        confirmBoundUid = null
+        confirmReceivedAtElapsed = 0L
+    }
+
+    fun clearSessionState() {
+        userProfile = null
+        profileError = null
+        clearPendingExternal()
+        homeTabRequest = null
+        searchHandleRequest = null
+        lastGroupChatEncoded = ""
+        destinationOwnerUid = ""
+    }
+
+    fun externalStillValid(boundUid: String?, receivedAtElapsed: Long): Boolean {
+        val uid = currentAuthUser?.uid ?: return false
+        if (boundUid != null && boundUid != uid) return false
+        if (receivedAtElapsed > 0L &&
+            SystemClock.elapsedRealtime() - receivedAtElapsed > EXTERNAL_INTENT_TTL_MS
+        ) return false
+        return true
+    }
+
+    // Account switch / sign-out: nothing from the previous account may
+    // flash for the next one (audit r2-1 #75, top-20 #12).
+    var lastSeenUid by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(currentAuthUser?.uid) {
+        val uid = currentAuthUser?.uid
+        val prev = lastSeenUid
+        when {
+            prev != null && prev != uid -> {
+                clearSessionState()
+                destinationOwnerUid = uid.orEmpty()
+                destination = if (uid == null) AppDestination.Auth
+                    else AppDestination.Splash
+            }
+            uid != null && destinationOwnerUid.isNotEmpty() &&
+                destinationOwnerUid != uid -> {
+                // Restored destination belongs to another account.
+                clearSessionState()
+                destinationOwnerUid = uid
+                destination = AppDestination.Splash
+            }
+            uid != null && destinationOwnerUid.isEmpty() ->
+                destinationOwnerUid = uid
+        }
+        lastSeenUid = uid
+    }
+
     LaunchedEffect(externalDestination, externalHomeTab, externalSearchHandle, externalGroupCode) {
         if (externalDestination != null || externalSearchHandle != null ||
             externalGroupCode != null
@@ -380,10 +546,14 @@ fun LinkUpMessengerApp(
             pendingExternalTab = externalHomeTab
             pendingSearchHandle = externalSearchHandle
             pendingGroupCode = externalGroupCode
+            pendingReceivedAtElapsed = externalReceivedAtElapsed
+            pendingBoundUid = externalBoundUid
             onConsumedExternalDestination()
         }
     }
-    LaunchedEffect(pendingExternal, userProfile, destination, currentAuthUser) {
+    LaunchedEffect(
+        pendingExternal, pendingBoundUid, userProfile, destination, currentAuthUser
+    ) {
         val target = pendingExternal ?: return@LaunchedEffect
         val profile = userProfile
         val ready = currentAuthUser != null && profile != null &&
@@ -391,45 +561,61 @@ fun LinkUpMessengerApp(
             destination != AppDestination.Auth &&
             destination != AppDestination.ProfileSetup &&
             destination != AppDestination.ProfileLoadError
-        if (ready) {
-            val tab = pendingExternalTab
-            val handle = pendingSearchHandle
-            val code = pendingGroupCode
-            pendingExternal = null
-            pendingExternalTab = null
-            pendingSearchHandle = null
-            pendingGroupCode = null
-            if (tab != null) {
-                homeTabRequest = tab
-                homeTabTick++
+        if (!ready) return@LaunchedEffect
+        val uid = currentAuthUser?.uid ?: return@LaunchedEffect
+        if (!externalStillValid(pendingBoundUid, pendingReceivedAtElapsed)) {
+            // Stale link, or tapped under a different account: discard.
+            clearPendingExternal()
+            return@LaunchedEffect
+        }
+        if (pendingBoundUid == null) {
+            // Tapped while signed out: bind to the first account that
+            // resolves; switching accounts before confirming discards it.
+            pendingBoundUid = uid
+            return@LaunchedEffect
+        }
+        val tab = pendingExternalTab
+        val handle = pendingSearchHandle
+        val code = pendingGroupCode
+        val receivedAt = pendingReceivedAtElapsed
+        clearPendingExternal()
+        when {
+            code != null -> {
+                confirmGroupCode = code
+                confirmBoundUid = uid
+                confirmReceivedAtElapsed = receivedAt
+                destination = AppDestination.Home
             }
-            if (handle != null) {
-                searchHandleRequest = handle
-                searchHandleTick++
+            handle != null -> {
+                confirmSearchHandle = handle
+                confirmBoundUid = uid
+                confirmReceivedAtElapsed = receivedAt
+                destination = AppDestination.Home
             }
-            if (code != null) {
+            target is AppDestination.ChatDetail ||
+                target is AppDestination.GroupChatDetail -> {
+                destination = AppDestination.Home
                 scope.launch {
-                    val res = try {
-                        groupRepository.joinGroupByInvite(code)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Result.failure(e)
+                    val member = isExternalDestinationMember(context, uid, target)
+                    if (currentAuthUser?.uid != uid) return@launch
+                    if (member) {
+                        destination = target
+                    } else {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Ye chat is account ke liye nahi hai",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
                     }
-                    android.widget.Toast.makeText(
-                        context,
-                        if (res.isSuccess) {
-                            if (res.getOrNull() == "pending")
-                                "Join request bhej di, admin approve karega"
-                            else "Group join ho gaya ✅"
-                        } else {
-                            res.exceptionOrNull()?.message ?: "Group join nahi hua"
-                        },
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
                 }
             }
-            destination = target
+            else -> {
+                if (tab != null) {
+                    homeTabRequest = tab
+                    homeTabTick++
+                }
+                destination = target
+            }
         }
     }
 
@@ -460,8 +646,8 @@ fun LinkUpMessengerApp(
     }
 
     fun signOutToAuth() {
-        userProfile = null
-        profileError = null
+        clearSessionState()
+        destination = AppDestination.Auth
         performSignOut(
             context = context,
             credentialManager = CredentialManager.create(context),
@@ -471,28 +657,40 @@ fun LinkUpMessengerApp(
     }
 
     // Distinguish loading / confirmed-missing / error. Only a confirmed
-    // missing profile (online, lookup completed) routes to ProfileSetup;
-    // offline/timeout goes to a retry screen, never onboarding.
+    // missing profile (online, doc really absent) routes to ProfileSetup;
+    // a load error goes to a retry screen, never onboarding, so an
+    // existing profile can never be overwritten (audit r2-1 #7).
+    var resolvingUid by remember { mutableStateOf<String?>(null) }
+    var resolveJob by remember { mutableStateOf<Job?>(null) }
     fun resolveProfile(uid: String) {
-        if (resolvingProfile) return
+        if (uid.isBlank()) return
+        if (resolvingProfile && resolvingUid == uid) return
+        // Account switched mid-resolve: cancel the old account's job so
+        // its result can never route the new account (audit r2-1 #8).
+        resolveJob?.cancel()
         resolvingProfile = true
+        resolvingUid = uid
         isCheckingProfile = true
-        scope.launch {
+        resolveJob = scope.launch {
             try {
                 val lookup = withTimeoutOrNull(12_000) {
                     runCatching { userRepository.getUserOnce(uid) }
                 }
+                // Discard if the account changed while we were loading.
+                if (currentAuthUser?.uid != uid) return@launch
                 val dest = destination
                 val inChat = dest is AppDestination.ChatDetail ||
                     dest is AppDestination.GroupChatDetail
-                when {
-                    lookup == null || lookup.isFailure -> {
-                        profileError =
-                            "Profile load nahi hua. Net check karke dobara try karo."
-                        if (!inChat && dest != AppDestination.Home) {
-                            destination = AppDestination.ProfileLoadError
-                        }
+                fun showLoadError(message: String) {
+                    profileError = message
+                    if (!inChat && dest != AppDestination.Home) {
+                        destination = AppDestination.ProfileLoadError
                     }
+                }
+                when {
+                    lookup == null || lookup.isFailure -> showLoadError(
+                        "Profile load nahi hua. Net check karke dobara try karo."
+                    )
                     else -> {
                         val profile = lookup.getOrNull()
                         when {
@@ -508,19 +706,37 @@ fun LinkUpMessengerApp(
                                 }
                             }
                             profile != null -> {
+                                // Doc exists but no handle yet: setup.
                                 userProfile = profile
                                 if (!inChat) destination = AppDestination.ProfileSetup
                             }
-                            !isOnlineNow(context) -> {
-                                profileError =
-                                    "Net nahi hai. Connection check karke dobara try karo."
-                                if (!inChat && dest != AppDestination.Home) {
-                                    destination = AppDestination.ProfileLoadError
-                                }
-                            }
+                            !isOnlineNow(context) -> showLoadError(
+                                "Net nahi hai. Connection check karke dobara try karo."
+                            )
                             else -> {
-                                // Confirmed: signed in, online, no profile doc.
-                                if (!inChat) destination = AppDestination.ProfileSetup
+                                // getUserOnce returns null on error too:
+                                // confirm the doc is really absent before
+                                // onboarding. Exists-but-unreadable or a
+                                // failed check is a load error, not setup.
+                                val exists = withTimeoutOrNull(12_000) {
+                                    runCatching { profileDocExists(context, uid) }
+                                }
+                                if (currentAuthUser?.uid != uid) return@launch
+                                when {
+                                    exists == null || exists.isFailure ->
+                                        showLoadError(
+                                            "Profile load nahi hua. Net check karke dobara try karo."
+                                        )
+                                    exists.getOrNull() == true -> showLoadError(
+                                        "Profile load nahi hua. Tumhara profile safe hai, dobara try karo."
+                                    )
+                                    else -> {
+                                        // Confirmed: signed in, online, no profile doc.
+                                        if (!inChat) {
+                                            destination = AppDestination.ProfileSetup
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -528,14 +744,19 @@ fun LinkUpMessengerApp(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                profileError = "Profile load nahi hua. Dobara try karo."
-                val dest = destination
-                if (dest == AppDestination.Splash || dest == AppDestination.Auth) {
-                    destination = AppDestination.ProfileLoadError
+                if (currentAuthUser?.uid == uid) {
+                    profileError = "Profile load nahi hua. Dobara try karo."
+                    val dest = destination
+                    if (dest == AppDestination.Splash || dest == AppDestination.Auth) {
+                        destination = AppDestination.ProfileLoadError
+                    }
                 }
             } finally {
-                resolvingProfile = false
-                isCheckingProfile = false
+                if (resolvingUid == uid) {
+                    resolvingProfile = false
+                    resolvingUid = null
+                    isCheckingProfile = false
+                }
             }
         }
     }
@@ -576,7 +797,8 @@ fun LinkUpMessengerApp(
         }
     }
 
-    DisposableEffect(currentAuthUser?.uid) {
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(currentAuthUser?.uid, resumeTick) {
         val uid = currentAuthUser?.uid
         val notifEnabled = context
             .getSharedPreferences("chatme_batchc_prefs", Context.MODE_PRIVATE)
@@ -608,11 +830,13 @@ fun LinkUpMessengerApp(
     var lockEpoch by remember { mutableIntStateOf(0) }
     var backgroundedAt by remember { mutableLongStateOf(0L) }
     DisposableEffect(lifecycleOwner, currentAuthUser?.uid) {
+        val presenceUid = currentAuthUser?.uid
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    resumeTick++
                     presenceJob?.cancel()
-                    if (currentAuthUser != null) {
+                    if (presenceUid != null && currentAuthUser?.uid == presenceUid) {
                         presenceJob = scope.launch {
                             try {
                                 userRepository.updatePresence(true)
@@ -625,10 +849,12 @@ fun LinkUpMessengerApp(
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (currentAuthUser != null) {
+                    if (presenceUid != null && currentAuthUser?.uid == presenceUid) {
                         presenceJob?.cancel()
                         presenceJob = scope.launch {
                             delay(4_000)
+                            // Never write presence for a switched account.
+                            if (currentAuthUser?.uid != presenceUid) return@launch
                             try {
                                 userRepository.updatePresence(false)
                             } catch (e: CancellationException) {
@@ -658,6 +884,9 @@ fun LinkUpMessengerApp(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            // A delayed offline write must not land after sign-out/dispose.
+            presenceJob?.cancel()
+            presenceJob = null
         }
     }
 
@@ -676,6 +905,10 @@ fun LinkUpMessengerApp(
         isCheckingProfile = true
         try {
             userRepository.observeUser(uid).collectLatest { profile ->
+                if (currentAuthUser?.uid != uid) return@collectLatest
+                if (profile != null && profile.uid.isNotBlank() &&
+                    profile.uid != uid
+                ) return@collectLatest
                 isCheckingProfile = false
                 when {
                     profile != null && profile.userId.isNotBlank() -> {
@@ -683,10 +916,19 @@ fun LinkUpMessengerApp(
                         profileError = null
                         // Sync server privacy flags into local prefs so
                         // enforcement matches on a fresh/reinstalled device.
-                        com.example.data.util.BatchCPrefs
-                            .setHideSeen(context, profile.hideSeen)
-                        com.example.data.util.BatchCPrefs
-                            .setHideLastSeen(context, profile.hideLastSeen)
+                        // Write only on change (audit r2-1 #87).
+                        if (com.example.data.util.BatchCPrefs.hideSeen(context) !=
+                            profile.hideSeen
+                        ) {
+                            com.example.data.util.BatchCPrefs
+                                .setHideSeen(context, profile.hideSeen)
+                        }
+                        if (com.example.data.util.BatchCPrefs.hideLastSeen(context) !=
+                            profile.hideLastSeen
+                        ) {
+                            com.example.data.util.BatchCPrefs
+                                .setHideLastSeen(context, profile.hideLastSeen)
+                        }
                         if (destination == AppDestination.Auth ||
                             destination == AppDestination.ProfileSetup ||
                             destination == AppDestination.ProfileLoadError
@@ -762,26 +1004,168 @@ fun LinkUpMessengerApp(
 
     // App lock gate: signed-in only, never over Splash/Auth/ProfileSetup
     // (a new account must not be locked out by a previous user's PIN).
-    val appLockActive = currentAuthUser != null &&
-        destination != AppDestination.Splash &&
-        destination != AppDestination.Auth &&
-        destination != AppDestination.ProfileSetup &&
-        destination != AppDestination.ProfileLoadError &&
-        com.example.data.util.BatchCPrefs.appLockEnabled(context) &&
-        com.example.data.util.BatchCPrefs.hasPin(context)
+    val appLockActive = remember(
+        currentAuthUser?.uid, destination, resumeTick, lockEpoch
+    ) {
+        currentAuthUser != null &&
+            destination != AppDestination.Splash &&
+            destination != AppDestination.Auth &&
+            destination != AppDestination.ProfileSetup &&
+            destination != AppDestination.ProfileLoadError &&
+            com.example.data.util.BatchCPrefs.appLockEnabled(context) &&
+            com.example.data.util.BatchCPrefs.hasPin(context)
+    }
     val activity = context as? Activity
-    DisposableEffect(appLockActive) {
-        if (appLockActive) {
+    val lockedChatShowing = remember(destination, resumeTick) {
+        val id = when (val dest = destination) {
+            is AppDestination.ChatDetail -> dest.chatId
+            is AppDestination.GroupChatDetail -> dest.groupId
+            else -> null
+        }
+        id != null &&
+            com.example.data.util.BatchCPrefs.chatLocked(context, id) &&
+            com.example.data.util.BatchCPrefs.hasPin(context)
+    }
+    LaunchedEffect(appLockActive, lockedChatShowing, lockEpoch, resumeTick, destination) {
+        if (appLockActive || lockedChatShowing) {
+            // Cover the disposal race: content under the gate disposing
+            // must not clear FLAG_SECURE while the gate/locked chat shows.
+            repeat(10) {
+                activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                delay(300)
+            }
+        }
+    }
+    DisposableEffect(lockedChatShowing, destination) {
+        if (lockedChatShowing) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         onDispose {
-            if (appLockActive) {
+            // Restore on leaving a locked chat, unless the app-lock gate
+            // or that chat's own screenshot block still needs the flag.
+            val dest = destination
+            val chatId = (dest as? AppDestination.ChatDetail)?.chatId
+            val screenshotBlockOn = chatId != null && context
+                .getSharedPreferences("chatme_chat_prefs", Context.MODE_PRIVATE)
+                .getBoolean("screenshot_block_$chatId", false)
+            if (lockedChatShowing && !appLockActive && !screenshotBlockOn) {
                 activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
         }
     }
 
+    // Deep-link confirmation: nothing joins/searches until the user taps
+    // confirm, for the same account, within the expiry window.
+    confirmGroupCode?.let { code ->
+        AlertDialog(
+            onDismissRequest = { if (!joinInFlight) clearPendingExternal() },
+            title = { Text("Group join karna hai?") },
+            text = {
+                Text(
+                    "Ek invite link se group join hoga. " +
+                        "Sirf tab confirm karo jab tumne khud ye link khola ho."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !joinInFlight,
+                    onClick = {
+                        if (!externalStillValid(
+                                confirmBoundUid, confirmReceivedAtElapsed
+                            )
+                        ) {
+                            clearPendingExternal()
+                            android.widget.Toast.makeText(
+                                context,
+                                "Link purana ho gaya ya account badal gaya, dobara kholo",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                            return@TextButton
+                        }
+                        val uid = currentAuthUser?.uid
+                        joinInFlight = true
+                        scope.launch {
+                            val res = try {
+                                groupRepository.joinGroupByInvite(code)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                            joinInFlight = false
+                            if (currentAuthUser?.uid == uid) {
+                                clearPendingExternal()
+                                if (res.isFailure) {
+                                }
+                                android.widget.Toast.makeText(
+                                    context,
+                                    if (res.isSuccess) {
+                                        if (res.getOrNull() == "pending")
+                                            "Join request bhej di, admin approve karega"
+                                        else "Group join ho gaya ✅"
+                                    } else {
+                                        "Group join nahi hua. Code check karke dobara try karo."
+                                    },
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                ) { Text(if (joinInFlight) "Join ho raha hai…" else "Join karo") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !joinInFlight,
+                    onClick = { clearPendingExternal() }
+                ) { Text("Cancel") }
+            }
+        )
+    }
+    confirmSearchHandle?.let { handle ->
+        AlertDialog(
+            onDismissRequest = { clearPendingExternal() },
+            title = { Text("Friend add karna hai?") },
+            text = {
+                Text(
+                    "@$handle ko search karke friend request bhej sakte ho. " +
+                        "Request tumhare tap karne par hi jayegi."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (!externalStillValid(
+                            confirmBoundUid, confirmReceivedAtElapsed
+                        )
+                    ) {
+                        clearPendingExternal()
+                        android.widget.Toast.makeText(
+                            context,
+                            "Link purana ho gaya ya account badal gaya, dobara kholo",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        return@TextButton
+                    }
+                    clearPendingExternal()
+                    homeTabRequest = "SEARCH"
+                    homeTabTick++
+                    searchHandleRequest = handle
+                    searchHandleTick++
+                    destination = AppDestination.Home
+                }) { Text("Search karo") }
+            },
+            dismissButton = {
+                TextButton(onClick = { clearPendingExternal() }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     val saveableHolder = rememberSaveableStateHolder()
+    // Root keyed by account: every remember/rememberSaveable below resets
+    // on account switch, so the previous account's tab/chat/search state
+    // can never show for the new account.
+    key(currentAuthUser?.uid ?: "signed-out") {
     key(lockEpoch) {
         com.example.ui.components.LockGate(
             locked = appLockActive,
@@ -793,7 +1177,9 @@ fun LinkUpMessengerApp(
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "AppNavigation"
             ) { dest ->
-                saveableHolder.SaveableStateProvider(destinationKey(dest)) {
+                saveableHolder.SaveableStateProvider(
+                    destinationKey(dest) + "_" + (currentAuthUser?.uid ?: "signed-out")
+                ) {
                     when (dest) {
                         is AppDestination.Splash -> {
                             SplashScreen(
@@ -860,11 +1246,14 @@ fun LinkUpMessengerApp(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Spacer(Modifier.height(20.dp))
-                                Button(onClick = {
-                                    val uid = Firebase.auth.currentUser?.uid
-                                    if (uid != null) resolveProfile(uid)
-                                    else destination = AppDestination.Auth
-                                }) {
+                                Button(
+                                    enabled = !isCheckingProfile,
+                                    onClick = {
+                                        val uid = Firebase.auth.currentUser?.uid
+                                        if (uid != null) resolveProfile(uid)
+                                        else destination = AppDestination.Auth
+                                    }
+                                ) {
                                     Text(if (isCheckingProfile) "Try kar rahe hain…" else "Dobara try karo")
                                 }
                                 Spacer(Modifier.height(8.dp))
@@ -894,11 +1283,14 @@ fun LinkUpMessengerApp(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Spacer(Modifier.height(12.dp))
-                                        Button(onClick = {
-                                            homeLoadTimedOut = false
-                                            val uid = Firebase.auth.currentUser?.uid
-                                            if (uid != null) resolveProfile(uid)
-                                        }) { Text("Dobara try karo") }
+                                        Button(
+                                            enabled = !isCheckingProfile,
+                                            onClick = {
+                                                homeLoadTimedOut = false
+                                                val uid = Firebase.auth.currentUser?.uid
+                                                if (uid != null) resolveProfile(uid)
+                                            }
+                                        ) { Text("Dobara try karo") }
                                         TextButton(onClick = { signOutToAuth() }) {
                                             Text("Logout")
                                         }
@@ -942,7 +1334,9 @@ fun LinkUpMessengerApp(
                         }
 
                         is AppDestination.ChatDetail -> {
-                            if (dest.partnerUid.isBlank() || dest.chatId.isBlank()) {
+                            if (dest.partnerUid.isBlank() || dest.chatId.isBlank() ||
+                                currentAuthUser == null || userProfile == null
+                            ) {
                                 Box(
                                     modifier = Modifier.fillMaxSize(),
                                     contentAlignment = Alignment.Center
@@ -1060,7 +1454,7 @@ fun LinkUpMessengerApp(
                                     onThemeModeChanged = onThemeModeChanged,
                                     userRepository = userRepository,
                                     onLogout = {
-                                        userProfile = null
+                                        clearSessionState()
                                         destination = AppDestination.Auth
                                     },
                                     onBack = {
@@ -1078,6 +1472,7 @@ fun LinkUpMessengerApp(
                 }
             }
         }
+    }
     }
 }
 

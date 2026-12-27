@@ -2,6 +2,7 @@ package com.example.data.model
 
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
@@ -31,8 +32,21 @@ data class Group(
     val keyVersion: Long = 0L,
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
-)
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    // Set while the group is being deleted; sends must refuse.
+    val deleting: Boolean = false,
+    // Group typing: uid -> epoch millis of last typing heartbeat.
+    val typing: Map<String, Long> = emptyMap(),
+    // Transient per-device lock masking, same contract as Chat.
+    @Exclude val previewLocked: Boolean = false
+) {
+    fun maskedLastMessage(locked: Boolean): String =
+        if (locked && lastMessage.isNotBlank()) "🔒 Locked chat" else lastMessage
+
+    fun withMaskedPreview(locked: Boolean): Group =
+        if (locked) copy(lastMessage = maskedLastMessage(true), previewLocked = true)
+        else this
+}
 
 @IgnoreExtraProperties
 data class GroupMessage(
@@ -73,5 +87,15 @@ data class GroupMessage(
     val pollQuestion: String = "",
     val pollOptions: List<String> = emptyList(),
     val pollVotes: Map<String, Long> = emptyMap(),
-    val seenBy: List<String> = emptyList()
-)
+    val seenBy: List<String> = emptyList(),
+    // v1.6: which group-key generation encrypted this message (0 = legacy
+    // pre-versioning), client idempotency id, forwarded marker, and
+    // transient delivery/decrypt state.
+    val keyVersion: Long = 0L,
+    val clientMessageId: String = "",
+    val forwarded: Boolean = false,
+    @Exclude val pending: Boolean = false,
+    @Exclude val decryptFailed: Boolean = false
+) {
+    @get:Exclude val isPlaintext: Boolean get() = !encrypted && !deleted
+}

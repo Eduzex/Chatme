@@ -28,6 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -57,7 +60,10 @@ import kotlinx.coroutines.withContext
 @Composable
 fun FullScreenImageViewer(
     imageUrl: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    // View-once: no save button at all + FLAG_SECURE while open, for
+    // sender and receiver alike. Defaults false for existing callers.
+    viewOnce: Boolean = false
 ) {
     // Hooks first: an early return before them breaks hook order if the
     // URL toggles blank <-> non-blank in place.
@@ -70,7 +76,30 @@ fun FullScreenImageViewer(
     var offset by remember(imageUrl) { mutableStateOf(Offset.Zero) }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         scale = (scale * zoomChange).coerceIn(1f, 5f)
-        offset = if (scale <= 1f) Offset.Zero else offset + panChange
+        // Clamp pan so the photo cannot be dragged completely off-screen.
+        val maxPan = 1200f * scale
+        offset = if (scale <= 1f) Offset.Zero else Offset(
+            (offset.x + panChange.x).coerceIn(-maxPan, maxPan),
+            (offset.y + panChange.y).coerceIn(-maxPan, maxPan)
+        )
+    }
+    // FLAG_SECURE on the dialog's own window while a view-once photo is
+    // open (blocks screenshots + Recents thumbnail of the dialog).
+    val dialogView = LocalView.current
+    DisposableEffect(viewOnce, dialogView) {
+        val window = (dialogView.parent as? DialogWindowProvider)?.window
+        if (viewOnce) {
+            window?.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        }
+        onDispose {
+            if (viewOnce) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
+        }
     }
 
     if (imageUrl.isBlank()) return
@@ -136,7 +165,7 @@ fun FullScreenImageViewer(
                     .clip(CircleShape)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    IconButton(
+                    if (!viewOnce) IconButton(
                         onClick = {
                             if (!isSaving) {
                                 isSaving = true
@@ -201,7 +230,7 @@ private suspend fun saveImageToGallery(context: Context, imageUrl: String) {
                 .data(imageUrl)
                 .allowHardware(false)
                 // Cap decode size so a huge original cannot OOM the save.
-                .size(4096, 4096)
+                .size(2048, 2048)
                 .build()
             val result = loader.execute(request)
             if (result !is SuccessResult) {
@@ -285,6 +314,16 @@ private suspend fun saveImageToGallery(context: Context, imageUrl: String) {
                 try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
             }
             throw e
+        } catch (e: OutOfMemoryError) {
+            // Large original on a low-RAM phone must not crash the app.
+            pendingUri?.let { uri ->
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    context, "Photo bahut badi hai, save nahi hui", Toast.LENGTH_SHORT
+                ).show()
+            }
         } catch (e: Exception) {
             pendingUri?.let { uri ->
                 try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}

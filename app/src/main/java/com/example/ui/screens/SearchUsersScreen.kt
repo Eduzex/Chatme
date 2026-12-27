@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -51,6 +54,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.Friend
@@ -58,6 +65,7 @@ import com.example.data.model.FriendRequest
 import com.example.data.model.User
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.FriendRepository
+import com.example.R
 import com.example.data.repository.UserRepository
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
@@ -66,6 +74,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 /** True when the device has an internet-capable network (cheap offline check). */
 internal fun isOnlineNow(context: android.content.Context): Boolean = try {
@@ -75,6 +84,44 @@ internal fun isOnlineNow(context: android.content.Context): Boolean = try {
     caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
 } catch (e: Exception) {
     true
+}
+
+/**
+ * Tri-state handle search: user / confirmed-not-found / null-on-error is
+ * not enough, so this returns Result<User?>. UserRepository
+ * .searchUserByHandle swallows errors into null, which rendered
+ * "No user found" while offline (audit r2-1 #31).
+ */
+private suspend fun searchUserTriState(
+    context: android.content.Context,
+    cleanHandle: String
+): Result<User?> = try {
+    val db = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+        context.applicationContext.getString(R.string.firestore_database_id)
+    )
+    val indexDoc = db.collection("usernames").document(cleanHandle).get().await()
+    if (!indexDoc.exists()) {
+        Result.success(null)
+    } else {
+        val targetUid = indexDoc.getString("uid").orEmpty()
+        if (targetUid.isBlank()) {
+            Result.success(null)
+        } else {
+            val userDoc = db.collection("users").document(targetUid).get().await()
+            val user = if (userDoc.exists()) {
+                runCatching { userDoc.toObject(User::class.java) }.getOrNull()
+                    ?.let { if (it.uid.isBlank()) it.copy(uid = userDoc.id) else it }
+            } else null
+            // Stale-index guard: profile must still claim this handle.
+            if (user != null &&
+                user.userId.trim().removePrefix("@").lowercase() == cleanHandle
+            ) Result.success(user) else Result.success(null)
+        }
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Result.failure(e)
 }
 
 @Composable
@@ -91,11 +138,12 @@ fun SearchUsersScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var searchError by remember { mutableStateOf<String?>(null) }
-    var statusLoading by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(currentUser.uid) { mutableStateOf("") }
+    var searchError by remember(currentUser.uid) { mutableStateOf<String?>(null) }
+    var statusLoading by remember(currentUser.uid) { mutableStateOf(false) }
+    var statusError by remember(currentUser.uid) { mutableStateOf(false) }
     var retryTick by remember { mutableStateOf(0) }
-    var handledQueryTick by rememberSaveable { mutableStateOf(0) }
+    var handledQueryTick by rememberSaveable(currentUser.uid) { mutableStateOf(0) }
 
     // QR scan / deep link prefill: seed the query once per request tick.
     LaunchedEffect(initialQueryTick) {
@@ -106,29 +154,40 @@ fun SearchUsersScreen(
             searchQuery = "@" + initialQuery.trim().removePrefix("@").lowercase()
         }
     }
-    var isSearching by remember { mutableStateOf(false) }
-    var searchResultUser by remember { mutableStateOf<User?>(null) }
-    var searchFinished by remember { mutableStateOf(false) }
+    var isSearching by remember(currentUser.uid) { mutableStateOf(false) }
+    var searchResultUser by remember(currentUser.uid) { mutableStateOf<User?>(null) }
+    var searchFinished by remember(currentUser.uid) { mutableStateOf(false) }
 
-    var isFriend by remember { mutableStateOf(false) }
-    var hasSentRequest by remember { mutableStateOf(false) }
-    var incomingPendingRequest by remember { mutableStateOf<FriendRequest?>(null) }
-    var isActionLoading by remember { mutableStateOf(false) }
+    var isFriend by remember(currentUser.uid) { mutableStateOf(false) }
+    var hasSentRequest by remember(currentUser.uid) { mutableStateOf(false) }
+    var incomingPendingRequest by remember(currentUser.uid) {
+        mutableStateOf<FriendRequest?>(null)
+    }
+    var isActionLoading by remember(currentUser.uid) { mutableStateOf(false) }
 
     // Real-time search debouncing. Friendship state is reset for every new
     // query/result so a previous user's Accept/Add button can never act on
     // the wrong person, and errors are shown as errors, not "not found".
-    LaunchedEffect(searchQuery, retryTick) {
+    LaunchedEffect(searchQuery, retryTick, currentUser.uid) {
         val clean = searchQuery.trim().removePrefix("@").lowercase()
         isFriend = false
         hasSentRequest = false
         incomingPendingRequest = null
         statusLoading = false
+        statusError = false
         searchError = null
         if (clean.length < 3) {
             searchResultUser = null
             searchFinished = false
             isSearching = false
+            return@LaunchedEffect
+        }
+        if (!clean.matches(Regex("^[a-z0-9_]{3,30}$"))) {
+            // Invalid handle format: never fire a Firestore lookup (#50).
+            searchResultUser = null
+            searchFinished = false
+            isSearching = false
+            searchError = "User ID me sirf a-z, 0-9 aur _ hota hai (3-30 letters)"
             return@LaunchedEffect
         }
 
@@ -142,7 +201,7 @@ fun SearchUsersScreen(
             return@LaunchedEffect
         }
         val lookup = withTimeoutOrNull(12_000) {
-            runCatching { userRepository.searchUserByHandle(clean) }
+            searchUserTriState(context, clean)
         }
         isSearching = false
         if (lookup == null || lookup.isFailure) {
@@ -158,24 +217,31 @@ fun SearchUsersScreen(
         if (user != null && user.uid.isNotBlank() && user.uid != currentUser.uid) {
             statusLoading = true
             try {
-                val friends = friendRepository.observeFriends(currentUser.uid).firstOrNull() ?: emptyList()
-                val outgoing = friendRepository.observeOutgoingRequests(currentUser.uid).firstOrNull() ?: emptyList()
-                val incoming = friendRepository.observeIncomingRequests(currentUser.uid).firstOrNull() ?: emptyList()
+                // Timeout: a stuck status check must not spin forever,
+                // and on error actions stay disabled with Retry (#32).
+                val status = withTimeoutOrNull(12_000) {
+                    val friends = friendRepository.observeFriends(currentUser.uid).firstOrNull() ?: emptyList()
+                    val outgoing = friendRepository.observeOutgoingRequests(currentUser.uid).firstOrNull() ?: emptyList()
+                    val incoming = friendRepository.observeIncomingRequests(currentUser.uid).firstOrNull() ?: emptyList()
+                    Triple(friends, outgoing, incoming)
+                }
                 if (searchResultUser?.uid == user.uid) {
-                    isFriend = friends.any { it.friendUid == user.uid }
-                    hasSentRequest = outgoing.any { it.receiverId == user.uid && it.status == "pending" }
-                    incomingPendingRequest = incoming.firstOrNull {
-                        it.senderId == user.uid && it.status == "pending"
+                    if (status == null) {
+                        statusError = true
+                    } else {
+                        isFriend = status.first.any { it.friendUid == user.uid }
+                        hasSentRequest = status.second.any {
+                            it.receiverId == user.uid && it.status == "pending"
+                        }
+                        incomingPendingRequest = status.third.firstOrNull {
+                            it.senderId == user.uid && it.status == "pending"
+                        }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Status unknown: keep action disabled via statusLoading=false
-                // only after clearing, and tell the user to retry.
-                if (searchResultUser?.uid == user.uid) {
-                    snackbarHostState.showSnackbar("Status check nahi hua, dobara search karo")
-                }
+                if (searchResultUser?.uid == user.uid) statusError = true
             } finally {
                 if (searchResultUser?.uid == user.uid) statusLoading = false
             }
@@ -190,6 +256,7 @@ fun SearchUsersScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp)
         ) {
             Text(
@@ -211,7 +278,7 @@ fun SearchUsersScreen(
             // Large search bar
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
+                onValueChange = { searchQuery = it.take(31) },
                 placeholder = { Text("Search by @user_id (e.g. @dhiraj247)") },
                 leadingIcon = {
                     Icon(
@@ -234,6 +301,11 @@ fun SearchUsersScreen(
                     }
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    capitalization = KeyboardCapitalization.None,
+                    imeAction = ImeAction.Search
+                ),
                 shape = RoundedCornerShape(20.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -278,7 +350,8 @@ fun SearchUsersScreen(
                                     imageUrl = targetUser.profileImage,
                                     name = targetUser.fullName,
                                     size = 64.dp,
-                                    isOnline = targetUser.isOnline && !targetUser.hideLastSeen
+                                    isOnline = (isFriend || isSelf) &&
+                                        targetUser.isOnline && !targetUser.hideLastSeen
                                 )
 
                                 Spacer(modifier = Modifier.width(16.dp))
@@ -287,13 +360,17 @@ fun SearchUsersScreen(
                                     Text(
                                         text = targetUser.fullName,
                                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = MaterialTheme.colorScheme.onSurface
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "@${targetUser.userId}",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     if (targetUser.bio.isNotEmpty()) {
                                         Spacer(modifier = Modifier.height(4.dp))
@@ -321,6 +398,37 @@ fun SearchUsersScreen(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
+                            } else if (statusError) {
+                                Column {
+                                    Text(
+                                        text = "Status check nahi hua. Net check karke dobara try karo.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { retryTick++ },
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("Dobara try karo") }
+                                }
+                            } else if (targetUser.uid in currentUser.blockedUserIds ||
+                                currentUser.uid in targetUser.blockedUserIds
+                            ) {
+                                // Blocked either way: no request/chat (#78).
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "🚫 Ye user blocked hai",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(12.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
                             } else if (isSelf) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
@@ -338,7 +446,18 @@ fun SearchUsersScreen(
                             } else if (isFriend) {
                                 Button(
                                     onClick = {
+                                        if (targetUser.uid.isBlank()) {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    "User ki jaankari adhoori hai, dobara search karo"
+                                                )
+                                            }
+                                            return@Button
+                                        }
+                                        val targetUid = targetUser.uid
+                                        isActionLoading = true
                                         scope.launch {
+                                          try {
                                             val chatRes = try {
                                                 chatRepository.getOrCreateChat(currentUser, targetUser)
                                             } catch (e: CancellationException) {
@@ -346,10 +465,12 @@ fun SearchUsersScreen(
                                             } catch (e: Exception) {
                                                 Result.failure(e)
                                             }
+                                            if (searchResultUser?.uid != targetUid) {
+                                                return@launch
+                                            }
                                             if (chatRes.isFailure) {
                                                 snackbarHostState.showSnackbar(
-                                                    chatRes.exceptionOrNull()?.localizedMessage
-                                                        ?: "Chat khul nahi payi"
+                                                    "Chat khul nahi payi, dobara try karo"
                                                 )
                                             }
                                             if (chatRes.isSuccess) {
@@ -360,8 +481,12 @@ fun SearchUsersScreen(
                                                     targetUser.profileImage
                                                 )
                                             }
+                                          } finally {
+                                            isActionLoading = false
+                                          }
                                         }
                                     },
+                                    enabled = !isActionLoading,
                                     shape = RoundedCornerShape(14.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.primary
@@ -381,8 +506,10 @@ fun SearchUsersScreen(
                                 Button(
                                     onClick = {
                                         val req = pendingReq ?: return@Button
+                                        val targetUid = targetUser.uid
                                         isActionLoading = true
                                         scope.launch {
+                                          try {
                                             val res = try {
                                                 friendRepository.acceptFriendRequest(req, currentUser)
                                             } catch (e: CancellationException) {
@@ -390,16 +517,21 @@ fun SearchUsersScreen(
                                             } catch (e: Exception) {
                                                 Result.failure(e)
                                             }
-                                            isActionLoading = false
+                                            if (searchResultUser?.uid != targetUid) {
+                                                return@launch
+                                            }
                                             if (res.isSuccess) {
                                                 isFriend = true
                                                 incomingPendingRequest = null
                                                 snackbarHostState.showSnackbar("You and @${targetUser.userId} are now friends! Chat created.")
                                             } else {
                                                 snackbarHostState.showSnackbar(
-                                                    res.exceptionOrNull()?.localizedMessage ?: "Failed to accept request"
+                                                    "Request accept nahi hui, dobara try karo"
                                                 )
                                             }
+                                          } finally {
+                                            isActionLoading = false
+                                          }
                                         }
                                     },
                                     enabled = !isActionLoading,
@@ -446,8 +578,10 @@ fun SearchUsersScreen(
                                     Spacer(modifier = Modifier.height(8.dp))
                                     OutlinedButton(
                                         onClick = {
+                                            val targetUid = targetUser.uid
                                             isActionLoading = true
                                             scope.launch {
+                                              try {
                                                 val res = try {
                                                     friendRepository.cancelFriendRequest(
                                                         "${currentUser.uid}_${targetUser.uid}"
@@ -457,16 +591,20 @@ fun SearchUsersScreen(
                                                 } catch (e: Exception) {
                                                     Result.failure(e)
                                                 }
-                                                isActionLoading = false
+                                                if (searchResultUser?.uid != targetUid) {
+                                                    return@launch
+                                                }
                                                 if (res.isSuccess) {
                                                     hasSentRequest = false
                                                     snackbarHostState.showSnackbar("Request cancel ho gayi")
                                                 } else {
                                                     snackbarHostState.showSnackbar(
-                                                        res.exceptionOrNull()?.localizedMessage
-                                                            ?: "Cancel nahi hua"
+                                                        "Cancel nahi hua, dobara try karo"
                                                     )
                                                 }
+                                              } finally {
+                                                isActionLoading = false
+                                              }
                                             }
                                         },
                                         enabled = !isActionLoading,
@@ -479,9 +617,18 @@ fun SearchUsersScreen(
                             } else {
                                 Button(
                                     onClick = {
-                                        if (targetUser.uid.isBlank()) return@Button
+                                        if (targetUser.uid.isBlank()) {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    "User ki jaankari adhoori hai, dobara search karo"
+                                                )
+                                            }
+                                            return@Button
+                                        }
+                                        val targetUid = targetUser.uid
                                         isActionLoading = true
                                         scope.launch {
+                                          try {
                                             val res = try {
                                                 friendRepository.sendFriendRequest(currentUser, targetUser)
                                             } catch (e: CancellationException) {
@@ -489,15 +636,20 @@ fun SearchUsersScreen(
                                             } catch (e: Exception) {
                                                 Result.failure(e)
                                             }
-                                            isActionLoading = false
+                                            if (searchResultUser?.uid != targetUid) {
+                                                return@launch
+                                            }
                                             if (res.isSuccess) {
                                                 hasSentRequest = true
                                                 snackbarHostState.showSnackbar("Friend request sent to @${targetUser.userId}!")
                                             } else {
                                                 snackbarHostState.showSnackbar(
-                                                    res.exceptionOrNull()?.localizedMessage ?: "Failed to send request"
+                                                    "Request nahi gayi, dobara try karo"
                                                 )
                                             }
+                                          } finally {
+                                            isActionLoading = false
+                                          }
                                         }
                                     },
                                     enabled = !isActionLoading,

@@ -31,7 +31,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -142,10 +150,14 @@ fun VideoBubbleContent(
     fileName: String,
     fileSize: Long,
     duration: Long,
-    isMine: Boolean
+    isMine: Boolean,
+    // View-once video plays only in the in-app player below (FLAG_SECURE,
+    // no external app, no signed URL handed out). Sender+receiver alike.
+    viewOnce: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var showInAppPlayer by remember(videoUrl) { mutableStateOf(false) }
     // Never use the video file itself as the thumbnail model: Coil would
     // download the whole video trying to decode it as an image.
     val displayThumbnail = thumbnailUrl.takeIf { it.isNotBlank() && it != videoUrl }.orEmpty()
@@ -156,7 +168,11 @@ fun VideoBubbleContent(
             .clip(RoundedCornerShape(12.dp))
             .background(Color.Black.copy(alpha = 0.3f))
             .clickable {
-                openExternalMedia(context, scope, videoUrl, "video/*", "Video")
+                if (viewOnce) {
+                    showInAppPlayer = true
+                } else {
+                    openExternalMedia(context, scope, videoUrl, "video/*", "Video")
+                }
             }
     ) {
         Box(
@@ -239,6 +255,111 @@ fun VideoBubbleContent(
             }
         }
     }
+    if (showInAppPlayer) {
+        ViewOnceVideoPlayerDialog(
+            videoUrl = videoUrl,
+            onDismiss = { showInAppPlayer = false }
+        )
+    }
+}
+
+/**
+ * In-app player for view-once video: resolves a short-lived signed URL
+ * internally, plays with VideoView under FLAG_SECURE, and never hands a
+ * URL to an external app (so it cannot be saved/shared from here).
+ */
+@Composable
+private fun ViewOnceVideoPlayerDialog(videoUrl: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var playUrl by remember(videoUrl) { mutableStateOf<String?>(null) }
+    var failed by remember(videoUrl) { mutableStateOf(false) }
+    DisposableEffect(videoUrl) {
+        val window = (context as? android.app.Activity)?.window
+        val alreadySecure = window != null &&
+            (window.attributes.flags and
+                android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        val job = scope.launch {
+            try {
+                val resolved: String? =
+                    if (com.example.data.util.ChatMeCloudClient.isStorageUrl(videoUrl)) {
+                        val fileId =
+                            com.example.data.util.ChatMeCloudClient.fileIdFromUrl(videoUrl)
+                        fileId?.let {
+                            com.example.data.util.ChatMeCloudClient.signedUrl(it)
+                        }
+                    } else if (
+                        Uri.parse(videoUrl).scheme?.lowercase(Locale.US) == "https"
+                    ) {
+                        videoUrl
+                    } else {
+                        null
+                    }
+                if (resolved.isNullOrBlank()) failed = true else playUrl = resolved
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            }
+        }
+        onDispose {
+            job.cancel()
+            if (!alreadySecure) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
+        }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .clickable { onDismiss() }
+        ) {
+            val url = playUrl
+            when {
+                failed -> Text(
+                    "Video play nahi hua — net check karke dobara try karo",
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp)
+                )
+                url == null -> Text(
+                    "Video load ho raha hai…",
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp)
+                )
+                else -> AndroidView(
+                    factory = { ctx ->
+                        android.widget.VideoView(ctx).apply {
+                            setVideoURI(Uri.parse(url))
+                            setOnPreparedListener { it.start() }
+                            setOnCompletionListener { onDismiss() }
+                            setOnErrorListener { _, _, _ ->
+                                failed = true
+                                true
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Text(
+                "✕  Band karo",
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .clickable { onDismiss() }
+                    .padding(8.dp)
+            )
+        }
+    }
 }
 
 @Composable
@@ -247,7 +368,8 @@ fun AudioBubbleContent(
     fileName: String,
     fileSize: Long,
     duration: Long,
-    isMine: Boolean
+    isMine: Boolean,
+    viewOnce: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -258,10 +380,18 @@ fun AudioBubbleContent(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                openExternalMedia(
-                    context, scope, audioUrl,
-                    mimeForFileName(fileName, "audio/*"), "Audio"
-                )
+                if (viewOnce) {
+                    Toast.makeText(
+                        context,
+                        "👁 View-once hai — bahar open/save nahi hoga",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    openExternalMedia(
+                        context, scope, audioUrl,
+                        mimeForFileName(fileName, "audio/*"), "Audio"
+                    )
+                }
             }
     ) {
         Row(
@@ -320,7 +450,10 @@ fun DocumentBubbleContent(
     fileName: String,
     fileSize: Long,
     mimeType: String,
-    isMine: Boolean
+    isMine: Boolean,
+    // No in-app document renderer exists, so view-once documents are
+    // never opened externally (that would hand out a saveable URL).
+    viewOnce: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -331,9 +464,17 @@ fun DocumentBubbleContent(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                val mime = mimeType.takeIf { it.contains("/") }
-                    ?: mimeForFileName(fileName, "*/*")
-                openExternalMedia(context, scope, downloadUrl, mime, "File")
+                if (viewOnce) {
+                    Toast.makeText(
+                        context,
+                        "👁 View-once file bahar open/save nahi hoti",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    val mime = mimeType.takeIf { it.contains("/") }
+                        ?: mimeForFileName(fileName, "*/*")
+                    openExternalMedia(context, scope, downloadUrl, mime, "File")
+                }
             }
     ) {
         Row(
@@ -374,7 +515,7 @@ fun DocumentBubbleContent(
                 )
             }
 
-            Icon(
+            if (!viewOnce) Icon(
                 imageVector = Icons.Default.Download,
                 contentDescription = "Download",
                 tint = if (isMine) Color.White else MaterialTheme.colorScheme.primary,

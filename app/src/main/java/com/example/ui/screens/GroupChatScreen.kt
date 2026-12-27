@@ -71,6 +71,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.UUID
 
 @Composable
 fun GroupChatScreen(
@@ -178,6 +180,31 @@ private fun GroupChatContent(
     var expiryTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var deleteTarget by remember { mutableStateOf<GroupMessage?>(null) }
     var isCreatingPoll by remember { mutableStateOf(false) }
+    // Application-scoped send scope: leaving the group must not cancel
+    // an in-flight upload/send.
+    val appScope = remember {
+        kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() +
+                kotlinx.coroutines.Dispatchers.Main.immediate
+        )
+    }
+    var uploadProgress by remember(groupId) { mutableStateOf<Float?>(null) }
+    var sendFailed by remember(groupId) { mutableStateOf(false) }
+    var sendJob by remember(groupId) {
+        mutableStateOf<kotlinx.coroutines.Job?>(null)
+    }
+    // Stable client message id per attempt (retry-safe, no duplicates).
+    var clientMessageId by remember(groupId) {
+        mutableStateOf(UUID.randomUUID().toString())
+    }
+    var lastAttemptFingerprint by remember(groupId) {
+        mutableStateOf<String?>(null)
+    }
+    var cachedUpload by remember(groupId) {
+        mutableStateOf<Pair<String,
+            com.example.data.util.AttachmentUploadResult>?>(null)
+    }
+    var viewingImageViewOnce by remember(groupId) { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -369,9 +396,24 @@ private fun GroupChatContent(
         val sentText = inputText
         val sentUri = selectedImageUri
         val sentReply = replyingToMessage
-        val sentViewOnce = viewOnceToggle
+        val sentMime = sentUri?.let {
+            context.contentResolver.getType(it)?.lowercase(Locale.US)
+        }.orEmpty()
+        val sentViewOnce = viewOnceToggle &&
+            (sentUri == null || sentMime.startsWith("image/") ||
+                sentMime.startsWith("video/"))
         if (sentText.isBlank() && sentUri == null) return
-        performSendGroupMessage(
+        val fingerprint = listOf(
+            sentText, sentUri?.toString().orEmpty(),
+            sentReply?.messageId.orEmpty(), sentViewOnce.toString()
+        ).joinToString("|")
+        if (fingerprint != lastAttemptFingerprint) {
+            lastAttemptFingerprint = fingerprint
+            clientMessageId = UUID.randomUUID().toString()
+            cachedUpload = null
+        }
+        sendFailed = false
+        sendJob = performSendGroupMessage(
             inputText = sentText,
             selectedImageUri = sentUri,
             replyingToMessage = sentReply,
@@ -379,16 +421,29 @@ private fun GroupChatContent(
             currentUser = currentUser,
             context = context,
             groupRepository = groupRepository,
-            scope = scope,
+            scope = appScope,
             isSending = isSending,
             messagingBlocked = messagingBlocked,
             onSendingStateChange = { isSending = it },
             viewOnce = sentViewOnce,
-            onClearState = {
-                if (inputText == sentText) inputText = ""
-                if (selectedImageUri == sentUri) selectedImageUri = null
-                if (replyingToMessage == sentReply) replyingToMessage = null
-                if (viewOnceToggle == sentViewOnce) viewOnceToggle = false
+            clientMessageId = clientMessageId,
+            cachedUpload = cachedUpload
+                ?.takeIf { it.first == fingerprint }?.second,
+            onUploaded = { cachedUpload = fingerprint to it },
+            onProgress = { uploadProgress = it },
+            onResult = { success ->
+                if (success) {
+                    if (inputText == sentText) inputText = ""
+                    if (selectedImageUri == sentUri) selectedImageUri = null
+                    if (replyingToMessage == sentReply) replyingToMessage = null
+                    if (viewOnceToggle) viewOnceToggle = false
+                    clientMessageId = UUID.randomUUID().toString()
+                    lastAttemptFingerprint = null
+                    cachedUpload = null
+                    sendFailed = false
+                } else {
+                    sendFailed = true
+                }
             }
         )
     }
@@ -525,6 +580,91 @@ private fun GroupChatContent(
                     .imePadding()
                     .navigationBarsPadding()
             ) {
+                if (sendFailed && !isSending && !messagingBlocked) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 8.dp
+                            )
+                        ) {
+                            Text(
+                                "⚠️ Message send nahi hua",
+                                style = MaterialTheme.typography.bodyMedium
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Retry",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .clickable { sendCurrentGroupMessage() }
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+                }
+                if (isSending) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 8.dp
+                            )
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    uploadProgress?.let {
+                                        "Bhej raha hai… ${(it * 100).toInt()}%"
+                                    } ?: "Bhej raha hai…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme
+                                        .onPrimaryContainer
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                val progress = uploadProgress
+                                if (progress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                "Cancel",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme
+                                    .onPrimaryContainer,
+                                modifier = Modifier
+                                    .clickable {
+                                        sendJob?.cancel()
+                                        sendFailed = true
+                                        Toast.makeText(
+                                            context,
+                                            "Send cancel kiya — message yahi rakha hai",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+                }
                 // Reply banner
                 AnimatedVisibility(
                     visible = replyingToMessage != null,
@@ -598,14 +738,35 @@ private fun GroupChatContent(
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AsyncImage(
-                                    model = imageUri,
-                                    contentDescription = "Selected image preview",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
+                                val previewMime = remember(imageUri) {
+                                    context.contentResolver.getType(imageUri) ?: ""
+                                }
+                                if (previewMime.startsWith("image")) {
+                                    AsyncImage(
+                                        model = imageUri,
+                                        contentDescription = "Selected image preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                } else {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                MaterialTheme.colorScheme.surface
+                                            )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AttachFile,
+                                            contentDescription = "Selected file",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     val mime = remember(imageUri) {
@@ -622,20 +783,32 @@ private fun GroupChatContent(
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
                                     Text(
-                                        text = if (isSending) "Upload ho raha hai…"
-                                        else "Send karne par upload hoga",
+                                        text = if (isSending) {
+                                            uploadProgress?.let {
+                                                "Upload ho raha hai… ${(it * 100).toInt()}%"
+                                            } ?: "Upload ho raha hai…"
+                                        } else "Send karne par upload hoga",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                     )
                                     if (isSending) {
                                         Spacer(modifier = Modifier.height(6.dp))
-                                        LinearProgressIndicator(
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
+                                        val progress = uploadProgress
+                                        if (progress != null) {
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
                                     }
                                 }
                                 IconButton(
                                     onClick = { selectedImageUri = null },
+                                    enabled = !isSending,
                                     modifier = Modifier.size(28.dp)
                                 ) {
                                     Icon(
@@ -649,7 +822,14 @@ private fun GroupChatContent(
                     }
                 }
 
-                AnimatedVisibility(visible = selectedImageUri != null) {
+                AnimatedVisibility(
+                    visible = selectedImageUri != null &&
+                        (context.contentResolver.getType(
+                            selectedImageUri ?: Uri.EMPTY
+                        )?.let {
+                            it.startsWith("image/") || it.startsWith("video/")
+                        } == true)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -904,7 +1084,10 @@ private fun GroupChatContent(
                                     }
                                 }
                             },
-                            onImageClick = { url -> viewingImageUrl = url }
+                            onImageClick = { url, viewOnce ->
+                                viewingImageUrl = url
+                                viewingImageViewOnce = viewOnce
+                            }
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -989,10 +1172,12 @@ private fun GroupChatContent(
                                 }
                                 when {
                                     res == null -> {
-                                        showPollDialog = false
+                                        // Not confirmed: keep the dialog
+                                        // (question/options intact) instead
+                                        // of claiming it is queued.
                                         Toast.makeText(
                                             context,
-                                            "Network slow/offline hai — poll queue me hai",
+                                            "Network slow/offline hai — poll confirm nahi hua, dobara try karo",
                                             Toast.LENGTH_LONG
                                         ).show()
                                     }
@@ -1024,8 +1209,9 @@ private fun GroupChatContent(
                 MessageActionsDialog(
                     isMine = msg.senderId == currentUser.uid,
                     isMedia = msg.messageType != "text" && !msg.deleted &&
-                        !(msg.viewOnce && msg.senderId != currentUser.uid),
+                        !msg.viewOnce,
                     viewOnce = msg.viewOnce,
+                    messageText = if (msg.viewOnce) "" else msg.text,
                     deleted = msg.deleted,
                     isSystem = msg.messageType == "system",
                     canEdit = msg.senderId == currentUser.uid &&
@@ -1087,11 +1273,20 @@ private fun GroupChatContent(
                         }
                     },
                     onDownload = {
-                        downloadMediaToPhone(
-                            context,
-                            msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
-                            msg.fileName
-                        )
+                        if (msg.viewOnce) {
+                            Toast.makeText(
+                                context,
+                                "👁 View-once download nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            downloadMediaToPhone(
+                                context,
+                                msg.downloadUrl.ifBlank { msg.fileUrl.ifBlank { msg.imageUrl } },
+                                msg.fileName,
+                                msg.mimeType
+                            )
+                        }
                     },
                     onDismiss = { actionMessage = null }
                 )
@@ -1181,7 +1376,8 @@ private fun GroupChatContent(
             viewingImageUrl?.let { imageUrl ->
                 FullScreenImageViewer(
                     imageUrl = imageUrl,
-                    onDismiss = { viewingImageUrl = null }
+                    onDismiss = { viewingImageUrl = null },
+                    viewOnce = viewingImageViewOnce
                 )
             }
         }
@@ -1201,75 +1397,100 @@ private fun performSendGroupMessage(
     messagingBlocked: Boolean = false,
     onSendingStateChange: (Boolean) -> Unit,
     viewOnce: Boolean = false,
-    onClearState: () -> Unit
-) {
+    clientMessageId: String,
+    cachedUpload: com.example.data.util.AttachmentUploadResult? = null,
+    onUploaded: (com.example.data.util.AttachmentUploadResult) -> Unit = {},
+    onProgress: (Float?) -> Unit = {},
+    onResult: (Boolean) -> Unit
+): kotlinx.coroutines.Job? {
     val textToSend = inputText.trim()
     val imageUriToSend = selectedImageUri
+    // Composer cleared by caller ONLY on confirmed success; failure/
+    // timeout keeps text + attachment, retry reuses clientMessageId.
     if (isSending || messagingBlocked ||
         (textToSend.isBlank() && imageUriToSend == null)
-    ) return
+    ) return null
 
     val replyId = replyingToMessage?.messageId.orEmpty()
     val replySnippet = replyingToMessage?.let { replySnippetFor(it) }.orEmpty()
     val replySender = replyingToMessage?.senderName.orEmpty()
+    val appContext = context.applicationContext
 
     onSendingStateChange(true)
-    scope.launch {
+    return scope.launch {
         try {
-            if (imageUriToSend != null) {
-                val uploadRes = com.example.data.util.AttachmentUploadManager
-                    .uploadFile(context, imageUriToSend)
-                uploadRes.fold(
-                    onSuccess = { fileResult ->
-                        val sendRes = withTimeoutOrNull(20_000) {
-                            groupRepository.sendGroupMediaMessage(
-                                sender = currentUser,
-                                groupId = groupId,
-                                fileResult = com.example.data.util.ChatMeFileResult(
-                                    fileId = fileResult.fileId,
-                                    fileName = fileResult.fileName,
-                                    mimeType = fileResult.mimeType,
-                                    fileSize = fileResult.fileSize,
-                                    duration = fileResult.duration,
-                                    fileUrl = fileResult.fileUrl,
-                                    streamUrl = fileResult.streamUrl,
-                                    downloadUrl = fileResult.downloadUrl,
-                                    thumbnailUrl = fileResult.thumbnailUrl
-                                ),
-                                caption = textToSend,
-                                replyToMessageId = replyId,
-                                replyToText = replySnippet,
-                                replyToSenderName = replySender,
-                                viewOnce = viewOnce
-                            )
-                        }
-                        when {
-                            sendRes == null -> {
-                                onClearState()
-                                Toast.makeText(
-                                    context,
-                                    "Network slow/offline hai — message queue me hai, online hote hi jayega",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                            sendRes.isSuccess -> onClearState()
-                            else -> Toast.makeText(
-                                context,
-                                "Failed to send to group — caption/attachment rakha hai, dobara try karo",
+            val sendRes: Result<Unit>? = if (imageUriToSend != null) {
+                val fileResult = cachedUpload ?: run {
+                    // Photos: strip EXIF/GPS first; abort on failure,
+                    // never upload the original as fallback.
+                    val mime = appContext.contentResolver
+                        .getType(imageUriToSend)
+                        ?.lowercase(Locale.US).orEmpty()
+                    val uploadUri: Uri = if (
+                        mime.startsWith("image/") && mime != "image/gif"
+                    ) {
+                        val prepared = runCatching {
+                            com.example.data.util.ImageUtils
+                                .preparePhotoForSend(appContext, imageUriToSend)
+                        }.getOrNull()
+                        if (prepared == null) {
+                            Toast.makeText(
+                                appContext,
+                                "Photo taiyaar nahi hui — message yahi rakha hai, dobara try karo",
                                 Toast.LENGTH_LONG
                             ).show()
+                            onResult(false)
+                            return@launch
                         }
-                    },
-                    onFailure = { error ->
+                        prepared
+                    } else {
+                        imageUriToSend
+                    }
+                    val uploadRes = com.example.data.util.AttachmentUploadManager
+                        .uploadFile(
+                            appContext, uploadUri,
+                            onProgress = { onProgress(it.coerceIn(0f, 1f)) }
+                        )
+                    val uploaded = uploadRes.getOrNull()
+                    if (uploaded == null) {
                         Toast.makeText(
-                            context,
-                            "Cloud upload failed: ${error.message} — dobara try karo",
+                            appContext,
+                            "Upload failed: " +
+                                (uploadRes.exceptionOrNull()?.message ?: "") +
+                                " — caption/attachment rakha hai, dobara try karo",
                             Toast.LENGTH_LONG
                         ).show()
+                        onResult(false)
+                        return@launch
                     }
-                )
+                    onUploaded(uploaded)
+                    uploaded
+                }
+                withTimeoutOrNull(20_000) {
+                    groupRepository.sendGroupMediaMessage(
+                        sender = currentUser,
+                        groupId = groupId,
+                        fileResult = com.example.data.util.ChatMeFileResult(
+                            fileId = fileResult.fileId,
+                            fileName = fileResult.fileName,
+                            mimeType = fileResult.mimeType,
+                            fileSize = fileResult.fileSize,
+                            duration = fileResult.duration,
+                            fileUrl = fileResult.fileUrl,
+                            streamUrl = fileResult.streamUrl,
+                            downloadUrl = fileResult.downloadUrl,
+                            thumbnailUrl = fileResult.thumbnailUrl
+                        ),
+                        caption = textToSend,
+                        replyToMessageId = replyId,
+                        replyToText = replySnippet,
+                        replyToSenderName = replySender,
+                        viewOnce = viewOnce,
+                        clientMessageId = clientMessageId
+                    )
+                }
             } else {
-                val sendRes = withTimeoutOrNull(20_000) {
+                withTimeoutOrNull(20_000) {
                     groupRepository.sendGroupMessage(
                         sender = currentUser,
                         groupId = groupId,
@@ -1277,33 +1498,41 @@ private fun performSendGroupMessage(
                         replyToMessageId = replyId,
                         replyToText = replySnippet,
                         replyToSenderName = replySender,
-                        viewOnce = viewOnce
+                        viewOnce = viewOnce,
+                        clientMessageId = clientMessageId
                     )
                 }
-                when {
-                    sendRes == null -> {
-                        onClearState()
-                        Toast.makeText(
-                            context,
-                            "Network slow/offline hai — message queue me hai, online hote hi jayega",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    sendRes.isSuccess -> onClearState()
-                    else -> Toast.makeText(
-                        context,
-                        "Failed to send message — text rakha hai, dobara try karo",
+            }
+            when {
+                sendRes == null -> {
+                    Toast.makeText(
+                        appContext,
+                        "Network slow/offline hai — message confirm nahi hua, yahi rakha hai. Retry dabao",
                         Toast.LENGTH_LONG
                     ).show()
+                    onResult(false)
+                }
+                sendRes.isSuccess -> onResult(true)
+                else -> {
+                    Toast.makeText(
+                        appContext,
+                        "Message send nahi hua — text/attachment rakha hai, dobara try karo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    onResult(false)
                 }
             }
         } catch (e: CancellationException) {
+            onResult(false)
             throw e
         } catch (e: Exception) {
             Toast.makeText(
-                context, "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
+                appContext,
+                "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
             ).show()
+            onResult(false)
         } finally {
+            onProgress(null)
             onSendingStateChange(false)
         }
     }
@@ -1332,10 +1561,29 @@ fun GroupMessageBubble(
     onReplyClick: () -> Unit,
     onLongPress: () -> Unit = {},
     onViewOnceOpen: () -> Unit = {},
-    onImageClick: (String) -> Unit
+    onImageClick: (String, Boolean) -> Unit
 ) {
+    val bubbleContext = LocalContext.current
     var viewOnceRevealed by remember(message.stableId()) { mutableStateOf(false) }
-    // Revealed stays revealed this session; viewedBy must not re-hide it.
+    DisposableEffect(message.stableId()) {
+        onDispose { viewOnceRevealed = false }
+    }
+    DisposableEffect(viewOnceRevealed, message.viewOnce) {
+        val window = (bubbleContext as? android.app.Activity)?.window
+        val alreadySecure = window != null &&
+            (window.attributes.flags and
+                android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0
+        if (message.viewOnce && viewOnceRevealed) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (message.viewOnce && viewOnceRevealed && !alreadySecure) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
+        }
+    }
     val viewOnceHidden = message.viewOnce && !isMine &&
         message.messageType != "text" && !viewOnceRevealed
     val bubbleShape = if (isMine) {
@@ -1367,7 +1615,13 @@ fun GroupMessageBubble(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = { onReplyClick() },
-                onLongClick = { onLongPress() }
+                onLongClick = {
+                    if (!(message.viewOnce &&
+                            message.messageType != "text")
+                    ) {
+                        onLongPress()
+                    }
+                }
             ),
         horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
@@ -1463,7 +1717,8 @@ fun GroupMessageBubble(
                             fileName = message.fileName,
                             fileSize = message.fileSize,
                             duration = message.duration,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -1471,7 +1726,8 @@ fun GroupMessageBubble(
                         com.example.ui.components.VoiceNoteBubble(
                             audioUrl = message.fileUrl.ifBlank { message.streamUrl },
                             durationSec = message.duration,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
@@ -1481,20 +1737,22 @@ fun GroupMessageBubble(
                             fileName = message.fileName,
                             fileSize = message.fileSize,
                             mimeType = message.mimeType,
-                            isMine = isMine
+                            isMine = isMine,
+                            viewOnce = message.viewOnce
                         )
                         if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                     }
                     "image" -> {
-                        val displayUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
+                        val fullUrl = message.fileUrl.ifBlank { message.imageUrl.ifBlank { message.thumbnailUrl } }
+                        val displayUrl = message.thumbnailUrl.ifBlank { fullUrl }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(200.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black.copy(alpha = 0.2f))
-                                .clickable(enabled = displayUrl.isNotBlank()) {
-                                    onImageClick(displayUrl)
+                                .clickable(enabled = fullUrl.isNotBlank()) {
+                                    onImageClick(fullUrl, message.viewOnce)
                                 }
                         ) {
                             AsyncImage(
@@ -1524,15 +1782,16 @@ fun GroupMessageBubble(
                     }
                     else -> {
                         if (message.imageUrl.isNotBlank()) {
-                            val displayUrl = message.imageUrl.ifBlank { message.thumbnailUrl }
+                            val fullUrl = message.imageUrl.ifBlank { message.thumbnailUrl }
+                            val displayUrl = message.thumbnailUrl.ifBlank { fullUrl }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(200.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(Color.Black.copy(alpha = 0.2f))
-                                    .clickable(enabled = displayUrl.isNotBlank()) {
-                                    onImageClick(displayUrl)
+                                    .clickable(enabled = fullUrl.isNotBlank()) {
+                                    onImageClick(fullUrl, message.viewOnce)
                                 }
                             ) {
                                 AsyncImage(

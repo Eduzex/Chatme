@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -38,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,16 +68,53 @@ fun EditProfileScreen(
     userRepository: UserRepository,
     onBack: () -> Unit
 ) {
-    BackHandler { onBack() }
+    // Back is blocked while saving so completion cannot navigate twice (#39).
+    var isSavingState by remember { mutableStateOf(false) }
+    BackHandler(enabled = !isSavingState) { onBack() }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var fullName by remember { mutableStateOf(currentUser.fullName) }
-    var rawUserId by remember { mutableStateOf(currentUser.userId) }
-    var bio by remember { mutableStateOf(currentUser.bio) }
-    var selectedAvatar by remember { mutableStateOf(currentUser.profileImage.ifBlank { PRESET_AVATARS.first() }) }
+    // Saveable + keyed by account: process death keeps edits, switching
+    // accounts can never save the old identity onto the new one (#36, #37).
+    var fullName by rememberSaveable(currentUser.uid) { mutableStateOf(currentUser.fullName) }
+    var rawUserId by rememberSaveable(currentUser.uid) { mutableStateOf(currentUser.userId) }
+    var bio by rememberSaveable(currentUser.uid) { mutableStateOf(currentUser.bio) }
+    var selectedAvatar by rememberSaveable(currentUser.uid) {
+        mutableStateOf(currentUser.profileImage.ifBlank { PRESET_AVATARS.first() })
+    }
+    // If the profile changes elsewhere and the user has not edited yet,
+    // refresh the fields instead of silently overwriting on save (#37).
+    var lastSeed by remember(currentUser.uid) {
+        mutableStateOf(
+            listOf(
+                currentUser.fullName, currentUser.userId,
+                currentUser.bio, currentUser.profileImage
+            )
+        )
+    }
+    LaunchedEffect(
+        currentUser.fullName, currentUser.userId,
+        currentUser.bio, currentUser.profileImage
+    ) {
+        val newSeed = listOf(
+            currentUser.fullName, currentUser.userId,
+            currentUser.bio, currentUser.profileImage
+        )
+        val untouched = listOf(fullName, rawUserId, bio, selectedAvatar) ==
+            listOf(
+                lastSeed[0], lastSeed[1], lastSeed[2],
+                lastSeed[3].ifBlank { PRESET_AVATARS.first() }
+            )
+        if (untouched && newSeed != lastSeed) {
+            fullName = currentUser.fullName
+            rawUserId = currentUser.userId
+            bio = currentUser.bio
+            selectedAvatar = currentUser.profileImage.ifBlank { PRESET_AVATARS.first() }
+        }
+        lastSeed = newSeed
+    }
 
     var isCheckingAvailability by remember { mutableStateOf(false) }
     var isHandleAvailable by remember { mutableStateOf<Boolean?>(true) }
@@ -82,6 +122,7 @@ fun EditProfileScreen(
     var handleCheckFailed by remember { mutableStateOf(false) }
     var checkRetryTick by remember { mutableStateOf(0) }
     var isSaving by remember { mutableStateOf(false) }
+    LaunchedEffect(isSaving) { isSavingState = isSaving }
 
     // Check availability only if handle changed. Stale "available" is
     // cleared on every text change and the spinner always resets; a failed
@@ -119,7 +160,7 @@ fun EditProfileScreen(
         isCheckingAvailability = true
         delay(400)
         val available = withTimeoutOrNull(10_000) {
-            runCatching { userRepository.isHandleAvailable(cleanHandle) }.getOrNull()
+            checkHandleAvailability(context, cleanHandle, currentUser.uid)
         }
         isCheckingAvailability = false
         when (available) {
@@ -141,7 +182,7 @@ fun EditProfileScreen(
             TopAppBar(
                 title = { Text("Edit Profile", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !isSaving) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back"
@@ -165,6 +206,7 @@ fun EditProfileScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
+                    .imePadding()
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -185,7 +227,7 @@ fun EditProfileScreen(
 
                 OutlinedTextField(
                     value = fullName,
-                    onValueChange = { if (it.length <= 50) fullName = it },
+                    onValueChange = { fullName = it.take(50) },
                     label = { Text("Full Name") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
@@ -200,7 +242,7 @@ fun EditProfileScreen(
 
                 OutlinedTextField(
                     value = rawUserId,
-                    onValueChange = { rawUserId = it.trim().removePrefix("@").lowercase() },
+                    onValueChange = { rawUserId = it.removePrefix("@").take(31) },
                     label = { Text("Unique User ID") },
                     prefix = { Text("@", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
                     singleLine = true,
@@ -238,7 +280,7 @@ fun EditProfileScreen(
 
                 OutlinedTextField(
                     value = bio,
-                    onValueChange = { if (it.length <= 150) bio = it },
+                    onValueChange = { bio = it.take(150) },
                     label = { Text("Bio") },
                     maxLines = 3,
                     shape = RoundedCornerShape(16.dp),
@@ -283,10 +325,11 @@ fun EditProfileScreen(
                                     "Net slow hai. Save queue me hai, net aate hi ho jayega."
                                 )
                                 result.isSuccess -> onBack()
-                                else -> snackbarHostState.showSnackbar(
-                                    result.exceptionOrNull()?.localizedMessage
-                                        ?: "Failed to update profile"
-                                )
+                                else -> {
+                                    snackbarHostState.showSnackbar(
+                                        "Profile save nahi hua. Net check karke dobara try karo."
+                                    )
+                                }
                             }
                         }
                     },
@@ -298,7 +341,7 @@ fun EditProfileScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .heightIn(min = 52.dp)
                         .testTag("save_profile_button")
                 ) {
                     if (isSaving) {

@@ -198,18 +198,24 @@ fun PollBubble(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
-                    Text("$votes")
+                    // Results stay hidden until this user has voted.
+                    if (myVote != null) {
+                        Text("$votes • ${(fraction * 100).toInt()}%")
+                    }
                 }
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
-                )
+                if (myVote != null) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                    )
+                }
             }
             Spacer(Modifier.height(6.dp))
         }
         Text(
-            "$validVotes votes • tap karke vote karo",
+            if (myVote == null) "Vote karke result dekho"
+            else "$validVotes votes • tap karke vote badlo",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -292,6 +298,9 @@ fun LockGate(
     locked: Boolean,
     title: String = "Chat locked hai",
     onBack: () -> Unit,
+    // Lets the caller keep its data effects off while gated and react
+    // to a background re-lock. Optional; existing callers unaffected.
+    onUnlockedChange: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -321,6 +330,8 @@ fun LockGate(
         }
         nowMs = System.currentTimeMillis()
     }
+
+    LaunchedEffect(unlocked) { onUnlockedChange?.invoke(unlocked) }
 
     fun recordSuccess() {
         failedAttempts = 0
@@ -591,7 +602,8 @@ fun ProfileQrCard(currentUser: User, onScanResult: (String) -> Unit) {
 fun GroupBatchCSection(
     group: Group,
     currentUser: User,
-    groupRepository: GroupRepository
+    groupRepository: GroupRepository,
+    userRepository: UserRepository? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -611,6 +623,23 @@ fun GroupBatchCSection(
 
     var savingSettings by remember { mutableStateOf(false) }
     var pendingActionUid by remember { mutableStateOf<String?>(null) }
+    // Resolve join-request uids to names so admins don't approve blind.
+    var pendingNames by remember(group.groupId) {
+        mutableStateOf<Map<String, String>>(emptyMap())
+    }
+    LaunchedEffect(group.pendingMembers, userRepository) {
+        val repo = userRepository
+        if (repo != null && group.pendingMembers.isNotEmpty()) {
+            val fetched = runCatching {
+                repo.getUsersByIds(group.pendingMembers)
+            }.getOrDefault(emptyList())
+            pendingNames = fetched.associate { user ->
+                user.uid to user.fullName.ifBlank {
+                    user.userId.ifBlank { "User" }
+                }
+            }
+        }
+    }
 
     fun saveSettings(prevMessage: Boolean, prevEdit: Boolean, prevJoin: Boolean) {
         if (savingSettings) return
@@ -705,6 +734,14 @@ fun GroupBatchCSection(
                         )
                     }
                 }) { Text("Invite code banao") }
+            } else if (!isAdmin) {
+                // Invite code/QR is admin-only; members must not be able
+                // to invite anyone by sharing it.
+                Text(
+                    "Invite code sirf admin dekh sakta hai",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                     QrImage("chatme://group/$inviteCode", Modifier.size(200.dp))
@@ -715,6 +752,28 @@ fun GroupBatchCSection(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            groupRepository.revokeInviteCode(group.groupId).fold(
+                                onSuccess = {
+                                    inviteCode = ""
+                                    Toast.makeText(
+                                        context,
+                                        "Invite code band ho gaya",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onFailure = {
+                                    Toast.makeText(
+                                        context,
+                                        "Invite code band nahi hua",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                        }
+                    }) { Text("Invite code band karo (revoke)") }
                 }
             }
 
@@ -727,7 +786,11 @@ fun GroupBatchCSection(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(memberUid.take(12) + "…", modifier = Modifier.weight(1f))
+                        Text(
+                            pendingNames[memberUid]
+                                ?: ("User " + memberUid.take(6) + "…"),
+                            modifier = Modifier.weight(1f)
+                        )
                         TextButton(
                             enabled = pendingActionUid == null,
                             onClick = {

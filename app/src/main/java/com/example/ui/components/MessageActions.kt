@@ -8,6 +8,8 @@ import android.os.Environment
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +32,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -55,6 +59,8 @@ fun MessageActionsDialog(
     viewOnce: Boolean = false,
     deleted: Boolean = false,
     isSystem: Boolean = false,
+    // Plain text for the Copy action; callers must pass "" for view-once.
+    messageText: String = "",
     onReact: (String) -> Unit,
     onReply: () -> Unit,
     onEdit: () -> Unit,
@@ -88,7 +94,24 @@ fun MessageActionsDialog(
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+                val clipboard = LocalClipboardManager.current
                 ActionRow("↩️  Reply") { onReply(); onDismiss() }
+                if (!viewOnce && messageText.isNotBlank()) {
+                    ActionRow("📋  Copy") {
+                        clipboard.setText(AnnotatedString(messageText))
+                        onDismiss()
+                    }
+                }
+                if (viewOnce) {
+                    // Sender and receiver alike: view-once media cannot be
+                    // forwarded, downloaded, saved or shared from here.
+                    Text(
+                        "👁 View-once — forward/download/save nahi hota",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    )
+                }
                 if (canEdit && !viewOnce) ActionRow("✏️  Edit") { onEdit(); onDismiss() }
                 if (!viewOnce) ActionRow("➡️  Forward") { onForward(); onDismiss() }
                 if (isMedia && !viewOnce) {
@@ -187,11 +210,13 @@ fun ForwardPickerDialog(
 }
 
 /** Reaction chips shown under a bubble, e.g. ❤️ 2  😂 1 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReactionsRow(reactions: Map<String, String>) {
     if (reactions.isEmpty()) return
     val grouped = reactions.values.groupingBy { it }.eachCount()
-    Row(modifier = Modifier.padding(top = 2.dp)) {
+    // FlowRow: many distinct reactions in a group wrap instead of overflowing.
+    FlowRow(modifier = Modifier.padding(top = 2.dp)) {
         grouped.forEach { (emoji, count) ->
             Surface(
                 shape = RoundedCornerShape(12.dp),

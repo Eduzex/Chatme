@@ -10,6 +10,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 
 object ImageUtils {
 
@@ -111,6 +113,65 @@ object ImageUtils {
                 null
             } finally {
                 try { bitmap?.recycle() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /**
+     * Prepares a still photo for sending: downscales to at most
+     * [maxDimension]px on the long side, re-encodes as JPEG (which strips
+     * ALL EXIF including GPS location), applies EXIF rotation/flips before
+     * stripping so the photo is not sideways, writes the result to a cache
+     * file and returns its file Uri. The original file is never modified.
+     *
+     * Returns the original [uri] unchanged when preparation is not
+     * applicable or fails: GIFs (animation would be lost), unknown/non-image
+     * types, decode failure, or OOM. Callers should upload the returned Uri
+     * instead of the picked Uri; the cache file (photo_*.jpg) is swept by
+     * ChatMeCloudClient.cleanupStaleTempFiles and deleted by
+     * AttachmentUploadManager after a successful upload.
+     */
+    suspend fun preparePhotoForSend(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 1920,
+        quality: Int = 85
+    ): Uri {
+        val mime = try {
+            context.contentResolver.getType(uri)?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        // GIF keeps its animation; non-images are not ours to touch. A null
+        // MIME still gets a try: compressImageUri fails soft on non-images.
+        if (mime == "image/gif") return uri
+        if (mime != null && !mime.startsWith("image/")) return uri
+
+        val bytes = compressImageUri(
+            context, uri,
+            maxDimension = maxDimension.coerceIn(320, 4096),
+            quality = quality.coerceIn(1, 100)
+        ) ?: return uri
+        if (bytes.isEmpty()) return uri
+
+        return withContext(Dispatchers.IO) {
+            var outFile: File? = null
+            try {
+                val file = File.createTempFile("photo_", ".jpg", context.cacheDir)
+                outFile = file
+                FileOutputStream(file).use { it.write(bytes) }
+                if (file.length() <= 0L) {
+                    file.delete()
+                    uri
+                } else {
+                    Uri.fromFile(file)
+                }
+            } catch (e: CancellationException) {
+                outFile?.delete()
+                throw e
+            } catch (e: Exception) {
+                outFile?.delete()
+                uri
             }
         }
     }

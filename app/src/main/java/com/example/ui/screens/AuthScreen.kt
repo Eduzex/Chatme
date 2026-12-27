@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.util.Log
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -60,6 +63,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun AuthScreen(
@@ -74,7 +78,6 @@ fun AuthScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            
             .padding(24.dp)
             .testTag("auth_screen")
     ) {
@@ -84,10 +87,12 @@ fun AuthScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .align(Alignment.Center)
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 24.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.ic_linkup_logo),
-                contentDescription = "LinkUp Logo",
+                contentDescription = "ChatMe Logo",
                 modifier = Modifier
                     .size(96.dp)
                     .clip(RoundedCornerShape(24.dp))
@@ -164,7 +169,7 @@ fun AuthScreen(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("google_signin_button")
                     ) {
                         if (isLoading) {
@@ -252,8 +257,15 @@ fun startGoogleSignIn(
             if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
                 val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
-                Firebase.auth.signInWithCredential(authCredential).await()
-                onAuthSuccess()
+                // Offline/captive-portal must not spin forever (audit #14).
+                val signedIn = withTimeoutOrNull(30_000) {
+                    Firebase.auth.signInWithCredential(authCredential).await()
+                }
+                if (signedIn == null) {
+                    onAuthError("Login me time lag raha hai. Net check karke dobara try karo.")
+                } else {
+                    onAuthSuccess()
+                }
             } else {
                 onAuthError("Google account se login nahi hua. Dobara try karo.")
             }
@@ -282,11 +294,13 @@ fun performSignOut(
         try {
             credentialManager.clearCredentialState(ClearCredentialStateRequest())
         } catch (e: CancellationException) {
+            // Cancelled: do not navigate from a disposed scope (audit #16).
             throw e
         } catch (e: Exception) {
+            // Firebase is already signed out; still navigate, but record it
+            // (a stale credential can auto-select the same account next time).
             Log.e("Auth", "Failed to clear credential state", e)
-        } finally {
-            onSignedOut()
         }
+        onSignedOut()
     }
 }

@@ -12,11 +12,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -37,6 +41,9 @@ fun SplashScreen(
 ) {
     val alphaAnim = remember { Animatable(0f) }
     val scaleAnim = remember { Animatable(0.85f) }
+    // After the animation, profile resolve may still be running: show a
+    // spinner instead of a frozen logo (audit r2-1 #15).
+    var animationDone by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         // Animations run in parallel and total splash is capped (~900ms);
@@ -54,6 +61,7 @@ fun SplashScreen(
             )
         }
         delay(900)
+        animationDone = true
         onSplashFinished()
     }
 
@@ -72,7 +80,7 @@ fun SplashScreen(
         ) {
             Image(
                 painter = painterResource(id = R.drawable.ic_linkup_logo),
-                contentDescription = "LinkUp Messenger Logo",
+                contentDescription = "ChatMe Logo",
                 modifier = Modifier
                     .size(110.dp)
                     .clip(RoundedCornerShape(26.dp))
@@ -86,6 +94,13 @@ fun SplashScreen(
                 ),
                 color = MaterialTheme.colorScheme.onBackground
             )
+            if (animationDone) {
+                Spacer(modifier = Modifier.height(24.dp))
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
         }
     }
 }
