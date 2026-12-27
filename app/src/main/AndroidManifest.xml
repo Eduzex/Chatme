@@ -6,6 +6,13 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Declared explicitly (also arrives via the biometric library merge)
+         so the merged manifest is auditable. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Legacy gallery/download writes on API 24-28 only. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
     <!-- Required on Android 14+ or registerScreenCaptureCallback throws
          SecurityException and crashes direct-chat open (Batch B bug). -->
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
@@ -21,6 +28,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="false"
         android:theme="@style/Theme.MyApplication">
         <service
             android:name=".data.util.ChatMeMessagingService"
@@ -32,14 +40,33 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale|uiMode"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.MyApplication">
+            android:theme="@style/Theme.MyApplication"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Android TV home entry (leanback is optional, banner above). -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!-- QR / shared deep links: chatme://user/<handle>,
+                 chatme://group/<inviteCode>. MainActivity parses intent.data. -->
+            <intent-filter android:autoVerify="false">
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:scheme="chatme" android:host="user" />
+                <data android:scheme="chatme" android:host="group" />
             </intent-filter>
         </activity>
     </application>

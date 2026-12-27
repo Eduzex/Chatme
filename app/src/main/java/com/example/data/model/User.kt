@@ -19,6 +19,9 @@ data class User(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val pinnedChatIds: List<String> = emptyList(),
+    // Per-user archive (personal, never on the shared chat doc)
+    val archivedChatIds: List<String> = emptyList(),
+    val blockedUserIds: List<String> = emptyList(),
     val fcmToken: String = "",
     val publicKey: String = "",
     // Batch C privacy + backup pointer (fileId only, never a link)
@@ -38,6 +41,8 @@ data class User(
         "createdAt" to createdAt,
         "updatedAt" to updatedAt,
         "pinnedChatIds" to pinnedChatIds,
+        "archivedChatIds" to archivedChatIds,
+        "blockedUserIds" to blockedUserIds,
         "fcmToken" to fcmToken,
         "publicKey" to publicKey,
         "hideLastSeen" to hideLastSeen,

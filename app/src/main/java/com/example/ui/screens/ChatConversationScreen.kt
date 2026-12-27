@@ -61,6 +61,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -79,6 +80,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -98,7 +100,6 @@ import com.example.data.model.Message
 import com.example.data.model.User
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.UserRepository
-import com.example.data.util.ImgBbUploader
 import com.example.ui.components.EditMessageDialog
 import com.example.ui.components.ForwardPickerDialog
 import com.example.ui.components.FullScreenImageViewer
@@ -113,16 +114,40 @@ import com.example.ui.theme.OnlineGreen
 import com.example.ui.theme.ReceiverBubbleLight
 import com.example.ui.theme.SenderBubbleLight
 import com.example.ui.theme.SeenCyan
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatConversationScreen(
+    chatId: String,
+    partnerUid: String,
+    initialPartnerName: String,
+    initialPartnerAvatar: String,
+    currentUserId: String,
+    chatRepository: ChatRepository,
+    userRepository: UserRepository,
+    onBack: () -> Unit
+) {
+    // Keyed by chatId: in tablet/TV two-pane the same call site is reused
+    // when switching chats, so draft/reply/messages/recorder must reset.
+    key(chatId) {
+        ChatConversationContent(
+            chatId, partnerUid, initialPartnerName, initialPartnerAvatar,
+            currentUserId, chatRepository, userRepository, onBack
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatConversationContent(
     chatId: String,
     partnerUid: String,
     initialPartnerName: String,
@@ -160,9 +185,23 @@ fun ChatConversationScreen(
     val prefs = remember {
         context.getSharedPreferences("chatme_chat_prefs", android.content.Context.MODE_PRIVATE)
     }
-    var chatUnlocked by remember(chatId) { mutableStateOf(false) }
-    var screenshotBlock by remember {
+    // Lock is decided once per chat entry: enabling it from the menu must
+    // not gate the already-open chat, and while gated the effects below
+    // stay off (no seen ticks / unread clear / screenshot alert pre-PIN).
+    val lockRequiredAtEntry = remember(chatId) {
+        com.example.data.util.BatchCPrefs.chatLocked(context, chatId) &&
+            com.example.data.util.BatchCPrefs.hasPin(context)
+    }
+    var chatUnlocked by remember(chatId) { mutableStateOf(!lockRequiredAtEntry) }
+    val gated = !chatUnlocked
+    var screenshotBlock by remember(chatId) {
         mutableStateOf(prefs.getBoolean("screenshot_block_$chatId", false))
+    }
+    var streakLastDate by remember(chatId) { mutableStateOf("") }
+    var deleteTarget by remember(chatId) { mutableStateOf<Message?>(null) }
+    // Voice note whose upload failed: kept so the user can retry.
+    var pendingVoice by remember(chatId) {
+        mutableStateOf<Pair<java.io.File, Long>?>(null)
     }
 
     var messageLimit by remember { mutableStateOf(40L) }
@@ -171,6 +210,11 @@ fun ChatConversationScreen(
     var initialUnreadSeparatedMessageId by remember { mutableStateOf<String?>(null) }
     var hasInitializedScroll by remember { mutableStateOf(false) }
     var unreadNewMessagesCount by remember { mutableStateOf(0) }
+    var separatorResolved by remember { mutableStateOf(false) }
+    // Pagination only after the user has scrolled away from the top once;
+    // stops prepend -> still-at-index-0 -> load-again runaway.
+    var paginationArmed by remember { mutableStateOf(false) }
+    var expiryTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val listState = rememberLazyListState()
 
@@ -193,13 +237,14 @@ fun ChatConversationScreen(
     val gifPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && !isSending) {
             isSending = true
             scope.launch {
+              try {
                 val up = com.example.data.util.AttachmentUploadManager.uploadFile(context, uri)
                 up.fold(
                     onSuccess = { fr ->
-                        chatRepository.sendMediaMessage(
+                        val sendRes = chatRepository.sendMediaMessage(
                             chatId = chatId,
                             fileResult = com.example.data.util.ChatMeFileResult(
                                 fileId = fr.fileId, fileName = fr.fileName,
@@ -210,18 +255,35 @@ fun ChatConversationScreen(
                             ),
                             forceMessageType = "gif"
                         )
+                        if (sendRes.isFailure) {
+                            Toast.makeText(context, "GIF send nahi hua", Toast.LENGTH_SHORT).show()
+                        }
                     },
                     onFailure = {
                         Toast.makeText(context, "GIF upload failed", Toast.LENGTH_SHORT).show()
                     }
                 )
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                Toast.makeText(context, "GIF send nahi hua", Toast.LENGTH_SHORT).show()
+              } finally {
                 isSending = false
+              }
             }
         }
     }
 
+    // Leaving the chat (or switching chat in two-pane) cancels recording;
+    // the mic must not stay hot behind other screens.
+    DisposableEffect(chatId) {
+        onDispose { voiceRecorder.cancel() }
+    }
+
     fun startRecording() {
+        if (isRecording || isSending) return
         try {
+            voiceRecorder.cancel() // clear any leaked previous recorder
             voiceRecorder.start(context)
             recordSeconds = 0
             isRecording = true
@@ -239,147 +301,260 @@ fun ChatConversationScreen(
         ).show()
     }
 
-    LaunchedEffect(isRecording) {
-        while (isRecording) {
-            delay(1000)
-            recordSeconds += 1
-            if (recordSeconds >= 300) break
+    fun uploadVoice(voiceFile: java.io.File, seconds: Long) {
+        if (isSending) return
+        isSending = true
+        scope.launch {
+            try {
+                val up = com.example.data.util.AttachmentUploadManager.uploadFile(
+                    context, Uri.fromFile(voiceFile)
+                )
+                var sent = false
+                up.fold(
+                    onSuccess = { fr ->
+                        val sendRes = chatRepository.sendMediaMessage(
+                            chatId = chatId,
+                            fileResult = com.example.data.util.ChatMeFileResult(
+                                fileId = fr.fileId, fileName = fr.fileName,
+                                mimeType = "audio/mp4", fileSize = fr.fileSize,
+                                duration = seconds, fileUrl = fr.fileUrl,
+                                streamUrl = fr.streamUrl, downloadUrl = fr.downloadUrl,
+                                thumbnailUrl = fr.thumbnailUrl
+                            ),
+                            durationOverride = seconds,
+                            forceMessageType = "audio"
+                        )
+                        sent = sendRes.isSuccess
+                        if (!sent) {
+                            Toast.makeText(
+                                context, "Voice note send nahi hua, retry karo",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onFailure = {
+                        Toast.makeText(
+                            context, "Voice note upload failed, retry karo",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+                if (sent) {
+                    voiceFile.delete()
+                    pendingVoice = null
+                } else {
+                    // Keep the recording so it can be retried, not lost.
+                    pendingVoice = voiceFile to seconds
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pendingVoice = voiceFile to seconds
+                Toast.makeText(
+                    context, "Voice note send nahi hua, retry karo", Toast.LENGTH_SHORT
+                ).show()
+            } finally {
+                isSending = false
+            }
         }
     }
 
     fun stopAndSendVoice() {
+        if (!isRecording) return
         val result = voiceRecorder.stop()
         isRecording = false
         if (result == null) {
             Toast.makeText(context, "Voice note bahut chhota tha", Toast.LENGTH_SHORT).show()
             return
         }
-        val (voiceFile, seconds) = result
-        isSending = true
-        scope.launch {
-            val up = com.example.data.util.AttachmentUploadManager.uploadFile(
-                context, Uri.fromFile(voiceFile)
-            )
-            up.fold(
-                onSuccess = { fr ->
-                    chatRepository.sendMediaMessage(
-                        chatId = chatId,
-                        fileResult = com.example.data.util.ChatMeFileResult(
-                            fileId = fr.fileId, fileName = fr.fileName,
-                            mimeType = "audio/mp4", fileSize = fr.fileSize,
-                            duration = seconds, fileUrl = fr.fileUrl,
-                            streamUrl = fr.streamUrl, downloadUrl = fr.downloadUrl,
-                            thumbnailUrl = fr.thumbnailUrl
-                        ),
-                        durationOverride = seconds,
-                        forceMessageType = "audio"
-                    )
-                },
-                onFailure = {
-                    Toast.makeText(context, "Voice note upload failed", Toast.LENGTH_SHORT).show()
+        uploadVoice(result.first, result.second)
+    }
+
+    // 5-minute cap actually stops and sends the recording.
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            delay(1000)
+            recordSeconds += 1
+            if (recordSeconds >= 300) {
+                stopAndSendVoice()
+                break
+            }
+        }
+    }
+
+    // Observe partner user presence in real time (off while lock-gated).
+    LaunchedEffect(partnerUid, gated) {
+        if (!gated && partnerUid.isNotEmpty()) {
+            userRepository.observeUser(partnerUid)
+                .catch { /* listener error must not crash the chat */ }
+                .collectLatest { updatedUser ->
+                    partnerUser = updatedUser
                 }
-            )
-            voiceFile.delete()
-            isSending = false
         }
     }
 
-    // Observe partner user presence in real time
-    LaunchedEffect(partnerUid) {
-        if (partnerUid.isNotEmpty()) {
-            userRepository.observeUser(partnerUid).collectLatest { updatedUser ->
-                partnerUser = updatedUser
+    // Clear unread + mark seen on entering, only after lock unlock.
+    LaunchedEffect(chatId, gated) {
+        if (!gated && chatId.isNotEmpty()) {
+            withTimeoutOrNull(10_000) {
+                chatRepository.clearUnreadCount(chatId, currentUserId)
+                chatRepository.markAllIncomingSeen(chatId, currentUserId)
+                chatRepository.cleanupExpiredMessages(chatId)
             }
         }
     }
 
-    // Clear unread count on entering conversation and mark incoming messages seen
-    LaunchedEffect(chatId) {
-        if (chatId.isNotEmpty()) {
-            chatRepository.clearUnreadCount(chatId, currentUserId)
-            chatRepository.markAllIncomingSeen(chatId, currentUserId)
-            chatRepository.cleanupExpiredMessages(chatId)
+    LaunchedEffect(chatId, gated) {
+        if (!gated && chatId.isNotEmpty()) {
+            chatRepository.observeChat(chatId)
+                .catch { }
+                .collectLatest { chat ->
+                    disappearingSeconds = chat?.disappearingSeconds ?: 0L
+                    vanishMode = chat?.vanishMode ?: false
+                    streakCount = chat?.streakCount ?: 0L
+                    streakLastDate = chat?.streakLastDate ?: ""
+                }
         }
     }
 
-    LaunchedEffect(chatId) {
-        if (chatId.isNotEmpty()) {
-            chatRepository.observeChat(chatId).collectLatest { chat ->
-                disappearingSeconds = chat?.disappearingSeconds ?: 0L
-                vanishMode = chat?.vanishMode ?: false
-                streakCount = chat?.streakCount ?: 0L
-            }
+    LaunchedEffect(currentUserId, gated) {
+        if (!gated) {
+            chatRepository.observeUserChats(currentUserId)
+                .catch { }
+                .collectLatest { chats ->
+                    forwardChats = chats
+                        .filter { it.chatId.isNotBlank() && it.chatId != chatId }
+                        .distinctBy { it.chatId }
+                        .map { chat ->
+                            val otherUid = chat.participants.firstOrNull { it != currentUserId } ?: ""
+                            val name = chat.participantDetails[otherUid]?.get("name")
+                                ?.ifBlank { null } ?: "Chat"
+                            chat.chatId to name
+                        }
+                }
         }
     }
 
-    LaunchedEffect(currentUserId) {
-        chatRepository.observeUserChats(currentUserId).collectLatest { chats ->
-            forwardChats = chats.map { chat ->
-                val otherUid = chat.participants.firstOrNull { it != currentUserId } ?: ""
-                val name = chat.participantDetails[otherUid]?.get("name") ?: "Chat"
-                chat.chatId to name
-            }
-        }
-    }
+    // Observe messages stream with pagination limit (off while gated, so
+    // locked content is neither composed nor marked seen before unlock).
+    LaunchedEffect(chatId, messageLimit, gated) {
+        if (!gated && chatId.isNotEmpty()) {
+            chatRepository.observeMessages(chatId, limit = messageLimit)
+                .catch { }
+                .collectLatest { fetchedMessages ->
+                    val prevMessages = messages
+                    val prevSize = prevMessages.size
+                    val newSize = fetchedMessages.size
+                    val firstVisibleBefore = listState.firstVisibleItemIndex
+                    val firstOffsetBefore = listState.firstVisibleItemScrollOffset
+                    val spinnerWasShown = isLoadingOlder
 
-    // Observe messages stream with pagination limit
-    LaunchedEffect(chatId, messageLimit) {
-        if (chatId.isNotEmpty()) {
-            chatRepository.observeMessages(chatId, limit = messageLimit).collectLatest { fetchedMessages ->
-                val prevSize = messages.size
-                val newSize = fetchedMessages.size
+                    // First unread incoming on initial load = separator.
+                    if (!separatorResolved) {
+                        separatorResolved = true
+                        val firstUnread = fetchedMessages.firstOrNull {
+                            it.senderId != currentUserId && !it.seen
+                        }
+                        if (firstUnread != null) {
+                            initialUnreadSeparatedMessageId = firstUnread.stableId()
+                        }
+                    }
 
-                // Identify first unread incoming message on initial load for the WhatsApp unread separator
-                if (initialUnreadSeparatedMessageId == null) {
-                    val firstUnread = fetchedMessages.firstOrNull { it.senderId != currentUserId && !it.seen }
-                    if (firstUnread != null) {
-                        initialUnreadSeparatedMessageId = firstUnread.messageId
+                    // Older page prepended? Anchor scroll so the viewport
+                    // stays on the same message instead of jumping to top.
+                    val prevFirstIndex = if (prevMessages.isEmpty()) -1 else
+                        fetchedMessages.indexOfFirst {
+                            it.stableId() == prevMessages.first().stableId()
+                        }
+                    val prepended = prevFirstIndex > 0 && newSize > prevSize
+                    // Genuinely new = appended after the previous last
+                    // message; older pages and own sends are not "new".
+                    val prevLastIndex = if (prevMessages.isEmpty()) -1 else
+                        fetchedMessages.indexOfFirst {
+                            it.stableId() == prevMessages.last().stableId()
+                        }
+                    val appended = when {
+                        prevMessages.isEmpty() -> emptyList()
+                        prevLastIndex >= 0 -> fetchedMessages.drop(prevLastIndex + 1)
+                        else -> fetchedMessages.filter {
+                            it.stableId() !in prevMessages.map { m -> m.stableId() }.toSet()
+                        }
+                    }
+                    val newIncoming = appended.count { it.senderId != currentUserId }
+
+                    messages = fetchedMessages
+                    // A page that added nothing means history is exhausted.
+                    hasMoreOlder = fetchedMessages.size >= messageLimit &&
+                        !(spinnerWasShown && newSize <= prevSize)
+                    isLoadingOlder = false
+
+                    if (!hasInitializedScroll && fetchedMessages.isNotEmpty()) {
+                        hasInitializedScroll = true
+                        listState.scrollToItem(fetchedMessages.size - 1)
+                    } else if (prepended) {
+                        val anchor = (firstVisibleBefore -
+                            (if (spinnerWasShown) 1 else 0) + prevFirstIndex)
+                            .coerceIn(0, fetchedMessages.size - 1)
+                        listState.scrollToItem(anchor, firstOffsetBefore)
+                    } else if (appended.isNotEmpty() && prevSize > 0) {
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo
+                            .lastOrNull()?.index ?: 0
+                        val isNearBottom = lastVisible >= prevSize - 2
+                        if (isNearBottom) {
+                            listState.animateScrollToItem(fetchedMessages.size - 1)
+                            unreadNewMessagesCount = 0
+                        } else if (newIncoming > 0) {
+                            unreadNewMessagesCount += newIncoming
+                        }
+                    }
+
+                    // Seen + unread cleared while reading, not just on
+                    // entry. After scroll logic: the seen write emits a
+                    // new snapshot that cancels this collectLatest block.
+                    val hasUnseenIncoming = fetchedMessages.any {
+                        it.senderId != currentUserId && !it.seen
+                    }
+                    if (hasUnseenIncoming) {
+                        withTimeoutOrNull(10_000) {
+                            chatRepository.markAllIncomingSeen(chatId, currentUserId)
+                            chatRepository.clearUnreadCount(chatId, currentUserId)
+                        }
                     }
                 }
-
-                messages = fetchedMessages
-                isLoadingOlder = false
-                hasMoreOlder = fetchedMessages.size >= messageLimit
-
-                // Mark received messages as seen
-                fetchedMessages.filter { it.senderId != currentUserId && !it.seen }.forEach { unreadMsg ->
-                    chatRepository.markMessageSeen(chatId, unreadMsg.messageId)
-                }
-
-                // Initial open: instantly open at the latest message
-                if (!hasInitializedScroll && fetchedMessages.isNotEmpty()) {
-                    hasInitializedScroll = true
-                    listState.scrollToItem(fetchedMessages.size - 1)
-                } else if (newSize > prevSize && prevSize > 0) {
-                    // Check if user is scrolled near bottom
-                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                    val isNearBottom = lastVisible >= prevSize - 2
-
-                    if (isNearBottom) {
-                        listState.animateScrollToItem(fetchedMessages.size - 1)
-                        unreadNewMessagesCount = 0
-                    } else {
-                        // User is reading history: do NOT jump down, show floating "New Messages" badge
-                        unreadNewMessagesCount += (newSize - prevSize)
-                    }
-                }
-            }
         }
     }
 
-    // Infinite scroll up to paginate older messages
-    LaunchedEffect(listState) {
+    // Vanish/disappearing expiry enforced while the chat stays open.
+    LaunchedEffect(messages, gated) {
+        if (gated) return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            expiryTick = now
+            val next = messages.mapNotNull { it.expiresAt?.toDate()?.time }
+                .filter { it > now }.minOrNull() ?: break
+            delay((next - now).coerceIn(1L, 30_000L))
+        }
+    }
+
+    // Paginate older only after scrolling away from the top and back.
+    LaunchedEffect(listState, gated) {
+        if (gated) return@LaunchedEffect
         snapshotFlow { listState.firstVisibleItemIndex }
             .collect { firstIndex ->
-                if (firstIndex == 0 && hasMoreOlder && !isLoadingOlder && messages.size >= messageLimit) {
+                if (firstIndex > 2) paginationArmed = true
+                if (firstIndex == 0 && paginationArmed && hasMoreOlder &&
+                    !isLoadingOlder && messages.size >= messageLimit
+                ) {
+                    paginationArmed = false
                     isLoadingOlder = true
                     messageLimit += 40
                 }
             }
     }
 
-    // Screenshot alert (Android 14+ ScreenCaptureCallback) + optional block.
-    DisposableEffect(chatId, screenshotBlock) {
+    // Screenshot block (FLAG_SECURE) only. Toggling it must NOT dispose
+    // the vanish cleanup below and delete messages mid-chat.
+    DisposableEffect(screenshotBlock) {
         val activity = context as? android.app.Activity
         if (screenshotBlock) {
             activity?.window?.addFlags(
@@ -390,18 +565,29 @@ fun ChatConversationScreen(
                 android.view.WindowManager.LayoutParams.FLAG_SECURE
             )
         }
-        // Holder so register/unregister use a non-null local val (a mutated
-        // var captured by closures cannot be smart-cast).
+        onDispose {
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        }
+    }
+
+    // Screenshot alert (Android 14+) + vanish cleanup on leaving. Keyed
+    // only on chatId/gated: no alert and no cleanup while lock-gated.
+    DisposableEffect(chatId, gated) {
+        val activity = context as? android.app.Activity
         val callbackHolder =
             arrayOfNulls<android.app.Activity.ScreenCaptureCallback>(1)
-        if (activity != null &&
+        if (!gated && activity != null &&
             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         ) {
             val captureCallback = android.app.Activity.ScreenCaptureCallback {
                 scope.launch {
-                    chatRepository.sendSystemMessage(
-                        chatId, "📸 Screenshot liya gaya"
-                    )
+                    runCatching {
+                        chatRepository.sendSystemMessage(
+                            chatId, "📸 Screenshot liya gaya"
+                        )
+                    }
                 }
             }
             // Guarded: missing DETECT_SCREEN_CAPTURE used to crash chat open.
@@ -422,30 +608,81 @@ fun ChatConversationScreen(
                     activitySnapshot.unregisterScreenCaptureCallback(callbackSnapshot)
                 }
             }
-            activity?.window?.clearFlags(
-                android.view.WindowManager.LayoutParams.FLAG_SECURE
-            )
-            // Vanish: seen vanish messages delete on leaving the chat.
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                chatRepository.cleanupVanishSeen(chatId)
+            if (!gated) {
+                // Vanish: seen vanish messages delete on leaving the chat.
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { chatRepository.cleanupVanishSeen(chatId) }
+                }
             }
         }
     }
 
     val partnerName = partnerUser?.fullName?.ifBlank { initialPartnerName } ?: initialPartnerName
     val partnerAvatar = partnerUser?.profileImage?.ifBlank { initialPartnerAvatar } ?: initialPartnerAvatar
-    val isPartnerOnline = partnerUser?.isOnline == true
+    // Partner's hide-last-seen hides online + last-seen in the header.
+    val partnerHidesPresence = partnerUser?.hideLastSeen == true
+    val isPartnerOnline = partnerUser?.isOnline == true && !partnerHidesPresence
     val partnerStatusText = when {
+        partnerHidesPresence -> ""
         isPartnerOnline -> "Online"
         partnerUser?.lastSeen != null -> "Last seen ${formatTimestamp(partnerUser?.lastSeen)}"
         else -> "Offline"
     }
+    // Streak flame only while the streak is alive (today or yesterday).
+    val streakAlive = remember(streakLastDate) {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val cal = java.util.Calendar.getInstance()
+        val today = fmt.format(cal.time)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        streakLastDate == today || streakLastDate == fmt.format(cal.time)
+    }
+    val showStreak = streakCount > 0 && streakAlive
+    // Expired (vanish/disappearing) messages hidden even between snapshots.
+    val visibleMessages = remember(messages, expiryTick) {
+        messages.filter { (it.expiresAt?.toDate()?.time ?: Long.MAX_VALUE) > expiryTick }
+    }
+    // Unique LazyColumn keys even for blank/duplicate legacy messageIds.
+    val messageKeys = remember(visibleMessages) {
+        val seenCounts = mutableMapOf<String, Int>()
+        visibleMessages.mapIndexed { index, msg ->
+            val base = msg.stableId().ifBlank { "blank_$index" }
+            val count = seenCounts.getOrDefault(base, 0)
+            seenCounts[base] = count + 1
+            if (count == 0) base else "$base#$count"
+        }
+    }
+
+    fun sendCurrentMessage() {
+        if (isSending) return
+        val sentText = inputText
+        val sentUri = selectedImageUri
+        val sentReply = replyingToMessage
+        val sentViewOnce = viewOnceToggle
+        if (sentText.isBlank() && sentUri == null) return
+        performSendMessage(
+            inputText = sentText,
+            selectedImageUri = sentUri,
+            replyingToMessage = sentReply,
+            chatId = chatId,
+            context = context,
+            chatRepository = chatRepository,
+            scope = scope,
+            isSending = isSending,
+            onSendingStateChange = { isSending = it },
+            viewOnce = sentViewOnce,
+            onClearState = {
+                // Clear only what was sent; anything typed/picked during
+                // the upload stays in the composer.
+                if (inputText == sentText) inputText = ""
+                if (selectedImageUri == sentUri) selectedImageUri = null
+                if (replyingToMessage == sentReply) replyingToMessage = null
+                if (viewOnceToggle == sentViewOnce) viewOnceToggle = false
+            }
+        )
+    }
 
     // Batch C chat lock: PIN/biometric gate before showing the chat.
-    if (!chatUnlocked &&
-        com.example.data.util.BatchCPrefs.chatLocked(context, chatId) &&
-        com.example.data.util.BatchCPrefs.hasPin(context)
-    ) {
+    if (gated) {
         com.example.ui.components.LockGate(
             locked = true,
             title = "Ye chat locked hai",
@@ -478,7 +715,7 @@ fun ChatConversationScreen(
                             )
                             Text(
                                 text = partnerStatusText +
-                                    if (streakCount > 0) "  •  🔥 $streakCount" else "",
+                                    if (showStreak) "  •  🔥 $streakCount" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isPartnerOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -516,7 +753,15 @@ fun ChatConversationScreen(
                                         onClick = {
                                             showChatMenu = false
                                             scope.launch {
-                                                chatRepository.setDisappearing(chatId, seconds)
+                                                val res = chatRepository
+                                                    .setDisappearing(chatId, seconds)
+                                                if (res.isFailure) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Disappearing setting nahi badli",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
                                             }
                                         }
                                     )
@@ -532,7 +777,14 @@ fun ChatConversationScreen(
                                 onClick = {
                                     showChatMenu = false
                                     scope.launch {
-                                        chatRepository.setVanishMode(chatId, !vanishMode)
+                                        val res = chatRepository
+                                            .setVanishMode(chatId, !vanishMode)
+                                        if (res.isFailure) {
+                                            Toast.makeText(
+                                                context, "Vanish mode nahi badla",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
                                 }
                             )
@@ -631,7 +883,7 @@ fun ChatConversationScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = if (replyTarget.messageType == "image") "📷 Photo" else replyTarget.text,
+                                        text = replySnippetFor(replyTarget),
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -681,16 +933,32 @@ fun ChatConversationScreen(
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val mime = remember(imageUri) {
+                                        context.contentResolver.getType(imageUri) ?: ""
+                                    }
                                     Text(
-                                        text = "Photo Attachment Ready",
+                                        text = when {
+                                            mime.startsWith("image") -> "Photo Attachment Ready"
+                                            mime.startsWith("video") -> "Video Attachment Ready"
+                                            mime.startsWith("audio") -> "Audio Attachment Ready"
+                                            else -> "File Attachment Ready"
+                                        },
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
                                     Text(
-                                        text = "Will upload to ImgBB and send as message",
+                                        text = if (isSending) "Upload ho raha hai…"
+                                        else "Send karne par upload hoga",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                     )
+                                    if (isSending) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        // Upload manager exposes no % progress.
+                                        LinearProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { selectedImageUri = null },
@@ -734,6 +1002,48 @@ fun ChatConversationScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
                         )
+                    }
+                }
+
+                pendingVoice?.let { (voiceFile, voiceSeconds) ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                "🎤 Voice note send nahi hua",
+                                style = MaterialTheme.typography.bodyMedium
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Retry",
+                                style = MaterialTheme.typography.labelLarge
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .clickable(enabled = !isSending) {
+                                        uploadVoice(voiceFile, voiceSeconds)
+                                    }
+                                    .padding(8.dp)
+                            )
+                            Text(
+                                "Delete",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .clickable {
+                                        voiceFile.delete()
+                                        pendingVoice = null
+                                    }
+                                    .padding(8.dp)
+                            )
+                        }
                     }
                 }
 
@@ -839,7 +1149,7 @@ fun ChatConversationScreen(
 
                     OutlinedTextField(
                         value = inputText,
-                        onValueChange = { inputText = it },
+                        onValueChange = { inputText = it.take(4000) },
                         placeholder = {
                             Text(if (selectedImageUri != null) "Add a caption..." else "Type a message...")
                         },
@@ -853,25 +1163,8 @@ fun ChatConversationScreen(
                         ),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
-                            onSend = {
-                                performSendMessage(
-                                    inputText = inputText,
-                                    selectedImageUri = selectedImageUri,
-                                    replyingToMessage = replyingToMessage,
-                                    chatId = chatId,
-                                    context = context,
-                                    chatRepository = chatRepository,
-                                    scope = scope,
-                                    onSendingStateChange = { isSending = it },
-                                    viewOnce = viewOnceToggle,
-                                    onClearState = {
-                                        inputText = ""
-                                        selectedImageUri = null
-                                        replyingToMessage = null
-                                        viewOnceToggle = false
-                                    }
-                                )
-                            }
+                            // Same isSending/blank guard as the FAB.
+                            onSend = { sendCurrentMessage() }
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -904,23 +1197,7 @@ fun ChatConversationScreen(
                                     )
                                 }
                             } else if (canSend) {
-                                performSendMessage(
-                                    inputText = inputText,
-                                    selectedImageUri = selectedImageUri,
-                                    replyingToMessage = replyingToMessage,
-                                    chatId = chatId,
-                                    context = context,
-                                    chatRepository = chatRepository,
-                                    scope = scope,
-                                    onSendingStateChange = { isSending = it },
-                                    viewOnce = viewOnceToggle,
-                                    onClearState = {
-                                        inputText = ""
-                                        selectedImageUri = null
-                                        replyingToMessage = null
-                                        viewOnceToggle = false
-                                    }
-                                )
+                                sendCurrentMessage()
                             }
                         },
                         shape = CircleShape,
@@ -960,7 +1237,7 @@ fun ChatConversationScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
+                
         ) {
             if (messages.isEmpty()) {
                 Column(
@@ -1011,8 +1288,9 @@ fun ChatConversationScreen(
                         }
                     }
 
-                    items(messages, key = { it.messageId }) { message ->
-                        if (message.messageId == initialUnreadSeparatedMessageId) {
+                    items(visibleMessages.size, key = { messageKeys[it] }) { index ->
+                        val message = visibleMessages[index]
+                        if (message.stableId() == initialUnreadSeparatedMessageId) {
                             UnreadMessagesDivider()
                         }
                         val isMine = message.senderId == currentUserId
@@ -1020,10 +1298,16 @@ fun ChatConversationScreen(
                             message = message,
                             isMine = isMine,
                             currentUserId = currentUserId,
-                            onReplyClick = { replyingToMessage = message },
+                            onReplyClick = {
+                                if (!message.deleted) replyingToMessage = message
+                            },
                             onLongPress = { actionMessage = message },
                             onViewOnceOpen = {
-                                scope.launch { chatRepository.markViewOnceOpened(chatId, message) }
+                                scope.launch {
+                                    runCatching {
+                                        chatRepository.markViewOnceOpened(chatId, message)
+                                    }
+                                }
                             },
                             onImageClick = { url -> viewingImageUrl = url }
                         )
@@ -1044,8 +1328,8 @@ fun ChatConversationScreen(
                 FloatingActionButton(
                     onClick = {
                         scope.launch {
-                            if (messages.isNotEmpty()) {
-                                listState.animateScrollToItem(messages.size - 1)
+                            if (visibleMessages.isNotEmpty()) {
+                                listState.animateScrollToItem(visibleMessages.size - 1)
                                 unreadNewMessagesCount = 0
                             }
                         }
@@ -1077,8 +1361,17 @@ fun ChatConversationScreen(
             if (showStickerPicker) {
                 StickerGifPicker(
                     onPickSticker = { sticker, animated ->
-                        scope.launch {
-                            chatRepository.sendStickerMessage(chatId, sticker, animated)
+                        if (!isSending) {
+                            scope.launch {
+                                val res = runCatching {
+                                    chatRepository.sendStickerMessage(chatId, sticker, animated)
+                                }.getOrNull()
+                                if (res == null || res.isFailure) {
+                                    Toast.makeText(
+                                        context, "Sticker send nahi hua", Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         }
                     },
                     onPickGifFile = { gifPickerLauncher.launch("image/gif") },
@@ -1087,19 +1380,68 @@ fun ChatConversationScreen(
             }
 
             actionMessage?.let { msg ->
+                val decryptPlaceholder = msg.encrypted &&
+                    msg.text == "🔒 Encrypted message"
                 MessageActionsDialog(
                     isMine = msg.senderId == currentUserId,
-                    isMedia = msg.messageType != "text" && !msg.deleted,
-                    canEdit = msg.senderId == currentUserId && msg.messageType == "text" && !msg.deleted,
+                    // No download of someone else's view-once media, ever.
+                    isMedia = msg.messageType != "text" && !msg.deleted &&
+                        !(msg.viewOnce && msg.senderId != currentUserId),
+                    viewOnce = msg.viewOnce,
+                    deleted = msg.deleted,
+                    isSystem = msg.messageType == "system",
+                    canEdit = msg.senderId == currentUserId &&
+                        msg.messageType == "text" && !msg.deleted &&
+                        !decryptPlaceholder,
                     onReact = { emoji ->
-                        scope.launch { chatRepository.toggleReaction(chatId, msg, emoji) }
+                        if (msg.deleted) {
+                            Toast.makeText(
+                                context, "Deleted message par reaction nahi",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val ok = runCatching {
+                                    chatRepository.toggleReaction(chatId, msg, emoji)
+                                }.isSuccess
+                                if (!ok) {
+                                    Toast.makeText(
+                                        context, "Reaction nahi laga",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
                     },
-                    onReply = { replyingToMessage = msg },
+                    onReply = {
+                        if (msg.deleted) {
+                            Toast.makeText(
+                                context, "Deleted message ko reply nahi kar sakte",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            replyingToMessage = msg
+                        }
+                    },
                     onEdit = { editTarget = msg },
-                    onDelete = {
-                        scope.launch { chatRepository.deleteMessageForEveryone(chatId, msg) }
+                    onDelete = { deleteTarget = msg },
+                    onForward = {
+                        when {
+                            msg.deleted -> Toast.makeText(
+                                context, "Deleted message forward nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            msg.viewOnce -> Toast.makeText(
+                                context, "View-once message forward nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            decryptPlaceholder -> Toast.makeText(
+                                context, "Ye message decrypt nahi hua, forward nahi hoga",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            else -> forwardTarget = msg
+                        }
                     },
-                    onForward = { forwardTarget = msg },
                     onDownload = {
                         downloadMediaToPhone(
                             context,
@@ -1111,11 +1453,53 @@ fun ChatConversationScreen(
                 )
             }
 
+            // Delete-for-everyone confirmation (one mis-tap must not delete).
+            deleteTarget?.let { msg ->
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { deleteTarget = null },
+                    title = { Text("Message delete karein?") },
+                    text = { Text("Ye message sabke liye delete ho jayega.") },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                deleteTarget = null
+                                scope.launch {
+                                    val res = runCatching {
+                                        chatRepository
+                                            .deleteMessageForEveryone(chatId, msg)
+                                    }.getOrNull()
+                                    if (res == null || res.isFailure) {
+                                        Toast.makeText(
+                                            context, "Delete nahi hua",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        ) { Text("Delete") }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { deleteTarget = null }
+                        ) { Text("Cancel") }
+                    }
+                )
+            }
+
             editTarget?.let { msg ->
                 EditMessageDialog(
                     initialText = msg.text,
                     onSave = { newText ->
-                        scope.launch { chatRepository.editMessage(chatId, msg, newText) }
+                        scope.launch {
+                            val res = runCatching {
+                                chatRepository.editMessage(chatId, msg, newText)
+                            }.getOrNull()
+                            if (res == null || res.isFailure) {
+                                Toast.makeText(
+                                    context, "Edit nahi hua", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     },
                     onDismiss = { editTarget = null }
                 )
@@ -1126,7 +1510,9 @@ fun ChatConversationScreen(
                     targets = forwardChats,
                     onPick = { targetChatId ->
                         scope.launch {
-                            val res = chatRepository.forwardMessage(targetChatId, msg)
+                            val res = runCatching {
+                                chatRepository.forwardMessage(targetChatId, msg)
+                            }.getOrElse { Result.failure(it) }
                             Toast.makeText(
                                 context,
                                 if (res.isSuccess) "Forwarded" else "Forward failed",
@@ -1157,70 +1543,129 @@ private fun performSendMessage(
     context: android.content.Context,
     chatRepository: ChatRepository,
     scope: kotlinx.coroutines.CoroutineScope,
+    isSending: Boolean = false,
     onSendingStateChange: (Boolean) -> Unit,
     viewOnce: Boolean = false,
     onClearState: () -> Unit
 ) {
-    val replyId = replyingToMessage?.messageId.orEmpty()
-    val replySnippet = if (replyingToMessage?.messageType == "image") "📷 Photo" 
-                       else if (replyingToMessage?.messageType == "video") "🎥 Video"
-                       else if (replyingToMessage?.messageType == "audio") "🎵 Voice"
-                       else replyingToMessage?.text?.take(50).orEmpty()
-    
     val textToSend = inputText.trim()
     val imageUriToSend = selectedImageUri
+    // Guard shared by FAB and keyboard Send: no concurrent/empty sends,
+    // and the composer is cleared only after a successful send.
+    if (isSending || (textToSend.isBlank() && imageUriToSend == null)) return
 
-    onClearState()
+    val replyId = replyingToMessage?.messageId.orEmpty()
+    val replySnippet = replyingToMessage?.let { replySnippetFor(it) }.orEmpty()
+
     onSendingStateChange(true)
-    
     scope.launch {
-        if (imageUriToSend != null) {
-            val uploadRes = com.example.data.util.AttachmentUploadManager.uploadFile(context, imageUriToSend)
-            uploadRes.fold(
-                onSuccess = { fileResult ->
-                    val sendRes = chatRepository.sendMediaMessage(
-                        chatId = chatId,
-                        fileResult = com.example.data.util.ChatMeFileResult(
-                            fileId = fileResult.fileId,
-                            fileName = fileResult.fileName,
-                            mimeType = fileResult.mimeType,
-                            fileSize = fileResult.fileSize,
-                            duration = fileResult.duration,
-                            fileUrl = fileResult.fileUrl,
-                            streamUrl = fileResult.streamUrl,
-                            downloadUrl = fileResult.downloadUrl,
-                            thumbnailUrl = fileResult.thumbnailUrl
-                        ),
-                        caption = textToSend,
-                        replyToMessageId = replyId,
-                        replyToText = replySnippet,
-                        viewOnce = viewOnce
-                    )
-                    onSendingStateChange(false)
-                    if (!sendRes.isSuccess) {
-                        Toast.makeText(context, "Failed to send to chat", Toast.LENGTH_SHORT).show()
+        try {
+            if (imageUriToSend != null) {
+                val uploadRes = com.example.data.util.AttachmentUploadManager
+                    .uploadFile(context, imageUriToSend)
+                uploadRes.fold(
+                    onSuccess = { fileResult ->
+                        val sendRes = withTimeoutOrNull(20_000) {
+                            chatRepository.sendMediaMessage(
+                                chatId = chatId,
+                                fileResult = com.example.data.util.ChatMeFileResult(
+                                    fileId = fileResult.fileId,
+                                    fileName = fileResult.fileName,
+                                    mimeType = fileResult.mimeType,
+                                    fileSize = fileResult.fileSize,
+                                    duration = fileResult.duration,
+                                    fileUrl = fileResult.fileUrl,
+                                    streamUrl = fileResult.streamUrl,
+                                    downloadUrl = fileResult.downloadUrl,
+                                    thumbnailUrl = fileResult.thumbnailUrl
+                                ),
+                                caption = textToSend,
+                                replyToMessageId = replyId,
+                                replyToText = replySnippet,
+                                viewOnce = viewOnce
+                            )
+                        }
+                        when {
+                            sendRes == null -> {
+                                // Offline/slow: Firestore queues the write
+                                // locally; it sends when back online.
+                                onClearState()
+                                Toast.makeText(
+                                    context,
+                                    "Network slow/offline hai — message queue me hai, online hote hi jayega",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            sendRes.isSuccess -> onClearState()
+                            else -> Toast.makeText(
+                                context,
+                                "Failed to send to chat — caption/attachment rakha hai, dobara try karo",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    onFailure = { error ->
+                        // Keep caption + attachment in the composer.
+                        Toast.makeText(
+                            context,
+                            "Cloud upload failed: ${error.message} — dobara try karo",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
-                },
-                onFailure = { error ->
-                    onSendingStateChange(false)
-                    Toast.makeText(context, "Cloud upload failed: ${error.message}", Toast.LENGTH_LONG).show()
+                )
+            } else {
+                val sendRes = withTimeoutOrNull(20_000) {
+                    chatRepository.sendMessage(
+                        chatId = chatId,
+                        text = textToSend,
+                        replyToMessageId = replyId,
+                        replyToText = replySnippet
+                    )
                 }
-            )
-        } else if (textToSend.isNotBlank()) {
-            val sendRes = chatRepository.sendMessage(
-                chatId = chatId,
-                text = textToSend,
-                replyToMessageId = replyId,
-                replyToText = replySnippet
-            )
-            onSendingStateChange(false)
-            if (!sendRes.isSuccess) {
-                Toast.makeText(context, "Failed to send message", Toast.LENGTH_SHORT).show()
+                when {
+                    sendRes == null -> {
+                        onClearState()
+                        Toast.makeText(
+                            context,
+                            "Network slow/offline hai — message queue me hai, online hote hi jayega",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    sendRes.isSuccess -> onClearState()
+                    else -> Toast.makeText(
+                        context,
+                        "Failed to send message — text rakha hai, dobara try karo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-        } else {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Toast.makeText(
+                context, "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
+            ).show()
+        } finally {
             onSendingStateChange(false)
         }
     }
+}
+
+/** Stable identity for keys/separators: document id wins over the field. */
+private fun Message.stableId(): String = id.ifBlank { messageId }
+
+/** Reply-quote snippet that never leaks view-once/deleted content. */
+private fun replySnippetFor(message: Message): String = when {
+    message.deleted -> "🚫 Deleted message"
+    message.viewOnce -> "👁 View once"
+    message.messageType == "image" -> "📷 Photo"
+    message.messageType == "video" -> "🎥 Video"
+    message.messageType == "audio" -> "🎵 Voice"
+    message.messageType == "gif" -> "🎞 GIF"
+    message.messageType == "document" || message.messageType == "file" -> "📄 File"
+    message.messageType == "sticker" ||
+        message.messageType == "animated_sticker" -> "😀 Sticker"
+    else -> message.text.take(50)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1234,9 +1679,11 @@ fun MessageBubble(
     onViewOnceOpen: () -> Unit = {},
     onImageClick: (String) -> Unit
 ) {
-    var viewOnceRevealed by remember(message.messageId) { mutableStateOf(false) }
-    val viewOnceHidden = message.viewOnce && !isMine && message.messageType != "text" &&
-        (currentUserId in message.viewedBy || !viewOnceRevealed)
+    var viewOnceRevealed by remember(message.stableId()) { mutableStateOf(false) }
+    // Once revealed this session it stays revealed until leaving the chat;
+    // the viewedBy snapshot must not instantly re-hide it.
+    val viewOnceHidden = message.viewOnce && !isMine &&
+        message.messageType != "text" && !viewOnceRevealed
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
             topStart = 18.dp,
@@ -1294,9 +1741,9 @@ fun MessageBubble(
                 message.messageType == "animated_sticker") && !message.deleted
         ) {
             if (message.messageType == "animated_sticker") {
-                AnimatedStickerText(message.text, 76.sp)
+                AnimatedStickerText(message.text.take(16), 76.sp)
             } else {
-                Text(message.text, fontSize = 76.sp)
+                Text(message.text.take(16), fontSize = 76.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (message.encrypted) {
@@ -1328,8 +1775,8 @@ fun MessageBubble(
                 .clip(bubbleShape)
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                // Reply quote if message replied to someone
-                if (message.replyToText.isNotEmpty()) {
+                // Reply quote (never while view-once media is hidden)
+                if (message.replyToText.isNotEmpty() && !viewOnceHidden) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = if (isMine) Color.White.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface,
@@ -1373,7 +1820,6 @@ fun MessageBubble(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
                         )
                     }
-                    if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                 } else {
                 // Render Media Attachment
                 when (message.messageType) {
@@ -1414,7 +1860,9 @@ fun MessageBubble(
                                 .height(200.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black.copy(alpha = 0.2f))
-                                .clickable { onImageClick(displayUrl) }
+                                .clickable(enabled = displayUrl.isNotBlank()) {
+                                    onImageClick(displayUrl)
+                                }
                         ) {
                             AsyncImage(
                                 model = displayUrl,
@@ -1450,7 +1898,9 @@ fun MessageBubble(
                                     .height(200.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(Color.Black.copy(alpha = 0.2f))
-                                    .clickable { onImageClick(displayUrl) }
+                                    .clickable(enabled = displayUrl.isNotBlank()) {
+                                    onImageClick(displayUrl)
+                                }
                             ) {
                                 AsyncImage(
                                     model = displayUrl,
@@ -1466,8 +1916,8 @@ fun MessageBubble(
 
                 }
 
-                // Message text
-                if (!message.deleted && message.text.isNotBlank()) {
+                // Message text / caption (hidden with view-once media)
+                if (!message.deleted && !viewOnceHidden && message.text.isNotBlank()) {
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyLarge,
@@ -1541,7 +1991,7 @@ fun MessageBubble(
                 }
             }
         }
-        ReactionsRow(message.reactions)
+        if (!message.deleted) ReactionsRow(message.reactions)
     }
 }
 

@@ -78,7 +78,10 @@ import com.example.data.repository.GroupRepository
 import com.example.data.repository.UserRepository
 import com.example.ui.components.PRESET_AVATARS
 import com.example.ui.components.UserAvatar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 
 val GROUP_AVATAR_PRESETS = listOf(
@@ -111,12 +114,46 @@ fun CreateGroupScreen(
     var selectedFriends by remember { mutableStateOf<List<Friend>>(emptyList()) }
     var friendSearchQuery by remember { mutableStateOf("") }
     var isCreating by remember { mutableStateOf(false) }
+    var isUploadingCustom by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    // Photo picker at screen level: registering it inside a LazyRow item
+    // loses the result if the item leaves composition while picking.
+    val groupPhotoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null && !isUploadingCustom) {
+            isUploadingCustom = true
+            scope.launch {
+                try {
+                    val cloudRes = AttachmentUploadManager.uploadFile(context, uri, "image")
+                    cloudRes.fold(
+                        onSuccess = { res ->
+                            selectedAvatar = res.fileUrl
+                            Toast.makeText(context, "Group photo uploaded!", Toast.LENGTH_SHORT).show()
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, "Upload failed: ${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Upload failed", Toast.LENGTH_LONG).show()
+                } finally {
+                    isUploadingCustom = false
+                }
+            }
+        }
+    }
 
     LaunchedEffect(currentUser.uid) {
         if (currentUser.uid.isNotEmpty()) {
-            friendRepository.observeFriends(currentUser.uid).collectLatest {
-                friends = it
-            }
+            friendRepository.observeFriends(currentUser.uid)
+                .catch { /* listener error must not crash the screen */ }
+                .collectLatest {
+                    friends = it.distinctBy { friend -> friend.friendUid }
+                }
         }
     }
 
@@ -140,7 +177,7 @@ fun CreateGroupScreen(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -157,29 +194,57 @@ fun CreateGroupScreen(
                             if (groupName.isNotBlank() && selectedFriends.isNotEmpty() && !isCreating) {
                                 isCreating = true
                                 scope.launch {
-                                    val memberUsers = selectedFriends.map { f ->
-                                        User(
-                                            uid = f.friendUid,
-                                            fullName = f.friendName,
-                                            userId = f.friendUserId,
-                                            profileImage = f.friendProfileImage
-                                        )
-                                    }
-                                    val result = groupRepository.createGroup(
-                                        creator = currentUser,
-                                        groupName = groupName,
-                                        description = description,
-                                        groupImage = selectedAvatar,
-                                        members = memberUsers
-                                    )
-                                    isCreating = false
-                                    if (result.isSuccess) {
-                                        val newId = result.getOrThrow()
-                                        onGroupCreated(newId, groupName, selectedAvatar)
-                                    } else {
+                                    try {
+                                        val memberUsers = selectedFriends
+                                            .distinctBy { it.friendUid }
+                                            .filter { it.friendUid.isNotBlank() &&
+                                                it.friendUid != currentUser.uid }
+                                            .map { f ->
+                                                User(
+                                                    uid = f.friendUid,
+                                                    fullName = f.friendName,
+                                                    userId = f.friendUserId,
+                                                    profileImage = f.friendProfileImage
+                                                )
+                                            }
+                                        if (memberUsers.isEmpty()) {
+                                            snackbarHostState.showSnackbar(
+                                                "Kam se kam 1 friend select karo"
+                                            )
+                                            return@launch
+                                        }
+                                        val result = withTimeoutOrNull(20_000) {
+                                            groupRepository.createGroup(
+                                                creator = currentUser,
+                                                groupName = groupName.trim(),
+                                                description = description.trim(),
+                                                groupImage = selectedAvatar,
+                                                members = memberUsers
+                                            )
+                                        }
+                                        when {
+                                            result == null -> snackbarHostState
+                                                .showSnackbar(
+                                                    "Network slow/offline hai — group ban raha hai ya nahi, list me check karo"
+                                                )
+                                            result.isSuccess -> onGroupCreated(
+                                                result.getOrThrow(),
+                                                groupName.trim(), selectedAvatar
+                                            )
+                                            else -> snackbarHostState.showSnackbar(
+                                                result.exceptionOrNull()
+                                                    ?.localizedMessage
+                                                    ?: "Failed to create group"
+                                            )
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
                                         snackbarHostState.showSnackbar(
-                                            result.exceptionOrNull()?.localizedMessage ?: "Failed to create group"
+                                            "Failed to create group"
                                         )
+                                    } finally {
+                                        isCreating = false
                                     }
                                 }
                             }
@@ -223,7 +288,7 @@ fun CreateGroupScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
+                
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -257,29 +322,6 @@ fun CreateGroupScreen(
                         ) {
                             // Tile 1: Custom Photo Upload Button
                             item {
-                                val context = LocalContext.current
-                                var isUploadingCustom by remember { mutableStateOf(false) }
-                                 val groupPhotoPickerLauncher = rememberLauncherForActivityResult(
-                                     contract = ActivityResultContracts.PickVisualMedia()
-                                 ) { uri ->
-                                     if (uri != null) {
-                                         isUploadingCustom = true
-                                         scope.launch {
-                                             val cloudRes = AttachmentUploadManager.uploadFile(context, uri, "image")
-                                             isUploadingCustom = false
-                                             cloudRes.fold(
-                                                 onSuccess = { res ->
-                                                     selectedAvatar = res.fileUrl
-                                                     Toast.makeText(context, "Group photo uploaded!", Toast.LENGTH_SHORT).show()
-                                                 },
-                                                 onFailure = { err ->
-                                                     Toast.makeText(context, "Upload failed: ${err.message}", Toast.LENGTH_LONG).show()
-                                                 }
-                                             )
-                                         }
-                                     }
-                                 }
-
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
@@ -508,7 +550,8 @@ fun CreateGroupScreen(
                                     selectedFriends = if (isSelected) {
                                         selectedFriends.filter { it.friendUid != friend.friendUid }
                                     } else {
-                                        selectedFriends + friend
+                                        (selectedFriends + friend)
+                                            .distinctBy { it.friendUid }
                                     }
                                 }
                         ) {
@@ -540,7 +583,8 @@ fun CreateGroupScreen(
                                     checked = isSelected,
                                     onCheckedChange = { checked ->
                                         selectedFriends = if (checked) {
-                                            selectedFriends + friend
+                                            (selectedFriends + friend)
+                                                .distinctBy { it.friendUid }
                                         } else {
                                             selectedFriends.filter { it.friendUid != friend.friendUid }
                                         }

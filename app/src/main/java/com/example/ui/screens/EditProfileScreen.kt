@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +28,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -52,8 +53,10 @@ import com.example.ui.components.AvatarSelector
 import com.example.ui.components.PRESET_AVATARS
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,6 +67,7 @@ fun EditProfileScreen(
 ) {
     BackHandler { onBack() }
 
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -75,35 +79,59 @@ fun EditProfileScreen(
     var isCheckingAvailability by remember { mutableStateOf(false) }
     var isHandleAvailable by remember { mutableStateOf<Boolean?>(true) }
     var handleValidationError by remember { mutableStateOf<String?>(null) }
+    var handleCheckFailed by remember { mutableStateOf(false) }
+    var checkRetryTick by remember { mutableStateOf(0) }
     var isSaving by remember { mutableStateOf(false) }
 
-    // Check availability only if handle changed
-    LaunchedEffect(rawUserId) {
+    // Check availability only if handle changed. Stale "available" is
+    // cleared on every text change and the spinner always resets; a failed
+    // check is not reported as "taken".
+    LaunchedEffect(rawUserId, checkRetryTick) {
         val cleanHandle = rawUserId.trim().removePrefix("@").lowercase()
+        handleCheckFailed = false
         if (cleanHandle == currentUser.userId.lowercase()) {
+            isCheckingAvailability = false
             isHandleAvailable = true
             handleValidationError = null
             return@LaunchedEffect
         }
+        isHandleAvailable = null
         if (cleanHandle.length < 3) {
+            isCheckingAvailability = false
             isHandleAvailable = false
             handleValidationError = "Must be at least 3 characters"
             return@LaunchedEffect
         }
-        if (!cleanHandle.matches(Regex("^[a-z0-9_]+$"))) {
+        if (!cleanHandle.matches(Regex("^[a-z0-9_]{3,30}$"))) {
+            isCheckingAvailability = false
             isHandleAvailable = false
-            handleValidationError = "Letters, numbers, and underscores only"
+            handleValidationError = "Letters, numbers, and underscores only (max 30)"
+            return@LaunchedEffect
+        }
+        if (!isOnlineNow(context)) {
+            isCheckingAvailability = false
+            handleCheckFailed = true
+            handleValidationError = "Net nahi hai, @user_id check nahi ho paya"
             return@LaunchedEffect
         }
 
         handleValidationError = null
         isCheckingAvailability = true
         delay(400)
-        val available = userRepository.isHandleAvailable(cleanHandle)
+        val available = withTimeoutOrNull(10_000) {
+            runCatching { userRepository.isHandleAvailable(cleanHandle) }.getOrNull()
+        }
         isCheckingAvailability = false
-        isHandleAvailable = available
-        if (!available) {
-            handleValidationError = "@$cleanHandle is already taken"
+        when (available) {
+            null -> {
+                handleCheckFailed = true
+                handleValidationError = "Check nahi ho paya, net check karke dobara try karo"
+            }
+            true -> isHandleAvailable = true
+            false -> {
+                isHandleAvailable = false
+                handleValidationError = "@$cleanHandle is already taken"
+            }
         }
     }
 
@@ -121,7 +149,7 @@ fun EditProfileScreen(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = Color.Transparent,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -132,7 +160,6 @@ fun EditProfileScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
         ) {
             Column(
                 modifier = Modifier
@@ -158,7 +185,7 @@ fun EditProfileScreen(
 
                 OutlinedTextField(
                     value = fullName,
-                    onValueChange = { fullName = it },
+                    onValueChange = { if (it.length <= 50) fullName = it },
                     label = { Text("Full Name") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
@@ -173,7 +200,7 @@ fun EditProfileScreen(
 
                 OutlinedTextField(
                     value = rawUserId,
-                    onValueChange = { rawUserId = it.trim().removePrefix("@") },
+                    onValueChange = { rawUserId = it.trim().removePrefix("@").lowercase() },
                     label = { Text("Unique User ID") },
                     prefix = { Text("@", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
                     singleLine = true,
@@ -198,8 +225,9 @@ fun EditProfileScreen(
                         }
                     },
                     supportingText = {
-                        if (handleValidationError != null) {
-                            Text(handleValidationError!!, color = MaterialTheme.colorScheme.error)
+                        val validationError = handleValidationError
+                        if (validationError != null) {
+                            Text(validationError, color = MaterialTheme.colorScheme.error)
                         }
                     },
                     shape = RoundedCornerShape(16.dp),
@@ -219,24 +247,45 @@ fun EditProfileScreen(
 
                 Spacer(modifier = Modifier.height(32.dp))
 
-                val canSave = fullName.isNotBlank() && isHandleAvailable == true && !isSaving
+                if (handleCheckFailed) {
+                    TextButton(onClick = { checkRetryTick++ }) {
+                        Text("User ID dobara check karo")
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                val canSave = fullName.isNotBlank() &&
+                    isHandleAvailable == true &&
+                    !isCheckingAvailability &&
+                    !isSaving
 
                 Button(
                     onClick = {
                         isSaving = true
                         scope.launch {
-                            val result = userRepository.saveProfile(
-                                fullName = fullName,
-                                userId = rawUserId,
-                                bio = bio,
-                                profileImage = selectedAvatar
-                            )
+                            val result = try {
+                                withTimeoutOrNull(15_000) {
+                                    userRepository.saveProfile(
+                                        fullName = fullName.trim(),
+                                        userId = rawUserId,
+                                        bio = bio,
+                                        profileImage = selectedAvatar
+                                    )
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
                             isSaving = false
-                            if (result.isSuccess) {
-                                onBack()
-                            } else {
-                                snackbarHostState.showSnackbar(
-                                    result.exceptionOrNull()?.localizedMessage ?: "Failed to update profile"
+                            when {
+                                result == null -> snackbarHostState.showSnackbar(
+                                    "Net slow hai. Save queue me hai, net aate hi ho jayega."
+                                )
+                                result.isSuccess -> onBack()
+                                else -> snackbarHostState.showSnackbar(
+                                    result.exceptionOrNull()?.localizedMessage
+                                        ?: "Failed to update profile"
                                 )
                             }
                         }

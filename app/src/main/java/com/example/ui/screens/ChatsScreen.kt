@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,9 +57,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +80,7 @@ import com.example.ui.components.StatusComposerDialog
 import com.example.ui.components.StatusRingRow
 import com.example.ui.components.StatusViewerDialog
 import com.google.firebase.Timestamp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -95,12 +101,19 @@ fun ChatsScreen(
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var chats by remember { mutableStateOf<List<Chat>>(emptyList()) }
     var groups by remember { mutableStateOf<List<Group>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
-    var selectedFilterIndex by remember { mutableIntStateOf(0) } // 0: All, 1: Direct, 2: Groups
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    // 0: All, 1: Direct, 2: Groups, 3: Unread, 4: Favourites
+    var selectedFilterIndex by rememberSaveable { mutableIntStateOf(0) }
     var selectedChatForPin by remember { mutableStateOf<Chat?>(null) }
+    var selectedGroupForArchive by remember { mutableStateOf<Group?>(null) }
+    var showArchived by rememberSaveable { mutableStateOf(false) }
+
+    BackHandler(enabled = showArchived) { showArchived = false }
     // Batch B status
     val context = LocalContext.current
     var statuses by remember { mutableStateOf<List<Status>>(emptyList()) }
@@ -115,38 +128,83 @@ fun ChatsScreen(
                     .uploadFile(context, uri)
                 up.fold(
                     onSuccess = { fr ->
-                        chatRepository.postStatus(
-                            currentUser, "", 0xFFFFE9A8L, fr.fileUrl
-                        )
+                        val posted = try {
+                            chatRepository.postStatus(
+                                currentUser, "", 0xFFFFE9A8L, fr.fileUrl
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        android.widget.Toast.makeText(
+                            context,
+                            if (posted.isSuccess) "Status lag gaya ✅"
+                            else "Status nahi laga, dobara try karo",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
                     },
-                    onFailure = {}
+                    onFailure = {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Photo status upload nahi hua, net check karo",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
                 )
             }
         }
     }
 
-    LaunchedEffect(currentUser.uid) {
-        if (currentUser.uid.isNotEmpty()) {
-            launch {
+    LaunchedEffect(currentUser.uid, retryTick) {
+        if (currentUser.uid.isBlank()) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+        isLoading = true
+        launch {
+            try {
                 chatRepository.observeUserChats(currentUser.uid).collectLatest { fetchedChats ->
-                    chats = fetchedChats
+                    chats = fetchedChats.filter { it.chatId.isNotBlank() }
+                        .distinctBy { it.chatId }
                     isLoading = false
+                    loadError = null
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                isLoading = false
+                loadError = "Chats load nahi hue. Net check karke dobara try karo."
             }
-            launch {
+        }
+        launch {
+            try {
                 groupRepository.observeUserGroups(currentUser.uid).collectLatest { fetchedGroups ->
                     groups = fetchedGroups
+                        .filter { it.groupId.ifBlank { it.id }.isNotBlank() }
+                        .distinctBy { it.groupId.ifBlank { it.id } }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                loadError = "Groups load nahi hue. Net check karke dobara try karo."
             }
-            launch {
+        }
+        launch {
+            try {
                 chatRepository.observeStatuses().collectLatest { fetched ->
                     statuses = fetched
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Status row is optional; chats still work.
             }
         }
     }
 
     val pinnedChatIds = currentUser.pinnedChatIds
+    val archivedIds = currentUser.archivedChatIds.toSet()
     val filteredChats = chats.filter { chat ->
         if (searchQuery.isBlank()) true
         else {
@@ -170,17 +228,41 @@ fun ChatsScreen(
         }
     }
 
-    val pinnedList = filteredChats.filter { pinnedChatIds.contains(it.chatId) }
+    // Archived chats/groups are excluded from every main list + unread
+    // badge; search still finds them (tagged "Archived").
+    val archivedChats = filteredChats.filter { it.chatId in archivedIds }
+    val archivedGroups = filteredGroups.filter {
+        it.groupId.ifBlank { it.id } in archivedIds
+    }
+    val archivedCount = archivedChats.size + archivedGroups.size
+    val searching = searchQuery.isNotBlank()
+    val visibleChats = if (searching) filteredChats
+        else filteredChats.filter { it.chatId !in archivedIds }
+    val visibleGroups = if (searching) filteredGroups
+        else filteredGroups.filter { it.groupId.ifBlank { it.id } !in archivedIds }
+    val pinnedList = visibleChats.filter { pinnedChatIds.contains(it.chatId) }
     val regularDirectList = when (selectedFilterIndex) {
-        3 -> filteredChats.filter { (it.unreadCount[currentUser.uid] ?: 0L) > 0L }
+        3 -> visibleChats.filter { (it.unreadCount[currentUser.uid] ?: 0L) > 0L }
         4 -> pinnedList
-        else -> filteredChats.filter { !pinnedChatIds.contains(it.chatId) }
+        else -> visibleChats.filter { !pinnedChatIds.contains(it.chatId) }
+    }
+    // Unread filter includes groups too.
+    val displayGroups = when (selectedFilterIndex) {
+        3 -> visibleGroups.filter { (it.unreadCount[currentUser.uid] ?: 0L) > 0L }
+        else -> visibleGroups
+    }
+    val totalUnread = chats.filter { it.chatId !in archivedIds }
+        .sumOf { it.unreadCount[currentUser.uid] ?: 0L } +
+        groups.filter { it.groupId.ifBlank { it.id } !in archivedIds }
+            .sumOf { it.unreadCount[currentUser.uid] ?: 0L }
+
+    LaunchedEffect(archivedCount) {
+        if (archivedCount == 0) showArchived = false
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .testTag("chats_screen")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -220,7 +302,7 @@ fun ChatsScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = "${chats.size + groups.size}",
+                                text = if (totalUnread > 99) "99+" else "$totalUnread",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -266,13 +348,14 @@ fun ChatsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FilterChip(
                     selected = selectedFilterIndex == 0,
                     onClick = { selectedFilterIndex = 0 },
-                    label = { Text("All (${chats.size + groups.size})") },
+                    label = { Text("All (${visibleChats.size + visibleGroups.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimary
@@ -282,7 +365,7 @@ fun ChatsScreen(
                 FilterChip(
                     selected = selectedFilterIndex == 3,
                     onClick = { selectedFilterIndex = 3 },
-                    label = { Text("Unread") },
+                    label = { Text("Unread ($totalUnread)") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimary
@@ -302,7 +385,7 @@ fun ChatsScreen(
                 FilterChip(
                     selected = selectedFilterIndex == 1,
                     onClick = { selectedFilterIndex = 1 },
-                    label = { Text("Direct (${chats.size})") },
+                    label = { Text("Direct (${visibleChats.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimary
@@ -312,7 +395,7 @@ fun ChatsScreen(
                 FilterChip(
                     selected = selectedFilterIndex == 2,
                     onClick = { selectedFilterIndex = 2 },
-                    label = { Text("Groups (${groups.size})") },
+                    label = { Text("Groups (${visibleGroups.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimary
@@ -321,13 +404,39 @@ fun ChatsScreen(
                 )
             }
 
+            if (loadError != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = loadError ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { retryTick++ }) { Text("Retry") }
+                }
+            }
+
             StatusRingRow(
                 statuses = statuses,
                 currentUser = currentUser,
                 onAddStatus = { showStatusComposer = true },
                 onOpenStatus = { status ->
                     viewingStatus = status
-                    scope.launch { chatRepository.markStatusSeen(status.statusId) }
+                    scope.launch {
+                        try {
+                            chatRepository.markStatusSeen(status.statusId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Seen marking is best-effort.
+                        }
+                    }
                 }
             )
 
@@ -388,19 +497,106 @@ fun ChatsScreen(
                 }
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("🗄️", modifier = Modifier.padding(end = 14.dp))
-                            Text(
-                                "Archived",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.SemiBold
+                    if (showArchived) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { showArchived = false }
+                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("←", modifier = Modifier.padding(end = 14.dp))
+                                Text(
+                                    "Archived ($archivedCount)",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 )
+                            }
+                        }
+                        items(archivedChats, key = { "archived_${it.chatId}" }) { chat ->
+                            ChatCard(
+                                chat = chat,
+                                currentUserId = currentUser.uid,
+                                isPinned = pinnedChatIds.contains(chat.chatId),
+                                isArchived = true,
+                                onChatClick = { partnerUid, name, avatar ->
+                                    onOpenChat(chat.chatId, partnerUid, name, avatar)
+                                },
+                                onLongClick = { selectedChatForPin = chat }
                             )
+                        }
+                        items(
+                            archivedGroups,
+                            key = { "archived_group_${it.groupId.ifBlank { it.id }}" }
+                        ) { group ->
+                            GroupCard(
+                                group = group,
+                                currentUserId = currentUser.uid,
+                                isArchived = true,
+                                onClick = {
+                                    onOpenGroupChat(
+                                        group.groupId.ifBlank { group.id },
+                                        group.groupName, group.groupImage
+                                    )
+                                },
+                                onLongClick = { selectedGroupForArchive = group }
+                            )
+                        }
+                        if (archivedCount == 0) {
+                            item {
+                                Text(
+                                    "Koi archived chat nahi hai",
+                                    modifier = Modifier.padding(20.dp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                    if (archivedCount > 0 && !searching) {
+                        item {
+                            val archivedUnread = archivedChats.sumOf {
+                                it.unreadCount[currentUser.uid] ?: 0L
+                            } + archivedGroups.sumOf {
+                                it.unreadCount[currentUser.uid] ?: 0L
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { showArchived = true }
+                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("🗄️", modifier = Modifier.padding(end = 14.dp))
+                                Text(
+                                    "Archived",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "$archivedCount",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (archivedUnread > 0) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = if (archivedUnread > 99) "99+"
+                                                    else "$archivedUnread",
+                                                color = Color.White,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     // Pinned Direct Chats
@@ -435,6 +631,7 @@ fun ChatsScreen(
                                 chat = chat,
                                 currentUserId = currentUser.uid,
                                 isPinned = true,
+                                isArchived = chat.chatId in archivedIds,
                                 onChatClick = { partnerUid, name, avatar ->
                                     onOpenChat(chat.chatId, partnerUid, name, avatar)
                                 },
@@ -448,7 +645,7 @@ fun ChatsScreen(
                     }
 
                     // Group Chats Section
-                    if (selectedFilterIndex != 1 && selectedFilterIndex != 3 && selectedFilterIndex != 4 && filteredGroups.isNotEmpty()) {
+                    if (selectedFilterIndex != 1 && selectedFilterIndex != 4 && displayGroups.isNotEmpty()) {
                         if (selectedFilterIndex == 0) {
                             item {
                                 Row(
@@ -459,7 +656,7 @@ fun ChatsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
-                                        text = "GROUPS (${filteredGroups.size})",
+                                        text = "GROUPS (${displayGroups.size})",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontWeight = FontWeight.Bold,
                                             letterSpacing = 1.sp
@@ -476,13 +673,21 @@ fun ChatsScreen(
                             }
                         }
 
-                        items(filteredGroups, key = { "group_${it.groupId}" }) { group ->
+                        items(
+                            displayGroups,
+                            key = { "group_${it.groupId.ifBlank { it.id }}" }
+                        ) { group ->
                             GroupCard(
                                 group = group,
                                 currentUserId = currentUser.uid,
+                                isArchived = group.groupId.ifBlank { group.id } in archivedIds,
                                 onClick = {
-                                    onOpenGroupChat(group.groupId, group.groupName, group.groupImage)
-                                }
+                                    onOpenGroupChat(
+                                        group.groupId.ifBlank { group.id },
+                                        group.groupName, group.groupImage
+                                    )
+                                },
+                                onLongClick = { selectedGroupForArchive = group }
                             )
                         }
 
@@ -495,7 +700,7 @@ fun ChatsScreen(
 
                     // Regular Direct Chats
                     if (selectedFilterIndex != 2 && regularDirectList.isNotEmpty()) {
-                        if (selectedFilterIndex == 0 && (pinnedList.isNotEmpty() || filteredGroups.isNotEmpty())) {
+                        if (selectedFilterIndex == 0 && (pinnedList.isNotEmpty() || displayGroups.isNotEmpty())) {
                             item {
                                 Text(
                                     text = "DIRECT MESSAGES (${regularDirectList.size})",
@@ -513,7 +718,8 @@ fun ChatsScreen(
                             ChatCard(
                                 chat = chat,
                                 currentUserId = currentUser.uid,
-                                isPinned = false,
+                                isPinned = pinnedChatIds.contains(chat.chatId),
+                                isArchived = chat.chatId in archivedIds,
                                 onChatClick = { partnerUid, name, avatar ->
                                     onOpenChat(chat.chatId, partnerUid, name, avatar)
                                 },
@@ -521,40 +727,154 @@ fun ChatsScreen(
                             )
                         }
                     }
+
+                    val nothingToShow = when (selectedFilterIndex) {
+                        1 -> regularDirectList.isEmpty() && pinnedList.isEmpty()
+                        2 -> displayGroups.isEmpty()
+                        3 -> regularDirectList.isEmpty() && displayGroups.isEmpty()
+                        4 -> pinnedList.isEmpty()
+                        else -> visibleChats.isEmpty() && visibleGroups.isEmpty()
+                    }
+                    if (nothingToShow) {
+                        item {
+                            Text(
+                                text = when {
+                                    searching -> "No results for \"$searchQuery\""
+                                    selectedFilterIndex == 3 -> "Koi unread chat nahi hai 🎉"
+                                    selectedFilterIndex == 4 ->
+                                        "Koi favourite (pinned) chat nahi hai. Chat ko long-press karke pin karo."
+                                    archivedCount > 0 ->
+                                        "Saari chats archived hain. Upar Archived me dekho."
+                                    else -> "Yaha kuch nahi hai"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(24.dp)
+                            )
+                        }
+                    }
+                    }
                 }
             }
         }
 
-        // Long press dialog to pin / unpin chat
+        // Long press dialog: pin/unpin + archive/unarchive
         selectedChatForPin?.let { chat ->
             val isCurrentlyPinned = pinnedChatIds.contains(chat.chatId)
+            val isCurrentlyArchived = archivedIds.contains(chat.chatId)
             AlertDialog(
                 onDismissRequest = { selectedChatForPin = null },
-                title = { Text(if (isCurrentlyPinned) "Unpin Chat" else "Pin Chat") },
+                title = { Text("Chat options") },
                 text = {
-                    Text(
-                        if (isCurrentlyPinned) "Remove this chat from pinned section?"
-                        else "Pin this conversation to top? (Maximum 3 pinned chats)"
-                    )
+                    Column {
+                        TextButton(onClick = {
+                            val toPin = chat.chatId
+                            selectedChatForPin = null
+                            scope.launch {
+                                val res = try {
+                                    userRepository.togglePinChat(toPin)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                                if (res.isFailure) {
+                                    snackbarHostState.showSnackbar(
+                                        res.exceptionOrNull()?.localizedMessage
+                                            ?: "Failed to update pinned chats"
+                                    )
+                                }
+                            }
+                        }) {
+                            Text(
+                                if (isCurrentlyPinned) "📌 Unpin karo"
+                                else "📌 Pin karo (max 3)"
+                            )
+                        }
+                        Text(
+                            if (isCurrentlyArchived)
+                                "Ye chat archived hai. Unarchive karne se main list me wapas aayegi."
+                            else "Archive karne se chat main list se hat jayegi, delete nahi hogi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = {
-                        val toPin = chat.chatId
+                        val chatId = chat.chatId
+                        val target = !isCurrentlyArchived
                         selectedChatForPin = null
                         scope.launch {
-                            val res = userRepository.togglePinChat(toPin)
-                            if (res.isFailure) {
-                                snackbarHostState.showSnackbar(
-                                    res.exceptionOrNull()?.localizedMessage ?: "Failed to update pinned chats"
-                                )
+                            val res = try {
+                                userRepository.setChatArchived(chatId, target)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
                             }
+                            snackbarHostState.showSnackbar(
+                                if (res.isSuccess) {
+                                    if (target) "Chat archived 🗄️" else "Chat unarchived ✅"
+                                } else {
+                                    res.exceptionOrNull()?.localizedMessage
+                                        ?: "Archive nahi hua"
+                                }
+                            )
                         }
                     }) {
-                        Text(if (isCurrentlyPinned) "Unpin" else "Pin")
+                        Text(if (isCurrentlyArchived) "Unarchive" else "Archive")
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { selectedChatForPin = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Long press dialog: archive/unarchive group
+        selectedGroupForArchive?.let { group ->
+            val groupId = group.groupId.ifBlank { group.id }
+            val isCurrentlyArchived = archivedIds.contains(groupId)
+            AlertDialog(
+                onDismissRequest = { selectedGroupForArchive = null },
+                title = { Text(group.groupName.ifBlank { "Group" }) },
+                text = {
+                    Text(
+                        if (isCurrentlyArchived)
+                            "Ye group archived hai. Unarchive karne se main list me wapas aayega."
+                        else "Archive karne se group main list se hat jayega, delete nahi hoga."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val target = !isCurrentlyArchived
+                        selectedGroupForArchive = null
+                        scope.launch {
+                            val res = try {
+                                userRepository.setChatArchived(groupId, target)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                            snackbarHostState.showSnackbar(
+                                if (res.isSuccess) {
+                                    if (target) "Group archived 🗄️" else "Group unarchived ✅"
+                                } else {
+                                    res.exceptionOrNull()?.localizedMessage
+                                        ?: "Archive nahi hua"
+                                }
+                            )
+                        }
+                    }) {
+                        Text(if (isCurrentlyArchived) "Unarchive" else "Archive")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { selectedGroupForArchive = null }) {
                         Text("Cancel")
                     }
                 }
@@ -569,8 +889,21 @@ fun ChatsScreen(
         if (showStatusComposer) {
             StatusComposerDialog(
                 onPostText = { text, bg ->
+                    showStatusComposer = false
                     scope.launch {
-                        chatRepository.postStatus(currentUser, text, bg)
+                        val posted = try {
+                            chatRepository.postStatus(currentUser, text, bg)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        android.widget.Toast.makeText(
+                            context,
+                            if (posted.isSuccess) "Status lag gaya ✅"
+                            else "Status nahi laga, dobara try karo",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
                     }
                 },
                 onPickPhoto = {
@@ -599,16 +932,29 @@ fun ChatCard(
     chat: Chat,
     currentUserId: String,
     isPinned: Boolean,
+    isArchived: Boolean = false,
     onChatClick: (partnerUid: String, partnerName: String, partnerAvatar: String) -> Unit,
     onLongClick: () -> Unit
 ) {
+    val cardContext = LocalContext.current
+    var cardFocused by remember { mutableStateOf(false) }
     val partnerUid = chat.participants.firstOrNull { it != currentUserId }.orEmpty()
     val partnerDetails = chat.participantDetails[partnerUid]
     val partnerName = partnerDetails?.get("name").orEmpty().ifBlank { "User" }
     val partnerHandle = partnerDetails?.get("userId").orEmpty()
     val partnerAvatar = partnerDetails?.get("profileImage").orEmpty()
 
-    val lastMsgText = chat.lastMessage.ifBlank { "Started a conversation" }
+    // Locked chats must not leak their preview in the list.
+    val isLockedChat = com.example.data.util.BatchCPrefs
+        .chatLocked(cardContext, chat.chatId)
+    val lastMsgText = if (isLockedChat) "🔒 Locked chat"
+        else chat.lastMessage.ifBlank { "Started a conversation" }
+    // Streak flame only while the streak is alive (today/yesterday).
+    val streakAlive = chat.streakCount > 0 && run {
+        val today = java.time.LocalDate.now().toString()
+        val yesterday = java.time.LocalDate.now().minusDays(1).toString()
+        chat.streakLastDate == today || chat.streakLastDate == yesterday
+    }
     val formattedTime = formatTimestamp(chat.lastMessageTime)
     val unread = (chat.unreadCount[currentUserId] ?: 0L)
 
@@ -624,6 +970,12 @@ fun ChatCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
+            .then(
+                if (cardFocused) Modifier.border(
+                    2.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp)
+                ) else Modifier
+            )
+            .onFocusChanged { cardFocused = it.isFocused }
             .combinedClickable(
                 onClick = { onChatClick(partnerUid, partnerName, partnerAvatar) },
                 onLongClick = onLongClick
@@ -652,7 +1004,8 @@ fun ChatCard(
                 ) {
                     Text(
                         text = partnerName +
-                            if (chat.streakCount > 0) "  🔥${chat.streakCount}" else "",
+                            (if (streakAlive) "  🔥${chat.streakCount}" else "") +
+                            (if (isArchived) "  🗄️ Archived" else ""),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -719,12 +1072,16 @@ fun ChatCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GroupCard(
     group: Group,
     currentUserId: String,
-    onClick: () -> Unit
+    isArchived: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
+    var cardFocused by remember { mutableStateOf(false) }
     val unread = group.unreadCount[currentUserId] ?: 0L
     val lastMsgText = if (group.lastMessageSenderName.isNotEmpty() && group.lastMessage.isNotEmpty()) {
         "${group.lastMessageSenderName}: ${group.lastMessage}"
@@ -738,8 +1095,14 @@ fun GroupCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
-            .clickable { onClick() }
-            .testTag("group_card_${group.groupId}")
+            .then(
+                if (cardFocused) Modifier.border(
+                    2.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp)
+                ) else Modifier
+            )
+            .onFocusChanged { cardFocused = it.isFocused }
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .testTag("group_card_${group.groupId.ifBlank { group.id }}")
     ) {
         Row(
             modifier = Modifier
@@ -766,7 +1129,8 @@ fun GroupCard(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = group.groupName,
+                            text = group.groupName +
+                                if (isArchived) "  🗄️ Archived" else "",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -841,11 +1205,17 @@ fun formatTimestamp(timestamp: Timestamp?): String {
     val date = timestamp.toDate()
     val now = Date()
     val diff = now.time - date.time
+    val msgDay = java.time.Instant.ofEpochMilli(date.time)
+        .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+    val today = java.time.LocalDate.now()
 
     return when {
-        diff < 60 * 1000 -> "Just now"
-        diff < 24 * 60 * 60 * 1000 -> SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
-        diff < 48 * 60 * 60 * 1000 -> "Yesterday"
-        else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+        diff in 0 until 60 * 1000 -> "Just now"
+        msgDay == today ->
+            SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
+        msgDay == today.minusDays(1) -> "Yesterday"
+        msgDay.year == today.year ->
+            SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+        else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(date)
     }
 }

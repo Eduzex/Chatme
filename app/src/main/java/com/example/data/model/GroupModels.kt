@@ -27,6 +27,8 @@ data class Group(
     val inviteCode: String = "",
     val joinApprovalRequired: Boolean = false,
     val pendingMembers: List<String> = emptyList(),
+    // E2EE key generation; bumped on member removal (key rotation)
+    val keyVersion: Long = 0L,
     @ServerTimestamp val lastMessageTime: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -70,5 +72,6 @@ data class GroupMessage(
     // Batch C poll (messageType == "poll")
     val pollQuestion: String = "",
     val pollOptions: List<String> = emptyList(),
-    val pollVotes: Map<String, Long> = emptyMap()
+    val pollVotes: Map<String, Long> = emptyMap(),
+    val seenBy: List<String> = emptyList()
 )

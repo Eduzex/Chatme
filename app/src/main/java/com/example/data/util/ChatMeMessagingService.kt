@@ -39,7 +39,7 @@ class ChatMeMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Log.d(TAG, "Refreshed token: $token")
+        Log.d(TAG, "FCM token refreshed")
         
         // Save token to Firestore if user is logged in
         val user = Firebase.auth.currentUser
@@ -53,6 +53,9 @@ class ChatMeMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
+        val notifEnabled = getSharedPreferences("chatme_batchc_prefs", MODE_PRIVATE)
+            .getBoolean("notifications_enabled", true)
+        if (!notifEnabled) return
         Log.d(TAG, "From: ${remoteMessage.from}")
 
         // Check if message contains a data payload.
@@ -71,6 +74,8 @@ class ChatMeMessagingService : FirebaseMessagingService() {
     }
 
     private fun handleDataMessage(data: Map<String, String>) {
+        // Signed out (or a different account now): never show stale pushes.
+        if (Firebase.auth.currentUser == null) return
         val type = data["type"] ?: "message"
         val title = data["title"] ?: getString(R.string.app_name)
         val body = data["body"] ?: ""
@@ -100,9 +105,13 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             data.forEach { (key, value) -> putExtra(key, value) }
         }
 
+        // Unique request code per conversation so intents don't overwrite
+        // each other; FLAG_UPDATE_CURRENT keeps the latest extras.
+        val requestCode = (data["chatId"] ?: data["groupId"] ?: data["type"] ?: title)
+            .hashCode()
         val pendingIntent = PendingIntent.getActivity(
-            this, 0, intent,
-            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            this, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val defaultSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
@@ -115,15 +124,6 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             .setSound(defaultSoundUri)
             .setContentIntent(pendingIntent)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-
-        // Try to load sender image as large icon
-        val imageUrl = data["senderImage"]
-        if (!imageUrl.isNullOrBlank()) {
-            val bitmap = getBitmapFromUrl(imageUrl)
-            if (bitmap != null) {
-                notificationBuilder.setLargeIcon(bitmap)
-            }
-        }
 
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -142,8 +142,26 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             notificationManager.createNotificationChannel(channel)
         }
 
-        val notificationId = System.currentTimeMillis().toInt()
-        notificationManager.notify(notificationId, notificationBuilder.build())
+        val notificationId = (data["chatId"] ?: data["groupId"] ?: title).hashCode()
+        // Large-icon bitmap loads on IO, never on the FCM/main thread.
+        val imageUrl = data["senderImage"]
+        if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("https://")) {
+            scope.launch {
+                val bitmap = getBitmapFromUrl(imageUrl)
+                if (bitmap != null) notificationBuilder.setLargeIcon(bitmap)
+                try {
+                    notificationManager.notify(notificationId, notificationBuilder.build())
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Notification permission not granted")
+                }
+            }
+        } else {
+            try {
+                notificationManager.notify(notificationId, notificationBuilder.build())
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Notification permission not granted")
+            }
+        }
     }
 
     private fun getBitmapFromUrl(imageUrl: String): Bitmap? {
@@ -151,11 +169,14 @@ class ChatMeMessagingService : FirebaseMessagingService() {
             val url = URL(imageUrl)
             val connection = url.openConnection() as HttpURLConnection
             connection.doInput = true
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 5_000
             connection.connect()
-            val input = connection.inputStream
-            BitmapFactory.decodeStream(input)
+            connection.inputStream.use { input ->
+                BitmapFactory.decodeStream(input)
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Error getting bitmap from URL: $imageUrl", e)
+            Log.e(TAG, "Error getting notification bitmap", e)
             null
         }
     }

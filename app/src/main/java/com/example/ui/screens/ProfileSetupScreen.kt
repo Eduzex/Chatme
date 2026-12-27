@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +29,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +40,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -53,63 +54,92 @@ import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun ProfileSetupScreen(
     userRepository: UserRepository,
-    onProfileSetupComplete: () -> Unit
+    onProfileSetupComplete: () -> Unit,
+    onLogout: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     val currentUser = Firebase.auth.currentUser
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    var fullName by remember { mutableStateOf(currentUser?.displayName ?: "") }
+    var fullName by remember { mutableStateOf((currentUser?.displayName ?: "").take(50)) }
     var rawUserId by remember { mutableStateOf("") }
     var bio by remember { mutableStateOf("") }
-    var selectedAvatar by remember { mutableStateOf(PRESET_AVATARS.first()) }
+    var selectedAvatar by remember {
+        mutableStateOf(currentUser?.photoUrl?.toString()?.ifBlank { null } ?: PRESET_AVATARS.first())
+    }
 
     var isCheckingAvailability by remember { mutableStateOf(false) }
     var isHandleAvailable by remember { mutableStateOf<Boolean?>(null) }
     var handleValidationError by remember { mutableStateOf<String?>(null) }
+    // Check failed (offline/timeout) is NOT "already taken".
+    var handleCheckFailed by remember { mutableStateOf(false) }
+    var checkRetryTick by remember { mutableStateOf(0) }
     var isSaving by remember { mutableStateOf(false) }
 
-    // Debounced availability check
-    LaunchedEffect(rawUserId) {
+    // Debounced availability check. Every branch resets the spinner, stale
+    // results are cleared on text change, and a failed/offline check is
+    // reported as a check failure (with retry), never as "taken".
+    LaunchedEffect(rawUserId, checkRetryTick) {
         val cleanHandle = rawUserId.trim().removePrefix("@").lowercase()
+        isHandleAvailable = null
+        handleCheckFailed = false
         if (cleanHandle.isEmpty()) {
-            isHandleAvailable = null
+            isCheckingAvailability = false
             handleValidationError = null
             return@LaunchedEffect
         }
         if (cleanHandle.length < 3) {
+            isCheckingAvailability = false
             isHandleAvailable = false
             handleValidationError = "Must be at least 3 characters"
             return@LaunchedEffect
         }
-        if (!cleanHandle.matches(Regex("^[a-z0-9_]+$"))) {
+        if (!cleanHandle.matches(Regex("^[a-z0-9_]{3,30}$"))) {
+            isCheckingAvailability = false
             isHandleAvailable = false
-            handleValidationError = "Letters, numbers, and underscores only"
+            handleValidationError = "Letters, numbers, and underscores only (max 30)"
+            return@LaunchedEffect
+        }
+        if (!isOnlineNow(context)) {
+            isCheckingAvailability = false
+            handleCheckFailed = true
+            handleValidationError = "Net nahi hai, @user_id check nahi ho paya"
             return@LaunchedEffect
         }
 
         handleValidationError = null
         isCheckingAvailability = true
         delay(400) // debounce
-        val available = userRepository.isHandleAvailable(cleanHandle)
+        val available = withTimeoutOrNull(10_000) {
+            runCatching { userRepository.isHandleAvailable(cleanHandle) }.getOrNull()
+        }
         isCheckingAvailability = false
-        isHandleAvailable = available
-        if (!available) {
-            handleValidationError = "@$cleanHandle is already taken"
+        when (available) {
+            null -> {
+                handleCheckFailed = true
+                handleValidationError = "Check nahi ho paya, net check karke dobara try karo"
+            }
+            true -> isHandleAvailable = true
+            false -> {
+                isHandleAvailable = false
+                handleValidationError = "@$cleanHandle is already taken"
+            }
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .testTag("profile_setup_screen")
     ) {
         Column(
@@ -155,7 +185,7 @@ fun ProfileSetupScreen(
             // Full Name input
             OutlinedTextField(
                 value = fullName,
-                onValueChange = { fullName = it },
+                onValueChange = { if (it.length <= 50) fullName = it },
                 label = { Text("Full Name") },
                 placeholder = { Text("e.g. Dhiraj Kumar") },
                 singleLine = true,
@@ -174,7 +204,7 @@ fun ProfileSetupScreen(
             // Unique User ID input
             OutlinedTextField(
                 value = rawUserId,
-                onValueChange = { rawUserId = it.trim().removePrefix("@") },
+                onValueChange = { rawUserId = it.trim().removePrefix("@").lowercase() },
                 label = { Text("Unique User ID") },
                 placeholder = { Text("e.g. dhiraj247") },
                 prefix = { Text("@", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
@@ -200,9 +230,10 @@ fun ProfileSetupScreen(
                     }
                 },
                 supportingText = {
-                    if (handleValidationError != null) {
+                    val validationError = handleValidationError
+                    if (validationError != null) {
                         Text(
-                            text = handleValidationError!!,
+                            text = validationError,
                             color = MaterialTheme.colorScheme.error
                         )
                     } else if (isHandleAvailable == true) {
@@ -248,6 +279,13 @@ fun ProfileSetupScreen(
 
             Spacer(modifier = Modifier.height(32.dp))
 
+            if (handleCheckFailed) {
+                TextButton(onClick = { checkRetryTick++ }) {
+                    Text("User ID dobara check karo")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
             val canSubmit = fullName.isNotBlank() &&
                     isHandleAvailable == true &&
                     !isCheckingAvailability &&
@@ -258,17 +296,29 @@ fun ProfileSetupScreen(
                     isSaving = true
                     keyboardController?.hide()
                     scope.launch {
-                        val result = userRepository.saveProfile(
-                            fullName = fullName,
-                            userId = rawUserId,
-                            bio = bio,
-                            profileImage = selectedAvatar
-                        )
+                        // Offline Firestore writes wait for server ack forever;
+                        // time out the UI wait (write still syncs later).
+                        val result = try {
+                            withTimeoutOrNull(15_000) {
+                                userRepository.saveProfile(
+                                    fullName = fullName.trim(),
+                                    userId = rawUserId,
+                                    bio = bio,
+                                    profileImage = selectedAvatar
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
                         isSaving = false
-                        if (result.isSuccess) {
-                            onProfileSetupComplete()
-                        } else {
-                            snackbarHostState.showSnackbar(
+                        when {
+                            result == null -> snackbarHostState.showSnackbar(
+                                "Net slow hai. Save queue me hai, net aate hi ho jayega. Dobara try karo."
+                            )
+                            result.isSuccess -> onProfileSetupComplete()
+                            else -> snackbarHostState.showSnackbar(
                                 result.exceptionOrNull()?.localizedMessage ?: "Failed to save profile"
                             )
                         }
@@ -297,6 +347,13 @@ fun ProfileSetupScreen(
                         style = MaterialTheme.typography.labelLarge.copy(fontSize = 16.sp)
                     )
                 }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Escape hatch: wrong Google account / stuck setup must not trap.
+            TextButton(onClick = onLogout, enabled = !isSaving) {
+                Text("Doosra account use karo (Logout)")
             }
         }
 

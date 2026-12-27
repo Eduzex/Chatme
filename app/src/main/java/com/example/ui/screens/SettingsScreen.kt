@@ -2,10 +2,7 @@ package com.example.ui.screens
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,20 +13,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -41,9 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -54,6 +42,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,6 +58,7 @@ import androidx.credentials.CredentialManager
 import com.example.data.model.User
 import com.example.data.repository.UserRepository
 import com.example.ui.theme.AppThemeMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -88,10 +79,32 @@ fun SettingsScreen(
     val credentialManager = remember { CredentialManager.create(context) }
 
     var showLogoutDialog by remember { mutableStateOf(false) }
-    var showThemeDialog by remember { mutableStateOf(false) }
+    // Bumped when the privacy toggles below change so the Batch C section
+    // (which shows the same hide-seen/hide-last-seen prefs) re-reads them
+    // instead of showing a stale duplicate value.
+    var privacyTick by remember { mutableIntStateOf(0) }
 
-    var isOnlineStatusVisible by remember { mutableStateOf(true) }
-    var isReadReceiptsEnabled by remember { mutableStateOf(true) }
+    // Real Batch C prefs, not dead local state:
+    //  Share Online Presence  = !hideLastSeen
+    //  Read Receipts          = !hideSeen
+    var isOnlineStatusVisible by remember {
+        mutableStateOf(
+            !(currentUser.hideLastSeen ||
+                com.example.data.util.BatchCPrefs.hideLastSeen(context))
+        )
+    }
+    var isReadReceiptsEnabled by remember {
+        mutableStateOf(
+            !(currentUser.hideSeen ||
+                com.example.data.util.BatchCPrefs.hideSeen(context))
+        )
+    }
+    // Notifications pref: chatme_batchc_prefs / "notifications_enabled".
+    // ChatNotificationManager + FCM service must check this key before
+    // posting; here we also stop/start the listener immediately.
+    val notifPrefs = remember {
+        context.getSharedPreferences("chatme_batchc_prefs", Context.MODE_PRIVATE)
+    }
     var isNotificationsEnabled by remember {
         val hasPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             androidx.core.content.ContextCompat.checkSelfPermission(
@@ -101,13 +114,58 @@ fun SettingsScreen(
         } else {
             true
         }
-        mutableStateOf(hasPermission)
+        mutableStateOf(hasPermission && notifPrefs.getBoolean("notifications_enabled", true))
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        isNotificationsEnabled = enabled
+        notifPrefs.edit().putBoolean("notifications_enabled", enabled).apply()
+        if (enabled) {
+            if (currentUser.uid.isNotBlank()) {
+                com.example.data.util.ChatNotificationManager
+                    .startListening(context, currentUser.uid)
+            }
+        } else {
+            com.example.data.util.ChatNotificationManager.stopListening()
+        }
     }
 
     val notificationLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { granted ->
-        isNotificationsEnabled = granted
+        setNotificationsEnabled(granted)
+        if (!granted) {
+            android.widget.Toast.makeText(
+                context,
+                "Notification permission nahi mili, phone settings se on karo",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun applyPrivacy(hideLastSeen: Boolean, hideSeen: Boolean) {
+        com.example.data.util.BatchCPrefs.setHideLastSeen(context, hideLastSeen)
+        com.example.data.util.BatchCPrefs.setHideSeen(context, hideSeen)
+        privacyTick++
+        scope.launch {
+            val res = try {
+                userRepository.updatePrivacy(hideLastSeen, hideSeen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (res.isFailure) {
+                android.widget.Toast.makeText(
+                    context,
+                    "Privacy save nahi hua, net check karo",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+            // Presence follows the toggle right away (and MainActivity
+            // re-publishing on resume respects hideLastSeen in the repo).
+            userRepository.updatePresence(!hideLastSeen)
+        }
     }
 
     Scaffold(
@@ -124,7 +182,7 @@ fun SettingsScreen(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = Color.Transparent,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -135,69 +193,11 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp)
         ) {
-            // Theme Section
-            Text(
-                text = "APPEARANCE",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                ),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(bottom = 8.dp)
-            )
-
-            Card(
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showThemeDialog = true }
-                    .testTag("theme_settings_card")
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Palette,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column {
-                            Text(
-                                text = "App Theme",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = when (currentThemeMode) {
-                                    AppThemeMode.SYSTEM -> "System Default (Auto)"
-                                    AppThemeMode.LIGHT -> "Light Mode"
-                                    AppThemeMode.DARK -> "Dark Mode"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Text(
-                        text = "Change",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
+            // No theme picker: ChatMe is Cream Honey light only, so a
+            // System/Light/Dark choice that changes nothing would lie.
 
             // Privacy Section
             Text(
@@ -247,9 +247,10 @@ fun SettingsScreen(
                             checked = isOnlineStatusVisible,
                             onCheckedChange = {
                                 isOnlineStatusVisible = it
-                                scope.launch {
-                                    userRepository.updatePresence(it)
-                                }
+                                applyPrivacy(
+                                    hideLastSeen = !it,
+                                    hideSeen = !isReadReceiptsEnabled
+                                )
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
@@ -292,7 +293,13 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = isReadReceiptsEnabled,
-                            onCheckedChange = { isReadReceiptsEnabled = it },
+                            onCheckedChange = {
+                                isReadReceiptsEnabled = it
+                                applyPrivacy(
+                                    hideLastSeen = !isOnlineStatusVisible,
+                                    hideSeen = !it
+                                )
+                            },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                                 checkedTrackColor = MaterialTheme.colorScheme.primary
@@ -361,13 +368,13 @@ fun SettingsScreen(
                                     if (!hasPermission) {
                                         notificationLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                                     } else {
-                                        isNotificationsEnabled = true
+                                        setNotificationsEnabled(true)
                                     }
                                 } else {
-                                    isNotificationsEnabled = true
+                                    setNotificationsEnabled(true)
                                 }
                             } else {
-                                isNotificationsEnabled = false
+                                setNotificationsEnabled(false)
                             }
                         },
                         colors = SwitchDefaults.colors(
@@ -378,11 +385,13 @@ fun SettingsScreen(
                 }
             }
 
-            com.example.ui.components.BatchCSettingsSection(
-                currentUser = currentUser,
-                userRepository = userRepository,
-                onAppearanceChanged = onAppearanceChanged
-            )
+            key(privacyTick) {
+                com.example.ui.components.BatchCSettingsSection(
+                    currentUser = currentUser,
+                    userRepository = userRepository,
+                    onAppearanceChanged = onAppearanceChanged
+                )
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -458,55 +467,6 @@ fun SettingsScreen(
             }
         }
 
-        // Theme Dialog
-        if (showThemeDialog) {
-            AlertDialog(
-                onDismissRequest = { showThemeDialog = false },
-                title = { Text("Choose Theme", fontWeight = FontWeight.Bold) },
-                text = {
-                    Column {
-                        AppThemeMode.entries.forEach { mode ->
-                            val isSelected = currentThemeMode == mode
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onThemeModeChanged(mode)
-                                        showThemeDialog = false
-                                    }
-                                    .padding(vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = when (mode) {
-                                        AppThemeMode.SYSTEM -> "System Default (Auto)"
-                                        AppThemeMode.LIGHT -> "Light Mode"
-                                        AppThemeMode.DARK -> "Dark Mode"
-                                    },
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Selected",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showThemeDialog = false }) {
-                        Text("Close")
-                    }
-                }
-            )
-        }
-
         // Logout Confirmation Dialog
         if (showLogoutDialog) {
             AlertDialog(
@@ -518,8 +478,17 @@ fun SettingsScreen(
                         onClick = {
                             showLogoutDialog = false
                             scope.launch {
-                                userRepository.updatePresence(false)
-                                // com.google.firebase.messaging.FirebaseMessaging.getInstance().deleteToken() // Optional: clear token on logout
+                                try {
+                                    userRepository.updatePresence(false)
+                                    userRepository.clearFcmToken()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    // Logout must proceed even if cleanup fails.
+                                }
+                                com.example.data.util.ChatNotificationManager.stopListening()
+                                // Next account must not inherit PIN/locks/privacy.
+                                com.example.data.util.BatchCPrefs.clearOnLogout(context)
                                 performSignOut(
                                     context = context,
                                     credentialManager = credentialManager,

@@ -65,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,13 +85,34 @@ import com.example.data.repository.GroupRepository
 import com.example.data.repository.UserRepository
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GroupInfoScreen(
+    groupId: String,
+    currentUser: User,
+    groupRepository: GroupRepository,
+    friendRepository: FriendRepository,
+    userRepository: UserRepository,
+    onLeaveOrDeleted: () -> Unit,
+    onBack: () -> Unit
+) {
+    // Keyed by groupId so two-pane switching resets per-group state.
+    key(groupId) {
+        GroupInfoContent(
+            groupId, currentUser, groupRepository, friendRepository,
+            userRepository, onLeaveOrDeleted, onBack
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupInfoContent(
     groupId: String,
     currentUser: User,
     groupRepository: GroupRepository,
@@ -120,24 +142,45 @@ fun GroupInfoScreen(
     var memberToRemove by remember { mutableStateOf<User?>(null) }
 
     var isProcessing by remember { mutableStateOf(false) }
+    var groupLoaded by remember { mutableStateOf(false) }
+    var lastMemberIds by remember { mutableStateOf<List<String>?>(null) }
 
-    // Observe group details
+    // Observe group details. Edit fields are seeded only when the edit
+    // dialog opens (snapshots arrive on every message and must not reset
+    // typing); members refetch only when the member list actually changes.
     LaunchedEffect(groupId) {
-        groupRepository.observeGroup(groupId).collectLatest { g ->
-            group = g
-            if (g != null) {
-                editName = g.groupName
-                editDesc = g.description
-                membersList = userRepository.getUsersByIds(g.members)
+        groupRepository.observeGroup(groupId)
+            .catch { groupLoaded = true }
+            .collectLatest { g ->
+                group = g
+                groupLoaded = true
+                if (g != null) {
+                    val memberIds = g.members.distinct()
+                    if (memberIds != lastMemberIds) {
+                        lastMemberIds = memberIds
+                        val fetched = runCatching {
+                            userRepository.getUsersByIds(memberIds)
+                        }.getOrDefault(emptyList())
+                        val byUid = fetched.associateBy { it.uid }
+                        // Missing user docs get a placeholder row instead of
+                        // silently vanishing from the member list.
+                        membersList = memberIds.map { uid ->
+                            byUid[uid] ?: User(
+                                uid = uid, fullName = "Unknown user", userId = ""
+                            )
+                        }
+                    }
+                }
             }
-        }
     }
 
     // Observe friends for "Add Members" dialog
     LaunchedEffect(currentUser.uid) {
-        friendRepository.observeFriends(currentUser.uid).collectLatest {
-            userFriends = it
-        }
+        friendRepository.observeFriends(currentUser.uid)
+            .catch { }
+            .collectLatest {
+                userFriends = it
+            }
     }
 
     val context = LocalContext.current
@@ -149,28 +192,38 @@ fun GroupInfoScreen(
         if (uri != null) {
             isUploadingGroupImage = true
             scope.launch {
-                val cloudRes = com.example.data.util.AttachmentUploadManager.uploadFile(context, uri, "image")
-                isUploadingGroupImage = false
-                cloudRes.fold(
-                    onSuccess = { res ->
-                        scope.launch {
-                            val updateRes = groupRepository.updateGroupImage(groupId, res.fileUrl)
-                            if (updateRes.isSuccess) {
+                try {
+                    val cloudRes = com.example.data.util.AttachmentUploadManager
+                        .uploadFile(context, uri, "image")
+                    cloudRes.fold(
+                        onSuccess = { res ->
+                            val updateRes = runCatching {
+                                groupRepository.updateGroupImage(groupId, res.fileUrl)
+                            }.getOrNull()
+                            if (updateRes?.isSuccess == true) {
                                 Toast.makeText(context, "Group photo updated!", Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, "Failed to update group photo", Toast.LENGTH_SHORT).show()
                             }
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, "Image upload failed: ${err.message}", Toast.LENGTH_SHORT).show()
                         }
-                    },
-                    onFailure = { err ->
-                        Toast.makeText(context, "Image upload failed: ${err.message}", Toast.LENGTH_SHORT).show()
-                    }
-                )
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Image upload failed", Toast.LENGTH_SHORT).show()
+                } finally {
+                    isUploadingGroupImage = false
+                }
             }
         }
     }
 
-    val isAdmin = group?.adminIds?.contains(currentUser.uid) == true
+    val isAdmin = group?.adminIds?.contains(currentUser.uid) == true ||
+        group?.createdBy == currentUser.uid
+    val canEditInfo = isAdmin || group?.onlyAdminsEditInfo != true
 
     Scaffold(
         containerColor = Color.Transparent,
@@ -186,7 +239,7 @@ fun GroupInfoScreen(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -197,14 +250,28 @@ fun GroupInfoScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
+                
         ) {
-            if (group == null) {
+            val loadedGroup = group
+            if (loadedGroup == null) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    if (!groupLoaded) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    } else {
+                        // Deleted group / no access: not an infinite spinner.
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                "Group nahi mila ya access nahi hai",
+                                style = MaterialTheme.typography.titleMedium
+                                    .copy(fontWeight = FontWeight.Bold)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(onClick = onBack) { Text("Back") }
+                        }
+                    }
                 }
             } else {
-                val currentGroup = group!!
+                val currentGroup = loadedGroup
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -229,7 +296,7 @@ fun GroupInfoScreen(
                                         name = currentGroup.groupName,
                                         size = 88.dp
                                     )
-                                    if (isAdmin) {
+                                    if (canEditInfo) {
                                         Surface(
                                             shape = CircleShape,
                                             color = MaterialTheme.colorScheme.primary,
@@ -274,19 +341,15 @@ fun GroupInfoScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (isAdmin) {
+                                    if (canEditInfo) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         IconButton(
                                             onClick = {
-                                                if (currentGroup.onlyAdminsEditInfo && !isAdmin) {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Sirf admin group info badal sakta hai",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                } else {
-                                                    showEditDialog = true
-                                                }
+                                                // Seed once on open; snapshots
+                                                // must not reset typing.
+                                                editName = currentGroup.groupName
+                                                editDesc = currentGroup.description
+                                                showEditDialog = true
                                             },
                                             modifier = Modifier.size(28.dp)
                                         ) {
@@ -392,13 +455,30 @@ fun GroupInfoScreen(
                             }
                         }
 
+                        if (isAdmin) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = { showLeaveDialog = true },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Logout,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Leave Group")
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(20.dp))
                     }
 
                     // Members Header
                     item {
                         Text(
-                            text = "MEMBERS (${currentGroup.memberCount})",
+                            text = "MEMBERS (${currentGroup.members.distinct().size})",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 1.sp
@@ -409,7 +489,7 @@ fun GroupInfoScreen(
                     }
 
                     // Members list
-                    items(membersList, key = { it.uid }) { member ->
+                    items(membersList.distinctBy { it.uid }, key = { it.uid }) { member ->
                         val isMemberAdmin = currentGroup.adminIds.contains(member.uid)
                         val isSelf = member.uid == currentUser.uid
 
@@ -430,7 +510,7 @@ fun GroupInfoScreen(
                                     imageUrl = member.profileImage,
                                     name = member.fullName,
                                     size = 44.dp,
-                                    isOnline = member.isOnline
+                                    isOnline = member.isOnline && !member.hideLastSeen
                                 )
 
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -467,7 +547,9 @@ fun GroupInfoScreen(
                                     }
                                 }
 
-                                if (isAdmin && !isSelf && !isMemberAdmin) {
+                                if (isAdmin && !isSelf && !isMemberAdmin &&
+                                    member.fullName != "Unknown user"
+                                ) {
                                     IconButton(
                                         onClick = { memberToRemove = member },
                                         modifier = Modifier.size(32.dp)
@@ -495,7 +577,7 @@ fun GroupInfoScreen(
                         Column {
                             OutlinedTextField(
                                 value = editName,
-                                onValueChange = { editName = it },
+                                onValueChange = { if (it.length <= 50) editName = it },
                                 label = { Text("Group Name") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -503,7 +585,7 @@ fun GroupInfoScreen(
                             Spacer(modifier = Modifier.height(12.dp))
                             OutlinedTextField(
                                 value = editDesc,
-                                onValueChange = { editDesc = it },
+                                onValueChange = { if (it.length <= 160) editDesc = it },
                                 label = { Text("Description") },
                                 maxLines = 3,
                                 modifier = Modifier.fillMaxWidth()
@@ -513,23 +595,31 @@ fun GroupInfoScreen(
                     confirmButton = {
                         Button(
                             onClick = {
-                                if (editName.isNotBlank()) {
-                                    showEditDialog = false
+                                if (editName.isNotBlank() && !isProcessing) {
+                                    isProcessing = true
                                     scope.launch {
-                                        val res = groupRepository.updateGroupInfo(
-                                            groupId = groupId,
-                                            groupName = editName,
-                                            description = editDesc,
-                                            groupImage = group?.groupImage.orEmpty()
-                                        )
-                                        if (res.isSuccess) {
-                                            snackbarHostState.showSnackbar("Group updated successfully")
-                                        } else {
-                                            snackbarHostState.showSnackbar("Failed to update group")
+                                        try {
+                                            val res = runCatching {
+                                                groupRepository.updateGroupInfo(
+                                                    groupId = groupId,
+                                                    groupName = editName.trim(),
+                                                    description = editDesc.trim(),
+                                                    groupImage = group?.groupImage.orEmpty()
+                                                )
+                                            }.getOrNull()
+                                            if (res?.isSuccess == true) {
+                                                showEditDialog = false
+                                                snackbarHostState.showSnackbar("Group updated successfully")
+                                            } else {
+                                                snackbarHostState.showSnackbar("Failed to update group")
+                                            }
+                                        } finally {
+                                            isProcessing = false
                                         }
                                     }
                                 }
-                            }
+                            },
+                            enabled = editName.isNotBlank() && !isProcessing
                         ) {
                             Text("Save")
                         }
@@ -608,20 +698,28 @@ fun GroupInfoScreen(
                         if (nonMemberFriends.isNotEmpty()) {
                             Button(
                                 onClick = {
-                                    if (selectedFriendsToAdd.isNotEmpty()) {
-                                        val uids = selectedFriendsToAdd.map { it.friendUid }
-                                        showAddMembersDialog = false
+                                    if (selectedFriendsToAdd.isNotEmpty() && !isProcessing) {
+                                        val uids = selectedFriendsToAdd
+                                            .map { it.friendUid }.distinct()
+                                        isProcessing = true
                                         scope.launch {
-                                            val res = groupRepository.addMembersToGroup(groupId, uids)
-                                            if (res.isSuccess) {
-                                                snackbarHostState.showSnackbar("Added ${uids.size} member(s)")
-                                            } else {
-                                                snackbarHostState.showSnackbar("Failed to add members")
+                                            try {
+                                                val res = runCatching {
+                                                    groupRepository.addMembersToGroup(groupId, uids)
+                                                }.getOrNull()
+                                                if (res?.isSuccess == true) {
+                                                    showAddMembersDialog = false
+                                                    snackbarHostState.showSnackbar("Added ${uids.size} member(s)")
+                                                } else {
+                                                    snackbarHostState.showSnackbar("Failed to add members")
+                                                }
+                                            } finally {
+                                                isProcessing = false
                                             }
                                         }
                                     }
                                 },
-                                enabled = selectedFriendsToAdd.isNotEmpty()
+                                enabled = selectedFriendsToAdd.isNotEmpty() && !isProcessing
                             ) {
                                 Text("Add (${selectedFriendsToAdd.size})")
                             }
@@ -644,15 +742,27 @@ fun GroupInfoScreen(
                     confirmButton = {
                         Button(
                             onClick = {
-                                val toRemoveUid = targetMember.uid
-                                memberToRemove = null
-                                scope.launch {
-                                    val res = groupRepository.removeMemberFromGroup(groupId, toRemoveUid)
-                                    if (res.isSuccess) {
-                                        snackbarHostState.showSnackbar("Removed ${targetMember.fullName}")
+                                if (!isProcessing) {
+                                    val toRemoveUid = targetMember.uid
+                                    isProcessing = true
+                                    scope.launch {
+                                        try {
+                                            val res = runCatching {
+                                                groupRepository.removeMemberFromGroup(groupId, toRemoveUid)
+                                            }.getOrNull()
+                                            if (res?.isSuccess == true) {
+                                                memberToRemove = null
+                                                snackbarHostState.showSnackbar("Removed ${targetMember.fullName}")
+                                            } else {
+                                                snackbarHostState.showSnackbar("Remove nahi hua")
+                                            }
+                                        } finally {
+                                            isProcessing = false
+                                        }
                                     }
                                 }
                             },
+                            enabled = !isProcessing,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                         ) {
                             Text("Remove")
@@ -675,16 +785,26 @@ fun GroupInfoScreen(
                     confirmButton = {
                         Button(
                             onClick = {
-                                showLeaveDialog = false
-                                scope.launch {
-                                    val res = groupRepository.leaveGroup(groupId)
-                                    if (res.isSuccess) {
-                                        onLeaveOrDeleted()
-                                    } else {
-                                        snackbarHostState.showSnackbar("Failed to leave group")
+                                if (!isProcessing) {
+                                    isProcessing = true
+                                    scope.launch {
+                                        try {
+                                            val res = runCatching {
+                                                groupRepository.leaveGroup(groupId)
+                                            }.getOrNull()
+                                            if (res?.isSuccess == true) {
+                                                showLeaveDialog = false
+                                                onLeaveOrDeleted()
+                                            } else {
+                                                snackbarHostState.showSnackbar("Failed to leave group")
+                                            }
+                                        } finally {
+                                            isProcessing = false
+                                        }
                                     }
                                 }
                             },
+                            enabled = !isProcessing,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                         ) {
                             Text("Leave")
@@ -707,16 +827,26 @@ fun GroupInfoScreen(
                     confirmButton = {
                         Button(
                             onClick = {
-                                showDeleteDialog = false
-                                scope.launch {
-                                    val res = groupRepository.deleteGroup(groupId)
-                                    if (res.isSuccess) {
-                                        onLeaveOrDeleted()
-                                    } else {
-                                        snackbarHostState.showSnackbar("Failed to delete group")
+                                if (!isProcessing) {
+                                    isProcessing = true
+                                    scope.launch {
+                                        try {
+                                            val res = runCatching {
+                                                groupRepository.deleteGroup(groupId)
+                                            }.getOrNull()
+                                            if (res?.isSuccess == true) {
+                                                showDeleteDialog = false
+                                                onLeaveOrDeleted()
+                                            } else {
+                                                snackbarHostState.showSnackbar("Failed to delete group")
+                                            }
+                                        } finally {
+                                            isProcessing = false
+                                        }
                                     }
                                 }
                             },
+                            enabled = !isProcessing,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                         ) {
                             Text("Delete")

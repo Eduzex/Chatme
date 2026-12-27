@@ -1,10 +1,12 @@
 package com.example.ui.components
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
@@ -30,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +43,97 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+
+/**
+ * Opens media in an external app WITHOUT ever handing out the raw storage
+ * Worker URL: storage files are resolved to a short-lived signed URL first,
+ * and if signing fails we stop with a Toast instead of falling back to the
+ * authenticated URL (which would 401 externally and expose the endpoint).
+ * Non-storage URLs must be https. Every startActivity is guarded.
+ */
+private fun openExternalMedia(
+    context: Context,
+    scope: CoroutineScope,
+    url: String,
+    mimeType: String,
+    label: String
+) {
+    if (url.isBlank()) {
+        Toast.makeText(context, "$label available nahi hai", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val appContext = context.applicationContext
+    scope.launch {
+        try {
+            val playUrl: String = if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
+                val fileId = com.example.data.util.ChatMeCloudClient.fileIdFromUrl(url)
+                val signed = fileId?.let {
+                    com.example.data.util.ChatMeCloudClient.signedUrl(it)
+                }
+                if (signed.isNullOrBlank()) {
+                    Toast.makeText(
+                        appContext,
+                        "$label khul nahi paya — net check karke dobara try karo",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                signed
+            } else {
+                val scheme = Uri.parse(url).scheme?.lowercase(Locale.US)
+                if (scheme != "https") {
+                    Toast.makeText(appContext, "$label khul nahi paya", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                url
+            }
+            val uri = Uri.parse(playUrl)
+            val opened = try {
+                appContext.startActivity(
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mimeType.ifBlank { "*/*" })
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            } catch (_: Exception) {
+                try {
+                    appContext.startActivity(
+                        Intent(Intent.ACTION_VIEW, uri)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (!opened) {
+                Toast.makeText(
+                    appContext,
+                    "Is file ko kholne wala app phone me nahi hai",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toast.makeText(appContext, "$label khul nahi paya", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+private fun mimeForFileName(fileName: String, fallback: String): String {
+    val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+    if (ext.isNotBlank()) {
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+    }
+    return fallback
+}
 
 @Composable
 fun VideoBubbleContent(
@@ -53,7 +145,10 @@ fun VideoBubbleContent(
     isMine: Boolean
 ) {
     val context = LocalContext.current
-    val displayThumbnail = thumbnailUrl.ifBlank { videoUrl }
+    val scope = rememberCoroutineScope()
+    // Never use the video file itself as the thumbnail model: Coil would
+    // download the whole video trying to decode it as an image.
+    val displayThumbnail = thumbnailUrl.takeIf { it.isNotBlank() && it != videoUrl }.orEmpty()
 
     Column(
         modifier = Modifier
@@ -61,25 +156,7 @@ fun VideoBubbleContent(
             .clip(RoundedCornerShape(12.dp))
             .background(Color.Black.copy(alpha = 0.3f))
             .clickable {
-                // External players can't send our auth header, so resolve a
-                // short-lived signed URL first. It is never shown in the UI.
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
-                    val fileId = com.example.data.util.ChatMeCloudClient.fileIdFromUrl(videoUrl)
-                    val playUrl = if (fileId != null) {
-                        com.example.data.util.ChatMeCloudClient.signedUrl(fileId) ?: videoUrl
-                    } else videoUrl
-                    try {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(playUrl)).apply {
-                            setDataAndType(Uri.parse(playUrl), "video/*")
-                        }
-                        context.startActivity(intent)
-                    } catch (e: Exception) {
-                        try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(playUrl)))
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
+                openExternalMedia(context, scope, videoUrl, "video/*", "Video")
             }
     ) {
         Box(
@@ -173,6 +250,7 @@ fun AudioBubbleContent(
     isMine: Boolean
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -180,15 +258,10 @@ fun AudioBubbleContent(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(audioUrl)).apply {
-                        setDataAndType(Uri.parse(audioUrl), "audio/*")
-                    }
-                    context.startActivity(intent)
-                } catch (e: Exception) {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(audioUrl))
-                    context.startActivity(intent)
-                }
+                openExternalMedia(
+                    context, scope, audioUrl,
+                    mimeForFileName(fileName, "audio/*"), "Audio"
+                )
             }
     ) {
         Row(
@@ -250,6 +323,7 @@ fun DocumentBubbleContent(
     isMine: Boolean
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -257,8 +331,9 @@ fun DocumentBubbleContent(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl))
-                context.startActivity(intent)
+                val mime = mimeType.takeIf { it.contains("/") }
+                    ?: mimeForFileName(fileName, "*/*")
+                openExternalMedia(context, scope, downloadUrl, mime, "File")
             }
     ) {
         Row(
@@ -310,9 +385,10 @@ fun DocumentBubbleContent(
 }
 
 private fun formatDuration(seconds: Long): String {
-    val mins = seconds / 60
-    val secs = seconds % 60
-    return String.format("%d:%02d", mins, secs)
+    val safe = seconds.coerceAtLeast(0L)
+    val mins = safe / 60
+    val secs = safe % 60
+    return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
 private fun formatFileSize(bytes: Long): String {
@@ -321,9 +397,9 @@ private fun formatFileSize(bytes: Long): String {
     val mb = kb / 1024.0
     val gb = mb / 1024.0
     return when {
-        gb >= 1.0 -> String.format("%.1f GB", gb)
-        mb >= 1.0 -> String.format("%.1f MB", mb)
-        kb >= 1.0 -> String.format("%.1f KB", kb)
+        gb >= 1.0 -> String.format(Locale.US, "%.1f GB", gb)
+        mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
+        kb >= 1.0 -> String.format(Locale.US, "%.1f KB", kb)
         else -> "$bytes B"
     }
 }

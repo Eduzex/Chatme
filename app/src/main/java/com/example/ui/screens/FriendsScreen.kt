@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +51,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +69,7 @@ import com.example.data.repository.FriendRepository
 import com.example.data.repository.UserRepository
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.OnlineGreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -79,11 +80,25 @@ fun FriendsScreen(
     userRepository: UserRepository,
     chatRepository: ChatRepository,
     onOpenChat: (chatId: String, partnerUid: String, partnerName: String, partnerAvatar: String) -> Unit,
-    onNavigateToSearch: () -> Unit
+    onNavigateToSearch: () -> Unit,
+    openRequestsTick: Int = 0
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: Friends, 1: Requests
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0: Friends, 1: Requests
+    var handledRequestsTick by rememberSaveable { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        if (selectedTab !in 0..1) selectedTab = 0
+    }
+
+    // Friend-request notification lands on Requests, not Chats/Friends.
+    LaunchedEffect(openRequestsTick) {
+        if (openRequestsTick > 0 && openRequestsTick != handledRequestsTick) {
+            handledRequestsTick = openRequestsTick
+            selectedTab = 1
+        }
+    }
 
     var friends by remember { mutableStateOf<List<Friend>>(emptyList()) }
     var userChats by remember { mutableStateOf<List<com.example.data.model.Chat>>(emptyList()) }
@@ -93,27 +108,64 @@ fun FriendsScreen(
     var processingRequestIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LaunchedEffect(currentUser.uid) {
-        if (currentUser.uid.isNotEmpty()) {
-            launch {
+        if (currentUser.uid.isBlank()) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+        // Each collector is guarded: one listener error must not crash the
+        // app or cancel its sibling collectors.
+        launch {
+            try {
                 friendRepository.observeFriends(currentUser.uid).collectLatest {
-                    friends = it
+                    friends = it.filter { f -> f.friendUid.isNotBlank() }
+                        .distinctBy { f -> f.friendUid }
                     isLoading = false
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                isLoading = false
             }
-            launch {
+        }
+        launch {
+            try {
                 chatRepository.observeUserChats(currentUser.uid).collectLatest {
                     userChats = it
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Chat previews are optional here.
             }
-            launch {
+        }
+        launch {
+            try {
                 friendRepository.observeIncomingRequests(currentUser.uid).collectLatest {
                     incomingRequests = it
+                        .filter { r -> r.requestId.isNotBlank() && r.status == "pending" }
+                        .distinctBy { r -> r.requestId }
+                        .sortedByDescending { r -> r.createdAt?.seconds ?: 0L }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                incomingRequests = emptyList()
             }
-            launch {
+        }
+        launch {
+            try {
                 friendRepository.observeOutgoingRequests(currentUser.uid).collectLatest {
+                    // Only pending sent requests: accepted/rejected must not
+                    // linger forever in the Sent list.
                     outgoingRequests = it
+                        .filter { r -> r.requestId.isNotBlank() && r.status == "pending" }
+                        .distinctBy { r -> r.requestId }
+                        .sortedByDescending { r -> r.createdAt?.seconds ?: 0L }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                outgoingRequests = emptyList()
             }
         }
     }
@@ -121,7 +173,6 @@ fun FriendsScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .testTag("friends_screen")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -153,8 +204,8 @@ fun FriendsScreen(
 
             // Tab row
             TabRow(
-                selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.surface,
+                selectedTabIndex = selectedTab.coerceIn(0, 1),
+                containerColor = Color.Transparent,
                 contentColor = MaterialTheme.colorScheme.primary
             ) {
                 Tab(
@@ -202,7 +253,7 @@ fun FriendsScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
-            } else if (selectedTab == 0) {
+            } else if (selectedTab.coerceIn(0, 1) == 0) {
                 // Friends Tab
                 if (friends.isEmpty()) {
                     Column(
@@ -243,6 +294,7 @@ fun FriendsScreen(
                             Text("Find Friends Now", fontWeight = FontWeight.SemiBold)
                         }
                     }
+                } else {
                     val sortedFriends = remember(friends, userChats) {
                         friends.sortedWith(
                             compareByDescending<Friend> { friend ->
@@ -273,7 +325,13 @@ fun FriendsScreen(
                                             userId = friend.friendUserId,
                                             profileImage = friend.friendProfileImage
                                         )
-                                        val chatRes = chatRepository.getOrCreateChat(currentUser, partnerUser)
+                                        val chatRes = try {
+                                            chatRepository.getOrCreateChat(currentUser, partnerUser)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            Result.failure(e)
+                                        }
                                         if (chatRes.isSuccess) {
                                             onOpenChat(
                                                 chatRes.getOrThrow(),
@@ -281,15 +339,44 @@ fun FriendsScreen(
                                                 friend.friendName,
                                                 friend.friendProfileImage
                                             )
+                                        } else {
+                                            snackbarHostState.showSnackbar(
+                                                chatRes.exceptionOrNull()?.localizedMessage
+                                                    ?: "Chat khul nahi payi"
+                                            )
                                         }
                                     }
                                 },
                                 onRemoveFriend = {
                                     scope.launch {
-                                        val res = friendRepository.removeFriend(currentUser.uid, friend.friendUid)
-                                        if (res.isSuccess) {
-                                            snackbarHostState.showSnackbar("Removed ${friend.friendName} from friends")
+                                        val res = try {
+                                            friendRepository.removeFriend(currentUser.uid, friend.friendUid)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            Result.failure(e)
                                         }
+                                        snackbarHostState.showSnackbar(
+                                            if (res.isSuccess) "Removed ${friend.friendName} from friends"
+                                            else res.exceptionOrNull()?.localizedMessage
+                                                ?: "Remove nahi hua"
+                                        )
+                                    }
+                                },
+                                onBlockFriend = {
+                                    scope.launch {
+                                        val res = try {
+                                            userRepository.setUserBlocked(friend.friendUid, true)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            Result.failure(e)
+                                        }
+                                        snackbarHostState.showSnackbar(
+                                            if (res.isSuccess) "${friend.friendName} block ho gaya"
+                                            else res.exceptionOrNull()?.localizedMessage
+                                                ?: "Block nahi hua"
+                                        )
                                     }
                                 }
                             )
@@ -372,7 +459,13 @@ fun FriendsScreen(
                                             if (!isProcessing) {
                                                 processingRequestIds = processingRequestIds + req.requestId
                                                 scope.launch {
-                                                    val res = friendRepository.acceptFriendRequest(req, currentUser)
+                                                    val res = try {
+                                                        friendRepository.acceptFriendRequest(req, currentUser)
+                                                    } catch (e: CancellationException) {
+                                                        throw e
+                                                    } catch (e: Exception) {
+                                                        Result.failure(e)
+                                                    }
                                                     processingRequestIds = processingRequestIds - req.requestId
                                                     if (res.isSuccess) {
                                                         snackbarHostState.showSnackbar("You and ${req.senderName} are now friends! Chat created.")
@@ -413,7 +506,13 @@ fun FriendsScreen(
                                             if (!isProcessing) {
                                                 processingRequestIds = processingRequestIds + req.requestId
                                                 scope.launch {
-                                                    val res = friendRepository.rejectFriendRequest(req.requestId)
+                                                    val res = try {
+                                                        friendRepository.rejectFriendRequest(req.requestId)
+                                                    } catch (e: CancellationException) {
+                                                        throw e
+                                                    } catch (e: Exception) {
+                                                        Result.failure(e)
+                                                    }
                                                     processingRequestIds = processingRequestIds - req.requestId
                                                     if (res.isSuccess) {
                                                         snackbarHostState.showSnackbar("Friend request declined.")
@@ -488,22 +587,45 @@ fun FriendsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    val (badgeBg, badgeText) = when (req.status) {
-                                        "accepted" -> OnlineGreen.copy(alpha = 0.15f) to OnlineGreen
-                                        "rejected" -> MaterialTheme.colorScheme.error.copy(alpha = 0.15f) to MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.primary
-                                    }
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = badgeBg,
+                                        color = MaterialTheme.colorScheme.primaryContainer,
                                         modifier = Modifier.padding(horizontal = 4.dp)
                                     ) {
                                         Text(
-                                            text = req.status.replaceFirstChar { it.uppercase() },
+                                            text = "Pending",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = badgeText,
+                                            color = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         )
+                                    }
+                                    val isCancelling = processingRequestIds.contains(req.requestId)
+                                    TextButton(
+                                        onClick = {
+                                            if (!isCancelling) {
+                                                processingRequestIds =
+                                                    processingRequestIds + req.requestId
+                                                scope.launch {
+                                                    val res = try {
+                                                        friendRepository.cancelFriendRequest(req.requestId)
+                                                    } catch (e: CancellationException) {
+                                                        throw e
+                                                    } catch (e: Exception) {
+                                                        Result.failure(e)
+                                                    }
+                                                    processingRequestIds =
+                                                        processingRequestIds - req.requestId
+                                                    snackbarHostState.showSnackbar(
+                                                        if (res.isSuccess) "Request cancel ho gayi"
+                                                        else res.exceptionOrNull()?.localizedMessage
+                                                            ?: "Cancel nahi hua"
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        enabled = !isCancelling
+                                    ) {
+                                        Text(if (isCancelling) "…" else "Cancel")
                                     }
                                 }
                             }
@@ -527,18 +649,25 @@ fun FriendItemCard(
     currentUserId: String,
     userRepository: UserRepository,
     onOpenChat: () -> Unit,
-    onRemoveFriend: () -> Unit
+    onRemoveFriend: () -> Unit,
+    onBlockFriend: () -> Unit = {}
 ) {
     var friendUserData by remember { mutableStateOf<User?>(null) }
     var showMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(friend.friendUid) {
-        userRepository.observeUser(friend.friendUid).collectLatest {
-            friendUserData = it
+        try {
+            userRepository.observeUser(friend.friendUid).collectLatest {
+                friendUserData = it
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Presence/name fall back to the friend doc values.
         }
     }
 
-    val isOnline = friendUserData?.isOnline == true
+    val isOnline = friendUserData?.let { it.isOnline && !it.hideLastSeen } == true
     val name = friendUserData?.fullName?.ifBlank { friend.friendName } ?: friend.friendName
     val handle = friendUserData?.userId?.ifBlank { friend.friendUserId } ?: friend.friendUserId
     val avatar = friendUserData?.profileImage?.ifBlank { friend.friendProfileImage } ?: friend.friendProfileImage
@@ -703,6 +832,13 @@ fun FriendItemCard(
                         onClick = {
                             showMenu = false
                             onRemoveFriend()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Block", color = MaterialTheme.colorScheme.error) },
+                        onClick = {
+                            showMenu = false
+                            onBlockFriend()
                         }
                     )
                 }

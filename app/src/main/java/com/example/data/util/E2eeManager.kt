@@ -66,10 +66,16 @@ object E2eeManager {
         val privB64 = prefs.getString("priv", null)
         val pubB64 = prefs.getString("pub", null)
         if (privB64 != null && pubB64 != null) {
-            val kf = KeyFactory.getInstance("EC")
-            val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
-            val pub = kf.generatePublic(X509EncodedKeySpec(Base64.decode(pubB64, Base64.NO_WRAP)))
-            return priv to pub
+            try {
+                val kf = KeyFactory.getInstance("EC")
+                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(privB64, Base64.NO_WRAP)))
+                val pub = kf.generatePublic(X509EncodedKeySpec(Base64.decode(pubB64, Base64.NO_WRAP)))
+                return priv to pub
+            } catch (e: Exception) {
+                // Corrupt stored key: fall through and generate a fresh pair
+                // (public key republish makes partners re-derive).
+                cachedPublicKeyB64 = null
+            }
         }
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
@@ -81,11 +87,11 @@ object E2eeManager {
         return kp.private to kp.public
     }
 
-    private fun myPrivateKey(context: Context): PrivateKey {
+    private fun myPrivateKey(context: Context): PrivateKey? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ensureKeyPair(context)
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            (ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry).privateKey
+            (ks.getEntry(ALIAS, null) as? KeyStore.PrivateKeyEntry)?.privateKey
         } else {
             softwareKeyPair(context).first
         }
@@ -100,8 +106,15 @@ object E2eeManager {
     /** Shared AES key with a partner, or null if their public key is missing/bad. */
     fun sharedKey(context: Context, partnerPublicKeyB64: String): SecretKeySpec? = try {
         val partnerPub = parsePublicKey(partnerPublicKeyB64) ?: return null
-        val agreement = KeyAgreement.getInstance("ECDH")
-        agreement.init(myPrivateKey(context))
+        // Android 12+ Keystore agree-keys are opaque: ECDH MUST come from the
+        // AndroidKeyStore provider or init() throws and everything silently
+        // falls back to plaintext (audit-2 B1).
+        val agreement = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            KeyAgreement.getInstance("ECDH", "AndroidKeyStore")
+        } else {
+            KeyAgreement.getInstance("ECDH")
+        }
+        agreement.init(myPrivateKey(context) ?: return null)
         agreement.doPhase(partnerPub, true)
         val secret = agreement.generateSecret()
         SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(secret), "AES")
@@ -134,8 +147,13 @@ object E2eeManager {
         return SecretKeySpec(raw, "AES")
     }
 
-    fun groupKeyFromRawB64(b64: String): SecretKeySpec =
-        SecretKeySpec(Base64.decode(b64, Base64.NO_WRAP), "AES")
+    fun groupKeyFromRawB64(b64: String): SecretKeySpec {
+        val raw = Base64.decode(b64, Base64.NO_WRAP)
+        require(raw.size == 16 || raw.size == 24 || raw.size == 32) {
+            "Bad group key length"
+        }
+        return SecretKeySpec(raw, "AES")
+    }
 
     fun rawKeyB64(key: SecretKeySpec): String =
         Base64.encodeToString(key.encoded, Base64.NO_WRAP)

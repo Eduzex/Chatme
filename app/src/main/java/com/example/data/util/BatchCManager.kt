@@ -5,7 +5,15 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.util.Base64
+import com.example.R
 import com.example.data.model.User
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.tasks.await
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
@@ -34,10 +42,13 @@ object BatchCPrefs {
         prefs(context).edit().putString("wallpaper", value).apply()
 
     fun fontScale(context: Context): Float =
-        prefs(context).getFloat("font_scale", 1.0f)
+        prefs(context).getFloat("font_scale", 1.0f).takeIf { it.isFinite() }
+            ?.coerceIn(0.8f, 1.6f) ?: 1.0f
 
     fun setFontScale(context: Context, value: Float) =
-        prefs(context).edit().putFloat("font_scale", value).apply()
+        prefs(context).edit()
+            .putFloat("font_scale", value.takeIf { it.isFinite() }?.coerceIn(0.8f, 1.6f) ?: 1.0f)
+            .apply()
 
     fun appLockEnabled(context: Context): Boolean =
         prefs(context).getBoolean("app_lock", false)
@@ -55,16 +66,98 @@ object BatchCPrefs {
         !prefs(context).getString("pin_hash", null).isNullOrBlank()
 
     fun setPin(context: Context, pin: String) {
-        prefs(context).edit().putString("pin_hash", hash(pin)).apply()
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val stored = "pbkdf2:" + PIN_ITERATIONS + ":" +
+            Base64.encodeToString(salt, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(pbkdf2(pin, salt, PIN_ITERATIONS), Base64.NO_WRAP)
+        prefs(context).edit()
+            .putString("pin_hash", stored)
+            .remove("pin_fail_count").remove("pin_locked_until")
+            .apply()
     }
 
-    fun checkPin(context: Context, pin: String): Boolean =
-        prefs(context).getString("pin_hash", null) == hash(pin)
+    /** Milliseconds left in PIN lockout (0 = can try). 5 fails -> 30s, 10+ -> 5min. */
+    fun pinLockoutRemainingMs(context: Context): Long {
+        val until = prefs(context).getLong("pin_locked_until", 0L)
+        return (until - System.currentTimeMillis()).coerceAtLeast(0L)
+    }
 
-    private fun hash(pin: String): String {
+    fun checkPin(context: Context, pin: String): Boolean {
+        if (pinLockoutRemainingMs(context) > 0L) return false
+        val stored = prefs(context).getString("pin_hash", null) ?: return false
+        val ok = try {
+            if (stored.startsWith("pbkdf2:")) {
+                val parts = stored.split(":")
+                if (parts.size != 4) false else {
+                    val iterations = parts[1].toIntOrNull() ?: return false
+                    val salt = Base64.decode(parts[2], Base64.NO_WRAP)
+                    val expected = Base64.decode(parts[3], Base64.NO_WRAP)
+                    MessageDigest.isEqual(expected, pbkdf2(pin, salt, iterations))
+                }
+            } else {
+                // Legacy unsalted-fast SHA-256 (pre-fix): verify, then upgrade.
+                val legacyOk = MessageDigest.isEqual(
+                    stored.toByteArray(Charsets.UTF_8),
+                    legacyHash(pin).toByteArray(Charsets.UTF_8)
+                )
+                if (legacyOk) setPin(context, pin)
+                legacyOk
+            }
+        } catch (e: Exception) {
+            false
+        }
+        if (ok) {
+            prefs(context).edit()
+                .remove("pin_fail_count").remove("pin_locked_until").apply()
+        } else {
+            val fails = prefs(context).getInt("pin_fail_count", 0) + 1
+            val lockMs = when {
+                fails >= 10 -> 5 * 60_000L
+                fails >= 5 -> 30_000L
+                else -> 0L
+            }
+            prefs(context).edit()
+                .putInt("pin_fail_count", fails)
+                .putLong(
+                    "pin_locked_until",
+                    if (lockMs > 0) System.currentTimeMillis() + lockMs else 0L
+                )
+                .apply()
+        }
+        return ok
+    }
+
+    private fun pbkdf2(pin: String, salt: ByteArray, iterations: Int): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, 256)
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(spec).encoded
+    }
+
+    private fun legacyHash(pin: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(("chatme-pin-" + pin).toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private const val PIN_ITERATIONS = 210_000
+
+    /**
+     * Call on logout: drops PIN/locks/privacy so the next account on this
+     * phone does not inherit them. Wallpaper/font (cosmetic) are kept.
+     */
+    fun clearOnLogout(context: Context) {
+        val p = prefs(context)
+        val editor = p.edit()
+        for (key in p.all.keys) {
+            if (key == "pin_hash" || key == "pin_fail_count" ||
+                key == "pin_locked_until" || key == "app_lock" ||
+                key == "hide_seen" || key == "hide_last_seen" ||
+                key.startsWith("chat_lock_")
+            ) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
     }
 
     fun hideSeen(context: Context): Boolean =
@@ -110,7 +203,13 @@ object BackupManager {
     suspend fun createBackup(
         context: Context, user: User, password: String
     ): Result<String> = withContext(Dispatchers.IO) {
+        var tempFile: File? = null
         try {
+            if (password.length < 6) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Backup password kam se kam 6 characters ka rakho")
+                )
+            }
             val json = JSONObject()
                 .put("version", 1)
                 .put("uid", user.uid)
@@ -119,6 +218,7 @@ object BackupManager {
                 .put("bio", user.bio)
                 .put("profileImage", user.profileImage)
                 .put("pinnedChatIds", org.json.JSONArray(user.pinnedChatIds))
+                .put("archivedChatIds", org.json.JSONArray(user.archivedChatIds))
                 .put("wallpaper", BatchCPrefs.wallpaper(context))
                 .put("fontScale", BatchCPrefs.fontScale(context).toDouble())
                 .put("hideSeen", BatchCPrefs.hideSeen(context))
@@ -134,13 +234,17 @@ object BackupManager {
                 .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
                 .put("data", Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .toString()
-            val file = File(context.cacheDir, "chatme-backup.enc.json")
+            val file = File.createTempFile("chatme-backup-", ".enc.json", context.cacheDir)
+            tempFile = file
             file.writeText(payload)
             val uploaded = AttachmentUploadManager.uploadFile(context, Uri.fromFile(file))
-            file.delete()
             uploaded.map { it.fileId }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            tempFile?.delete()
         }
     }
 
@@ -165,7 +269,64 @@ object BackupManager {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, deriveKey(password, salt), GCMParameterSpec(128, iv))
             val plain = cipher.doFinal(data).toString(Charsets.UTF_8)
-            Result.success(JSONObject(plain))
+            val json = JSONObject(plain)
+            val currentUid = Firebase.auth.currentUser?.uid
+                ?: return@withContext Result.failure(IllegalStateException("Login required"))
+            val backupUid = json.optString("uid")
+            if (backupUid.isNotBlank() && backupUid != currentUid) {
+                return@withContext Result.failure(
+                    IllegalStateException("Ye backup doosre account ka hai")
+                )
+            }
+            if (json.optInt("version", 1) > 1) {
+                return@withContext Result.failure(
+                    IllegalStateException("Backup naye version ka hai, app update karo")
+                )
+            }
+            // Apply settings locally.
+            if (json.has("wallpaper")) {
+                BatchCPrefs.setWallpaper(context, json.optString("wallpaper", "cream"))
+            }
+            if (json.has("fontScale")) {
+                BatchCPrefs.setFontScale(context, json.optDouble("fontScale", 1.0).toFloat())
+            }
+            if (json.has("hideSeen")) {
+                BatchCPrefs.setHideSeen(context, json.optBoolean("hideSeen"))
+            }
+            if (json.has("hideLastSeen")) {
+                BatchCPrefs.setHideLastSeen(context, json.optBoolean("hideLastSeen"))
+            }
+            // Apply profile fields server-side (merge; handle/userId is NOT
+            // restored — that needs the username-claim transaction).
+            val profile = mutableMapOf<String, Any>(
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            json.optString("fullName").takeIf { it.isNotBlank() }
+                ?.let { profile["fullName"] = it }
+            if (json.has("bio")) profile["bio"] = json.optString("bio")
+            json.optString("profileImage").takeIf { it.isNotBlank() }
+                ?.let { profile["profileImage"] = it }
+            fun stringList(key: String): List<String>? {
+                val arr = json.optJSONArray(key) ?: return null
+                return (0 until arr.length()).mapNotNull {
+                    arr.optString(it).takeIf { s -> s.isNotBlank() }
+                }
+            }
+            stringList("pinnedChatIds")?.let { profile["pinnedChatIds"] = it }
+            stringList("archivedChatIds")?.let { profile["archivedChatIds"] = it }
+            if (json.has("hideSeen")) profile["hideSeen"] = json.optBoolean("hideSeen")
+            if (json.has("hideLastSeen")) {
+                profile["hideLastSeen"] = json.optBoolean("hideLastSeen")
+                if (json.optBoolean("hideLastSeen")) profile["isOnline"] = false
+            }
+            val db = FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+            db.collection("users").document(currentUid)
+                .set(profile, SetOptions.merge()).await()
+            Result.success(json)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }

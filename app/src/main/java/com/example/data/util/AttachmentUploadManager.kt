@@ -2,6 +2,7 @@ package com.example.data.util
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -22,21 +23,30 @@ object AttachmentUploadManager {
     suspend fun uploadFile(
         context: Context,
         uri: Uri,
-        mediaCategory: String = "auto"
+        mediaCategory: String = "auto",
+        onProgress: ((Float) -> Unit)? = null
     ): Result<AttachmentUploadResult> = withContext(Dispatchers.IO) {
-        val cloudResult = ChatMeCloudClient.uploadFile(context, uri, mediaCategory)
-        cloudResult.map { res ->
-            AttachmentUploadResult(
-                fileId = res.fileId,
-                fileName = res.fileName,
-                mimeType = res.mimeType,
-                fileSize = res.fileSize,
-                duration = res.duration,
-                fileUrl = res.fileUrl,
-                streamUrl = res.streamUrl,
-                downloadUrl = res.downloadUrl,
-                thumbnailUrl = res.thumbnailUrl
+        try {
+            val cloudResult = ChatMeCloudClient.uploadFile(
+                context, uri, mediaCategory, onProgress = onProgress
             )
+            cloudResult.map { res ->
+                AttachmentUploadResult(
+                    fileId = res.fileId,
+                    fileName = res.fileName,
+                    mimeType = res.mimeType,
+                    fileSize = res.fileSize,
+                    duration = res.duration,
+                    fileUrl = res.fileUrl,
+                    streamUrl = res.streamUrl,
+                    downloadUrl = res.downloadUrl,
+                    thumbnailUrl = res.thumbnailUrl
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 }

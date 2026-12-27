@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.util.Log
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +56,7 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -233,7 +233,7 @@ fun startGoogleSignIn(
     val clientIdRes = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
     val clientId = if (clientIdRes != 0) context.getString(clientIdRes) else ""
     if (clientId.isBlank()) {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+        onAuthError("Google login abhi setup nahi hai. Baad me try karo.")
         return
     }
 
@@ -244,7 +244,7 @@ fun startGoogleSignIn(
         try {
             val activity = context as? Activity
             if (activity == null) {
-                onAuthError("Unable to resolve Activity context")
+                onAuthError("Login screen khul nahi payi. App dobara kholo.")
                 return@launch
             }
             val result = credentialManager.getCredential(activity, request)
@@ -255,14 +255,18 @@ fun startGoogleSignIn(
                 Firebase.auth.signInWithCredential(authCredential).await()
                 onAuthSuccess()
             } else {
-                onAuthError("Unexpected credential format received")
+                onAuthError("Google account se login nahi hua. Dobara try karo.")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In cancelled: ${e.message}", e)
             onAuthCancelled()
         } catch (e: Exception) {
+            // Never surface raw technical errors ("[16] Account reauth
+            // failed", developer-error text) to the user.
             Log.e("Auth", "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: "Sign-in failed. Please retry.")
+            onAuthError("Google login nahi hua. Net check karke dobara try karo.")
         }
     }
 }
@@ -277,6 +281,8 @@ fun performSignOut(
     scope.launch {
         try {
             credentialManager.clearCredentialState(ClearCredentialStateRequest())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("Auth", "Failed to clear credential state", e)
         } finally {

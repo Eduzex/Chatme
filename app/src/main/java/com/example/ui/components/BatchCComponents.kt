@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.SystemClock
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -7,7 +12,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +23,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,6 +32,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -35,9 +42,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -49,10 +60,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.fragment.app.FragmentActivity
 import com.example.data.model.Group
 import com.example.data.model.GroupMessage
@@ -65,11 +80,18 @@ import com.example.data.util.qrBitmap
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun QrImage(content: String, modifier: Modifier = Modifier) {
-    val bmp = remember(content) { qrBitmap(content) }
+    // 640x640 pixel loop must not run on the main thread during composition.
+    val bmpState = produceState<Bitmap?>(initialValue = null, content) {
+        value = withContext(Dispatchers.Default) { qrBitmap(content) }
+    }
+    val bmp = bmpState.value
     if (bmp != null) {
         Image(
             bitmap = bmp.asImageBitmap(),
@@ -77,7 +99,9 @@ fun QrImage(content: String, modifier: Modifier = Modifier) {
             modifier = modifier.clip(RoundedCornerShape(16.dp))
         )
     } else {
-        Text("QR nahi ban paya")
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+        }
     }
 }
 
@@ -138,20 +162,29 @@ fun PollBubble(
     currentUid: String,
     onVote: (Int) -> Unit
 ) {
-    val total = message.pollVotes.size.coerceAtLeast(1)
+    // Only votes for real options count toward the total.
+    val validVotes = message.pollVotes.values.count {
+        it >= 0 && it < message.pollOptions.size
+    }
+    val total = validVotes.coerceAtLeast(1)
     val myVote = message.pollVotes[currentUid]
     Column(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
+        if (message.deleted) {
+            Text("📊 Poll delete ho gaya hai", fontWeight = FontWeight.Bold)
+            return@Column
+        }
         Text("📊 ${message.pollQuestion}", fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         message.pollOptions.forEachIndexed { index, option ->
             val votes = message.pollVotes.values.count { it == index.toLong() }
-            val fraction = votes.toFloat() / total.toFloat()
+            val fraction = (votes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             Column(
                 modifier = Modifier.fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color.White.copy(alpha = 0.55f))
+                    // clickable is already focusable; an extra focusable()
+                    // created a second D-pad stop with no visible ring.
                     .clickable { onVote(index) }
-                    .focusable()
                     .padding(10.dp)
             ) {
                 Row(
@@ -160,7 +193,10 @@ fun PollBubble(
                 ) {
                     Text(
                         (if (myVote == index.toLong()) "✓ " else "") + option,
-                        fontWeight = if (myVote == index.toLong()) FontWeight.Bold else FontWeight.Normal
+                        fontWeight = if (myVote == index.toLong()) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
                     Text("$votes")
                 }
@@ -173,7 +209,7 @@ fun PollBubble(
             Spacer(Modifier.height(6.dp))
         }
         Text(
-            "${message.pollVotes.size} votes • tap karke vote karo",
+            "$validVotes votes • tap karke vote karo",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -187,13 +223,17 @@ fun CreatePollDialog(
 ) {
     var question by remember { mutableStateOf("") }
     var options by remember { mutableStateOf(listOf("", "")) }
+    val cleanOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
+    val hasDuplicates = cleanOptions.size != cleanOptions.distinct().size
+    val isValid = question.isNotBlank() && cleanOptions.size >= 2 && !hasDuplicates
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("📊 Poll banao") },
         text = {
             Column {
                 OutlinedTextField(
-                    value = question, onValueChange = { question = it },
+                    value = question,
+                    onValueChange = { if (it.length <= 200) question = it },
                     label = { Text("Question") }, modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
@@ -201,7 +241,9 @@ fun CreatePollDialog(
                     OutlinedTextField(
                         value = value,
                         onValueChange = { new ->
-                            options = options.toMutableList().also { it[index] = new }
+                            if (new.length <= 80) {
+                                options = options.toMutableList().also { it[index] = new }
+                            }
                         },
                         label = { Text("Option ${index + 1}") },
                         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
@@ -210,10 +252,20 @@ fun CreatePollDialog(
                 if (options.size < 6) {
                     TextButton(onClick = { options = options + "" }) { Text("+ Option add karo") }
                 }
+                if (hasDuplicates) {
+                    Text(
+                        "Options alag-alag rakho, duplicate nahi chalega",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         },
         confirmButton = {
-            Button(onClick = { onCreate(question, options) }) { Text("Poll bhejo") }
+            Button(
+                enabled = isValid,
+                onClick = { onCreate(question.trim(), cleanOptions) }
+            ) { Text("Poll bhejo") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
@@ -222,7 +274,19 @@ fun CreatePollDialog(
 /**
  * PIN/biometric gate. Shows children only after unlock when [locked].
  * If no PIN is set yet, it never blocks (settings sets the PIN first).
+ *
+ * Security behaviour:
+ * - Re-locks after the app has been in the background longer than
+ *   [RELOCK_GRACE_MS] (lifecycle observer; short trips to a picker or the
+ *   biometric sheet do not force a re-unlock).
+ * - Wrong PINs are counted persistently with an exponential lockout, and
+ *   the PIN field is cleared on every failure / backgrounding.
+ * - FLAG_SECURE is set while the gate is showing, so the locked content
+ *   does not appear in Recents thumbnails or screenshots.
  */
+private const val RELOCK_GRACE_MS = 30_000L
+private const val LOCK_ATTEMPTS_PREFS = "chatme_lock_attempts"
+
 @Composable
 fun LockGate(
     locked: Boolean,
@@ -231,37 +295,167 @@ fun LockGate(
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    var unlocked by remember(locked) { mutableStateOf(!locked || !BatchCPrefs.hasPin(context)) }
+    var unlocked by remember(locked) {
+        mutableStateOf(!locked || !BatchCPrefs.hasPin(context))
+    }
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    var backgroundedAt by remember { mutableLongStateOf(0L) }
 
-    fun tryBiometric() {
-        val activity = context as? FragmentActivity ?: return
-        val can = BiometricManager.from(context).canAuthenticate(
+    val attemptsPrefs = remember(context) {
+        context.getSharedPreferences(LOCK_ATTEMPTS_PREFS, Context.MODE_PRIVATE)
+    }
+    var failedAttempts by remember {
+        mutableIntStateOf(attemptsPrefs.getInt("failed", 0))
+    }
+    var lockoutUntil by remember {
+        mutableLongStateOf(attemptsPrefs.getLong("lockout_until", 0L))
+    }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val lockoutRemainingSec = ((lockoutUntil - nowMs + 999) / 1000).coerceAtLeast(0L)
+
+    LaunchedEffect(lockoutUntil) {
+        while (System.currentTimeMillis() < lockoutUntil) {
+            nowMs = System.currentTimeMillis()
+            delay(500)
+        }
+        nowMs = System.currentTimeMillis()
+    }
+
+    fun recordSuccess() {
+        failedAttempts = 0
+        lockoutUntil = 0L
+        attemptsPrefs.edit().putInt("failed", 0).putLong("lockout_until", 0L).apply()
+        pin = ""
+        error = ""
+        unlocked = true
+    }
+
+    fun recordFailure() {
+        failedAttempts += 1
+        pin = ""
+        if (failedAttempts >= 5) {
+            // 30s, 60s, 120s, ... capped at 15 minutes.
+            val shift = (failedAttempts - 5).coerceAtMost(5)
+            val lockMs = (30_000L shl shift).coerceAtMost(15 * 60_000L)
+            lockoutUntil = System.currentTimeMillis() + lockMs
+            nowMs = System.currentTimeMillis()
+            error = "Bahut galat try ho gaya — thodi der baad try karo"
+        } else {
+            error = "PIN galat hai (${5 - failedAttempts} try bache hain)"
+        }
+        attemptsPrefs.edit()
+            .putInt("failed", failedAttempts)
+            .putLong("lockout_until", lockoutUntil)
+            .apply()
+    }
+
+    // Re-lock on background (after the grace period).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, locked) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    backgroundedAt = SystemClock.elapsedRealtime()
+                    pin = ""
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (locked && unlocked && backgroundedAt > 0L &&
+                        SystemClock.elapsedRealtime() - backgroundedAt > RELOCK_GRACE_MS &&
+                        BatchCPrefs.hasPin(context)
+                    ) {
+                        unlocked = false
+                        pin = ""
+                        error = ""
+                    }
+                    backgroundedAt = 0L
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // FLAG_SECURE while the gate is showing (restored afterwards only if
+    // we were the ones who set it, so a per-chat screenshot block survives).
+    val gateShowing = locked && !unlocked
+    DisposableEffect(gateShowing) {
+        val window = (context as? Activity)?.window
+        var weSetSecure = false
+        if (gateShowing && window != null) {
+            val alreadySecure =
+                (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+            if (!alreadySecure) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                weSetSecure = true
+            }
+        }
+        onDispose {
+            if (weSetSecure) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
+    val biometricAvailable = remember(locked, unlocked) {
+        BiometricManager.from(context).canAuthenticate(
             BiometricManager.Authenticators.BIOMETRIC_WEAK or
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        )
-        if (can != BiometricManager.BIOMETRIC_SUCCESS) return
+        ) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    fun tryBiometric(auto: Boolean) {
+        val activity = context as? FragmentActivity
+        if (activity == null) {
+            if (!auto) error = "Biometric is phone par available nahi hai"
+            return
+        }
+        if (!biometricAvailable) {
+            if (!auto) error = "Fingerprint/face set nahi hai — PIN daalo"
+            return
+        }
         val prompt = BiometricPrompt(
             activity, ContextCompat.getMainExecutor(context),
             object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    unlocked = true
+                override fun onAuthenticationSucceeded(
+                    result: BiometricPrompt.AuthenticationResult
+                ) {
+                    recordSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        error = "Biometric nahi chala — PIN daalo"
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    error = "Fingerprint match nahi hua, dobara try karo"
                 }
             }
         )
-        prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder()
-                .setTitle("ChatMe unlock karo")
-                .setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                )
-                .build()
-        )
+        try {
+            prompt.authenticate(
+                BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("ChatMe unlock karo")
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                    .build()
+            )
+        } catch (_: Exception) {
+            if (!auto) error = "Biometric nahi chala — PIN daalo"
+        }
     }
 
-    LaunchedEffect(locked) { if (locked && !unlocked) tryBiometric() }
+    LaunchedEffect(locked, unlocked) {
+        if (locked && !unlocked) tryBiometric(auto = true)
+    }
 
     if (unlocked) {
         content()
@@ -282,27 +476,43 @@ fun LockGate(
                     Spacer(Modifier.height(14.dp))
                     OutlinedTextField(
                         value = pin,
-                        onValueChange = { if (it.length <= 8) pin = it.filter { c -> c.isDigit() } },
+                        onValueChange = {
+                            if (it.length <= 8) pin = it.filter { c -> c.isDigit() }
+                        },
                         label = { Text("PIN daalo") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = lockoutRemainingSec <= 0
                     )
-                    if (error.isNotEmpty()) {
+                    if (lockoutRemainingSec > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "PIN lock hai — $lockoutRemainingSec second baad try karo",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (error.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
                         Text(error, color = MaterialTheme.colorScheme.error)
                     }
                     Spacer(Modifier.height(14.dp))
                     Button(
                         onClick = {
-                            if (BatchCPrefs.checkPin(context, pin)) unlocked = true
-                            else error = "PIN galat hai"
+                            if (lockoutRemainingSec > 0) return@Button
+                            if (BatchCPrefs.checkPin(context, pin)) recordSuccess()
+                            else recordFailure()
                         },
+                        enabled = lockoutRemainingSec <= 0 && pin.length >= 4,
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Unlock") }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { tryBiometric() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Fingerprint / face se unlock")
+                    if (biometricAvailable) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { tryBiometric(auto = false) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Fingerprint / face se unlock")
+                        }
                     }
                     TextButton(onClick = onBack) { Text("Wapas jao") }
                 }
@@ -352,7 +562,21 @@ fun ProfileQrCard(currentUser: User, onScanResult: (String) -> Unit) {
                     GmsBarcodeScanning.getClient(context, options)
                         .startScan()
                         .addOnSuccessListener { barcode ->
-                            barcode.rawValue?.let(onScanResult)
+                            val value = barcode.rawValue
+                            if (value.isNullOrBlank()) {
+                                Toast.makeText(
+                                    context, "QR padha nahi gaya",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                onScanResult(value)
+                            }
+                        }
+                        .addOnCanceledListener {
+                            Toast.makeText(
+                                context, "Scan cancel ho gaya",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                         .addOnFailureListener {
                             Toast.makeText(context, "Scan nahi hua, dobara try karo", Toast.LENGTH_SHORT).show()
@@ -385,11 +609,31 @@ fun GroupBatchCSection(
         mutableStateOf(group.inviteCode)
     }
 
-    fun saveSettings() {
+    var savingSettings by remember { mutableStateOf(false) }
+    var pendingActionUid by remember { mutableStateOf<String?>(null) }
+
+    fun saveSettings(prevMessage: Boolean, prevEdit: Boolean, prevJoin: Boolean) {
+        if (savingSettings) return
+        savingSettings = true
+        val msg = onlyAdminsMessage
+        val edit = onlyAdminsEditInfo
+        val join = joinApproval
         scope.launch {
-            groupRepository.setGroupAdminSettings(
-                group.groupId, onlyAdminsMessage, onlyAdminsEditInfo, joinApproval
+            groupRepository.setGroupAdminSettings(group.groupId, msg, edit, join).fold(
+                onSuccess = {},
+                onFailure = {
+                    // Revert the switches instead of silently snapping back
+                    // on the next snapshot with no explanation.
+                    onlyAdminsMessage = prevMessage
+                    onlyAdminsEditInfo = prevEdit
+                    joinApproval = prevJoin
+                    Toast.makeText(
+                        context, "Setting save nahi hui, dobara try karo",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             )
+            savingSettings = false
         }
     }
 
@@ -412,20 +656,26 @@ fun GroupBatchCSection(
                     Text(label, modifier = Modifier.weight(1f))
                     Switch(
                         checked = checked,
-                        onCheckedChange = { if (isAdmin) onChange(it) },
-                        enabled = isAdmin
+                        onCheckedChange = { if (isAdmin && !savingSettings) onChange(it) },
+                        enabled = isAdmin && !savingSettings
                     )
                 }
             }
 
             ToggleRow("Sirf admins message bhej sakte hain", onlyAdminsMessage) {
-                onlyAdminsMessage = it; saveSettings()
+                val prev = onlyAdminsMessage
+                onlyAdminsMessage = it
+                saveSettings(prev, onlyAdminsEditInfo, joinApproval)
             }
             ToggleRow("Sirf admins group info badal sakte hain", onlyAdminsEditInfo) {
-                onlyAdminsEditInfo = it; saveSettings()
+                val prev = onlyAdminsEditInfo
+                onlyAdminsEditInfo = it
+                saveSettings(onlyAdminsMessage, prev, joinApproval)
             }
             ToggleRow("Join karne par admin approval chahiye", joinApproval) {
-                joinApproval = it; saveSettings()
+                val prev = joinApproval
+                joinApproval = it
+                saveSettings(onlyAdminsMessage, onlyAdminsEditInfo, prev)
             }
             if (!isAdmin) {
                 Text(
@@ -439,7 +689,13 @@ fun GroupBatchCSection(
             Text("Invite code / QR", fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             if (inviteCode.isBlank()) {
-                Button(onClick = {
+                if (!isAdmin) {
+                    Text(
+                        "Invite code sirf admin bana sakta hai",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else Button(onClick = {
                     scope.launch {
                         groupRepository.ensureInviteCode(group.groupId).fold(
                             onSuccess = { inviteCode = it },
@@ -472,12 +728,40 @@ fun GroupBatchCSection(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(memberUid.take(12) + "…", modifier = Modifier.weight(1f))
-                        TextButton(onClick = {
-                            scope.launch { groupRepository.approvePendingMember(group.groupId, memberUid, true) }
-                        }) { Text("Approve") }
-                        TextButton(onClick = {
-                            scope.launch { groupRepository.approvePendingMember(group.groupId, memberUid, false) }
-                        }) { Text("Reject") }
+                        TextButton(
+                            enabled = pendingActionUid == null,
+                            onClick = {
+                                pendingActionUid = memberUid
+                                scope.launch {
+                                    groupRepository.approvePendingMember(
+                                        group.groupId, memberUid, true
+                                    ).onFailure {
+                                        Toast.makeText(
+                                            context, "Approve nahi hua",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    pendingActionUid = null
+                                }
+                            }
+                        ) { Text("Approve") }
+                        TextButton(
+                            enabled = pendingActionUid == null,
+                            onClick = {
+                                pendingActionUid = memberUid
+                                scope.launch {
+                                    groupRepository.approvePendingMember(
+                                        group.groupId, memberUid, false
+                                    ).onFailure {
+                                        Toast.makeText(
+                                            context, "Reject nahi hua",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    pendingActionUid = null
+                                }
+                            }
+                        ) { Text("Reject") }
                     }
                 }
             }
@@ -501,11 +785,31 @@ fun BatchCSettingsSection(
     }
     var appLock by remember { mutableStateOf(BatchCPrefs.appLockEnabled(context)) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var pinDialogForAppLock by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
+    var pinConfirm by remember { mutableStateOf("") }
+    var currentPinInput by remember { mutableStateOf("") }
+    var showDisableLockDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf<String?>(null) }
     var backupPassword by remember { mutableStateOf("") }
-    var cacheBytes by remember { mutableStateOf(BackupManager.cacheSizeBytes(context)) }
+    var backupConfirm by remember { mutableStateOf("") }
+    // Cache size is a disk walk: compute it off the main thread, not in
+    // composition. null = still measuring.
+    var cacheBytes by remember { mutableStateOf<Long?>(null) }
+    var clearingCache by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        cacheBytes = withContext(Dispatchers.IO) { BackupManager.cacheSizeBytes(context) }
+    }
+
+    fun closePinDialog() {
+        showPinDialog = false
+        pinDialogForAppLock = false
+        pinInput = ""
+        pinConfirm = ""
+        currentPinInput = ""
+    }
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
 
@@ -519,7 +823,7 @@ fun BatchCSettingsSection(
             Spacer(Modifier.height(12.dp))
 
             Text("Wallpaper", fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp).horizontalScroll(rememberScrollState())) {
                 listOf(
                     "cream" to "Cream", "mint" to "Mint",
                     "peach" to "Peach", "pattern" to "Pattern"
@@ -537,7 +841,7 @@ fun BatchCSettingsSection(
             }
 
             Text("Font size", fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp).horizontalScroll(rememberScrollState())) {
                 listOf(0.9f to "Chhota", 1.0f to "Normal", 1.15f to "Bada", 1.3f to "Bahut bada")
                     .forEach { (value, label) ->
                         FilterChip(
@@ -564,22 +868,45 @@ fun BatchCSettingsSection(
                 }
             }
 
-            ToggleRow("Seen tick chhupao (blue tick nahi jayega)", hideSeen) {
-                hideSeen = it
-                BatchCPrefs.setHideSeen(context, it)
-                scope.launch { userRepository.updatePrivacy(hideLastSeen, it) }
+            ToggleRow("Seen tick chhupao (blue tick nahi jayega)", hideSeen) { on ->
+                val prev = hideSeen
+                hideSeen = on
+                BatchCPrefs.setHideSeen(context, on)
+                scope.launch {
+                    userRepository.updatePrivacy(hideLastSeen, on).onFailure {
+                        hideSeen = prev
+                        BatchCPrefs.setHideSeen(context, prev)
+                        toast("Setting save nahi hui, dobara try karo")
+                    }
+                }
             }
-            ToggleRow("Last seen / online chhupao", hideLastSeen) {
-                hideLastSeen = it
-                BatchCPrefs.setHideLastSeen(context, it)
-                scope.launch { userRepository.updatePrivacy(it, hideSeen) }
+            ToggleRow("Last seen / online chhupao", hideLastSeen) { on ->
+                val prev = hideLastSeen
+                hideLastSeen = on
+                BatchCPrefs.setHideLastSeen(context, on)
+                scope.launch {
+                    userRepository.updatePrivacy(on, hideSeen).onFailure {
+                        hideLastSeen = prev
+                        BatchCPrefs.setHideLastSeen(context, prev)
+                        toast("Setting save nahi hui, dobara try karo")
+                    }
+                }
             }
             ToggleRow("App lock (PIN / fingerprint)", appLock) { on ->
-                if (on && !BatchCPrefs.hasPin(context)) {
-                    showPinDialog = true
-                } else {
-                    appLock = on
-                    BatchCPrefs.setAppLockEnabled(context, on)
+                when {
+                    on && !BatchCPrefs.hasPin(context) -> {
+                        pinDialogForAppLock = true
+                        showPinDialog = true
+                    }
+                    !on && BatchCPrefs.hasPin(context) -> {
+                        // Turning the lock off needs the current PIN.
+                        currentPinInput = ""
+                        showDisableLockDialog = true
+                    }
+                    else -> {
+                        appLock = on
+                        BatchCPrefs.setAppLockEnabled(context, on)
+                    }
                 }
             }
             OutlinedButton(onClick = { showPinDialog = true }) {
@@ -614,62 +941,200 @@ fun BatchCSettingsSection(
             Spacer(Modifier.height(16.dp))
             Text("Storage", fontWeight = FontWeight.SemiBold)
             Text(
-                "App cache: ${"%.1f".format(cacheBytes / 1024.0 / 1024.0)} MB",
+                if (cacheBytes == null) "App cache: gin rahe hain…"
+                else "App cache: ${"%.1f".format((cacheBytes ?: 0L) / 1024.0 / 1024.0)} MB",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = {
-                BackupManager.clearCache(context)
-                cacheBytes = BackupManager.cacheSizeBytes(context)
-                toast("Cache saaf ho gaya")
-            }) { Text("Cache saaf karo") }
+            OutlinedButton(
+                enabled = !clearingCache,
+                onClick = {
+                    clearingCache = true
+                    scope.launch {
+                        val freed = withContext(Dispatchers.IO) {
+                            val before = BackupManager.cacheSizeBytes(context)
+                            // Clear Coil's memory + disk cache too, otherwise
+                            // images reappear instantly and size looks wrong.
+                            try {
+                                val loader = coil.Coil.imageLoader(context)
+                                loader.memoryCache?.clear()
+                                loader.diskCache?.clear()
+                            } catch (_: Exception) {}
+                            BackupManager.clearCache(context)
+                            val after = BackupManager.cacheSizeBytes(context)
+                            cacheBytes = after
+                            (before - after).coerceAtLeast(0L)
+                        }
+                        clearingCache = false
+                        toast(
+                            "Cache saaf ho gaya (${"%.1f".format(freed / 1024.0 / 1024.0)} MB)"
+                        )
+                    }
+                }
+            ) { Text(if (clearingCache) "Saaf ho raha hai…" else "Cache saaf karo") }
         }
     }
 
     if (showPinDialog) {
+        val changingPin = BatchCPrefs.hasPin(context)
         AlertDialog(
-            onDismissRequest = { showPinDialog = false },
-            title = { Text("PIN set karo") },
+            onDismissRequest = { closePinDialog() },
+            title = { Text(if (changingPin) "PIN badlo" else "PIN set karo") },
             text = {
                 Column {
                     Text("4-8 digit ka PIN rakho. Chat lock aur app lock isi se khulega.")
+                    if (changingPin) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = currentPinInput,
+                            onValueChange = {
+                                if (it.length <= 8) {
+                                    currentPinInput = it.filter { c -> c.isDigit() }
+                                }
+                            },
+                            label = { Text("Purana PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.NumberPassword
+                            ),
+                            singleLine = true
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = pinInput,
-                        onValueChange = { if (it.length <= 8) pinInput = it.filter { c -> c.isDigit() } },
+                        onValueChange = {
+                            if (it.length <= 8) pinInput = it.filter { c -> c.isDigit() }
+                        },
+                        label = { Text("Naya PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.NumberPassword
+                        ),
+                        singleLine = true
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = pinConfirm,
+                        onValueChange = {
+                            if (it.length <= 8) pinConfirm = it.filter { c -> c.isDigit() }
+                        },
+                        label = { Text("PIN dobara daalo") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.NumberPassword
+                        ),
+                        singleLine = true,
+                        isError = pinConfirm.isNotEmpty() && pinConfirm != pinInput,
+                        supportingText = {
+                            if (pinConfirm.isNotEmpty() && pinConfirm != pinInput) {
+                                Text("Dono PIN ek jaise nahi hain")
+                            }
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pinInput.length >= 4 && pinInput == pinConfirm &&
+                        (!changingPin || currentPinInput.length >= 4),
+                    onClick = {
+                        when {
+                            changingPin &&
+                                !BatchCPrefs.checkPin(context, currentPinInput) ->
+                                toast("Purana PIN galat hai")
+                            pinInput.length < 4 ->
+                                toast("PIN kam se kam 4 digit ka rakho")
+                            pinInput != pinConfirm ->
+                                toast("Dono PIN ek jaise nahi hain")
+                            else -> {
+                                BatchCPrefs.setPin(context, pinInput)
+                                if (pinDialogForAppLock) {
+                                    // Setting a PIN from the app-lock toggle
+                                    // must actually turn app lock on.
+                                    appLock = true
+                                    BatchCPrefs.setAppLockEnabled(context, true)
+                                }
+                                closePinDialog()
+                                toast("PIN set ho gaya")
+                            }
+                        }
+                    }
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { closePinDialog() }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDisableLockDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showDisableLockDialog = false
+                currentPinInput = ""
+            },
+            title = { Text("App lock band karo") },
+            text = {
+                Column {
+                    Text("Band karne ke liye apna PIN daalo.")
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = currentPinInput,
+                        onValueChange = {
+                            if (it.length <= 8) {
+                                currentPinInput = it.filter { c -> c.isDigit() }
+                            }
+                        },
                         label = { Text("PIN") },
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.NumberPassword
+                        ),
                         singleLine = true
                     )
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    if (pinInput.length >= 4) {
-                        BatchCPrefs.setPin(context, pinInput)
-                        pinInput = ""
-                        showPinDialog = false
-                        toast("PIN set ho gaya")
-                    } else {
-                        toast("PIN kam se kam 4 digit ka rakho")
+                Button(
+                    enabled = currentPinInput.length >= 4,
+                    onClick = {
+                        if (BatchCPrefs.checkPin(context, currentPinInput)) {
+                            appLock = false
+                            BatchCPrefs.setAppLockEnabled(context, false)
+                            showDisableLockDialog = false
+                            currentPinInput = ""
+                            toast("App lock band ho gaya")
+                        } else {
+                            currentPinInput = ""
+                            toast("PIN galat hai")
+                        }
                     }
-                }) { Text("Save") }
+                ) { Text("Band karo") }
             },
-            dismissButton = { TextButton(onClick = { showPinDialog = false }) { Text("Cancel") } }
+            dismissButton = {
+                TextButton(onClick = {
+                    showDisableLockDialog = false
+                    currentPinInput = ""
+                }) { Text("Cancel") }
+            }
         )
     }
 
     showBackupDialog?.let { mode ->
         AlertDialog(
-            onDismissRequest = { showBackupDialog = null },
+            onDismissRequest = {
+                showBackupDialog = null
+                backupPassword = ""
+                backupConfirm = ""
+            },
             title = { Text(if (mode == "create") "Backup banao" else "Backup restore karo") },
             text = {
                 Column {
                     Text(
                         if (mode == "create")
-                            "Ek password rakho — restore ke time yahi lagega. Bhool gaye toh backup nahi khulega."
+                            "Ek password rakho (kam se kam 6 character) — restore ke time yahi lagega. Bhool gaye toh backup nahi khulega."
                         else "Backup wala password daalo."
                     )
                     Spacer(Modifier.height(10.dp))
@@ -680,22 +1145,57 @@ fun BatchCSettingsSection(
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
+                    if (mode == "create") {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = backupConfirm,
+                            onValueChange = { backupConfirm = it },
+                            label = { Text("Password dobara daalo") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            isError = backupConfirm.isNotEmpty() &&
+                                backupConfirm != backupPassword,
+                            supportingText = {
+                                if (backupConfirm.isNotEmpty() &&
+                                    backupConfirm != backupPassword
+                                ) {
+                                    Text("Dono password ek jaise nahi hain")
+                                }
+                            }
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = !busy && backupPassword.length >= 4,
+                    // New backups need 6+; restore still accepts older
+                    // 4-character passwords so old backups stay openable.
+                    enabled = !busy && (if (mode == "create") {
+                        backupPassword.length >= 6 && backupPassword == backupConfirm
+                    } else {
+                        backupPassword.length >= 4
+                    }),
                     onClick = {
                         val password = backupPassword
                         backupPassword = ""
+                        backupConfirm = ""
                         showBackupDialog = null
                         busy = true
                         scope.launch {
                             if (mode == "create") {
                                 BackupManager.createBackup(context, currentUser, password).fold(
                                     onSuccess = { fileId ->
-                                        userRepository.setBackupFileId(fileId)
-                                        toast("Backup ban gaya ✅")
+                                        // Only claim success once the pointer
+                                        // is saved; otherwise Restore stays
+                                        // disabled and the file is orphaned.
+                                        userRepository.setBackupFileId(fileId).fold(
+                                            onSuccess = { toast("Backup ban gaya ✅") },
+                                            onFailure = {
+                                                toast(
+                                                    "Backup bana par save nahi hua — dobara try karo"
+                                                )
+                                            }
+                                        )
                                     },
                                     onFailure = { toast("Backup nahi bana: ${it.message}") }
                                 )
@@ -704,20 +1204,47 @@ fun BatchCSettingsSection(
                                     context, currentUser.backupFileId, password
                                 ).fold(
                                     onSuccess = { json ->
-                                        BatchCPrefs.setWallpaper(
-                                            context, json.optString("wallpaper", "cream")
-                                        )
-                                        BatchCPrefs.setFontScale(
-                                            context, json.optDouble("fontScale", 1.0).toFloat()
-                                        )
-                                        BatchCPrefs.setHideSeen(context, json.optBoolean("hideSeen"))
-                                        BatchCPrefs.setHideLastSeen(
-                                            context, json.optBoolean("hideLastSeen")
-                                        )
-                                        wallpaper = BatchCPrefs.wallpaper(context)
-                                        fontScale = BatchCPrefs.fontScale(context)
-                                        onAppearanceChanged()
-                                        toast("Backup restore ho gaya ✅")
+                                        val backupUid = json.optString("uid")
+                                        if (backupUid.isNotBlank() &&
+                                            backupUid != currentUser.uid
+                                        ) {
+                                            toast("Ye backup kisi aur account ka hai")
+                                        } else {
+                                            val restoredWallpaper =
+                                                json.optString("wallpaper", "cream")
+                                            BatchCPrefs.setWallpaper(
+                                                context,
+                                                if (restoredWallpaper in
+                                                    listOf("cream", "mint", "peach", "pattern")
+                                                ) restoredWallpaper else "cream"
+                                            )
+                                            val restoredScale = json
+                                                .optDouble("fontScale", 1.0).toFloat()
+                                            BatchCPrefs.setFontScale(
+                                                context,
+                                                if (restoredScale.isNaN()) 1.0f
+                                                else restoredScale.coerceIn(0.8f, 1.5f)
+                                            )
+                                            val restoredHideSeen =
+                                                json.optBoolean("hideSeen")
+                                            val restoredHideLastSeen =
+                                                json.optBoolean("hideLastSeen")
+                                            BatchCPrefs.setHideSeen(
+                                                context, restoredHideSeen
+                                            )
+                                            BatchCPrefs.setHideLastSeen(
+                                                context, restoredHideLastSeen
+                                            )
+                                            hideSeen = restoredHideSeen
+                                            hideLastSeen = restoredHideLastSeen
+                                            userRepository.updatePrivacy(
+                                                restoredHideLastSeen, restoredHideSeen
+                                            )
+                                            wallpaper = BatchCPrefs.wallpaper(context)
+                                            fontScale = BatchCPrefs.fontScale(context)
+                                            onAppearanceChanged()
+                                            toast("Backup restore ho gaya ✅")
+                                        }
                                     },
                                     onFailure = { toast("Restore nahi hua — password check karo") }
                                 )
@@ -727,7 +1254,13 @@ fun BatchCSettingsSection(
                     }
                 ) { Text(if (mode == "create") "Banao" else "Restore") }
             },
-            dismissButton = { TextButton(onClick = { showBackupDialog = null }) { Text("Cancel") } }
+            dismissButton = {
+                TextButton(onClick = {
+                    showBackupDialog = null
+                    backupPassword = ""
+                    backupConfirm = ""
+                }) { Text("Cancel") }
+            }
         )
     }
 }

@@ -59,6 +59,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -74,6 +75,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,7 +96,6 @@ import com.example.data.model.Group
 import com.example.data.model.GroupMessage
 import com.example.data.model.User
 import com.example.data.repository.GroupRepository
-import com.example.data.util.ImgBbUploader
 import com.example.ui.components.EditMessageDialog
 import com.example.ui.components.ForwardPickerDialog
 import com.example.ui.components.FullScreenImageViewer
@@ -104,14 +106,38 @@ import com.example.ui.components.UserAvatar
 import com.example.ui.theme.ReceiverBubbleLight
 import com.example.ui.theme.SeenCyan
 import com.example.ui.theme.SenderBubbleLight
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GroupChatScreen(
+    groupId: String,
+    initialGroupName: String,
+    initialGroupImage: String,
+    currentUser: User,
+    groupRepository: GroupRepository,
+    onOpenGroupInfo: (groupId: String) -> Unit,
+    onBack: () -> Unit
+) {
+    // Keyed by groupId: two-pane switching must not leak draft/reply/
+    // messages from the previous group into this one.
+    key(groupId) {
+        GroupChatContent(
+            groupId, initialGroupName, initialGroupImage, currentUser,
+            groupRepository, onOpenGroupInfo, onBack
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupChatContent(
     groupId: String,
     initialGroupName: String,
     initialGroupImage: String,
@@ -146,6 +172,12 @@ fun GroupChatScreen(
     var initialUnreadSeparatedMessageId by remember { mutableStateOf<String?>(null) }
     var hasInitializedScroll by remember { mutableStateOf(false) }
     var unreadNewMessagesCount by remember { mutableStateOf(0) }
+    var separatorResolved by remember { mutableStateOf(false) }
+    var initialUnreadCount by remember { mutableStateOf<Long?>(null) }
+    var paginationArmed by remember { mutableStateOf(false) }
+    var expiryTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var deleteTarget by remember { mutableStateOf<GroupMessage?>(null) }
+    var isCreatingPoll by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -168,81 +200,203 @@ fun GroupChatScreen(
     // Observe group details in real time
     LaunchedEffect(groupId) {
         if (groupId.isNotEmpty()) {
-            groupRepository.observeGroup(groupId).collectLatest { updatedGroup ->
-                groupDetails = updatedGroup
-            }
+            groupRepository.observeGroup(groupId)
+                .catch { /* listener error must not crash the chat */ }
+                .collectLatest { updatedGroup ->
+                    // Capture unread before the clear below lands, for the
+                    // "Unread Messages" separator (group seen is never set).
+                    if (initialUnreadCount == null && updatedGroup != null) {
+                        initialUnreadCount =
+                            updatedGroup.unreadCount[currentUser.uid] ?: 0L
+                    }
+                    groupDetails = updatedGroup
+                }
         }
     }
 
     // Clear group unread count for current user upon opening
     LaunchedEffect(groupId) {
         if (groupId.isNotEmpty()) {
-            groupRepository.clearGroupUnreadCount(groupId, currentUser.uid)
-            groupRepository.cleanupExpiredGroupMessages(groupId)
+            withTimeoutOrNull(10_000) {
+                groupRepository.clearGroupUnreadCount(groupId, currentUser.uid)
+                groupRepository.cleanupExpiredGroupMessages(groupId)
+            }
         }
     }
 
     LaunchedEffect(currentUser.uid) {
-        chatRepository.observeUserChats(currentUser.uid).collectLatest { chats ->
-            forwardChats = chats.map { chat ->
-                val otherUid = chat.participants.firstOrNull { it != currentUser.uid } ?: ""
-                val name = chat.participantDetails[otherUid]?.get("name") ?: "Chat"
-                chat.chatId to name
+        chatRepository.observeUserChats(currentUser.uid)
+            .catch { }
+            .collectLatest { chats ->
+                forwardChats = chats
+                    .filter { it.chatId.isNotBlank() }
+                    .distinctBy { it.chatId }
+                    .map { chat ->
+                        val otherUid = chat.participants.firstOrNull { it != currentUser.uid } ?: ""
+                        val name = chat.participantDetails[otherUid]?.get("name")
+                            ?.ifBlank { null } ?: "Chat"
+                        chat.chatId to name
+                    }
             }
-        }
     }
 
     // Observe group messages with pagination limit
     LaunchedEffect(groupId, messageLimit) {
         if (groupId.isNotEmpty()) {
-            groupRepository.observeGroupMessages(groupId, limit = messageLimit).collectLatest { fetchedMessages ->
-                val prevSize = messages.size
-                val newSize = fetchedMessages.size
+            groupRepository.observeGroupMessages(groupId, limit = messageLimit)
+                .catch { }
+                .collectLatest { fetchedMessages ->
+                    val prevMessages = messages
+                    val prevSize = prevMessages.size
+                    val newSize = fetchedMessages.size
+                    val firstVisibleBefore = listState.firstVisibleItemIndex
+                    val firstOffsetBefore = listState.firstVisibleItemScrollOffset
+                    val spinnerWasShown = isLoadingOlder
 
-                if (initialUnreadSeparatedMessageId == null) {
-                    val firstUnread = fetchedMessages.firstOrNull { it.senderId != currentUser.uid && !it.seen }
-                    if (firstUnread != null) {
-                        initialUnreadSeparatedMessageId = firstUnread.messageId
+                    if (!separatorResolved && initialUnreadCount != null) {
+                        separatorResolved = true
+                        val unread = initialUnreadCount ?: 0L
+                        if (unread > 0 && fetchedMessages.isNotEmpty()) {
+                            val idx = (fetchedMessages.size - unread)
+                                .toInt().coerceAtLeast(0)
+                            initialUnreadSeparatedMessageId =
+                                fetchedMessages[idx].stableId()
+                        }
+                    }
+
+                    val prevFirstIndex = if (prevMessages.isEmpty()) -1 else
+                        fetchedMessages.indexOfFirst {
+                            it.stableId() == prevMessages.first().stableId()
+                        }
+                    val prepended = prevFirstIndex > 0 && newSize > prevSize
+                    val prevLastIndex = if (prevMessages.isEmpty()) -1 else
+                        fetchedMessages.indexOfFirst {
+                            it.stableId() == prevMessages.last().stableId()
+                        }
+                    val appended = when {
+                        prevMessages.isEmpty() -> emptyList()
+                        prevLastIndex >= 0 -> fetchedMessages.drop(prevLastIndex + 1)
+                        else -> fetchedMessages.filter {
+                            it.stableId() !in prevMessages.map { m -> m.stableId() }.toSet()
+                        }
+                    }
+                    val newIncoming = appended.count { it.senderId != currentUser.uid }
+
+                    messages = fetchedMessages
+                    hasMoreOlder = fetchedMessages.size >= messageLimit &&
+                        !(spinnerWasShown && newSize <= prevSize)
+                    isLoadingOlder = false
+
+                    if (!hasInitializedScroll && fetchedMessages.isNotEmpty()) {
+                        hasInitializedScroll = true
+                        listState.scrollToItem(fetchedMessages.size - 1)
+                    } else if (prepended) {
+                        val anchor = (firstVisibleBefore -
+                            (if (spinnerWasShown) 1 else 0) + prevFirstIndex)
+                            .coerceIn(0, fetchedMessages.size - 1)
+                        listState.scrollToItem(anchor, firstOffsetBefore)
+                    } else if (appended.isNotEmpty() && prevSize > 0) {
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo
+                            .lastOrNull()?.index ?: 0
+                        val isNearBottom = lastVisible >= prevSize - 2
+                        if (isNearBottom) {
+                            listState.animateScrollToItem(fetchedMessages.size - 1)
+                            unreadNewMessagesCount = 0
+                        } else if (newIncoming > 0) {
+                            // Older pages / own sends never count as new.
+                            unreadNewMessagesCount += newIncoming
+                        }
+                    }
+
+                    // Unread cleared while reading, not just on open
+                    // (after scroll: the write re-emits and cancels us).
+                    if (newIncoming > 0) {
+                        withTimeoutOrNull(10_000) {
+                            groupRepository.clearGroupUnreadCount(
+                                groupId, currentUser.uid
+                            )
+                        }
                     }
                 }
-
-                messages = fetchedMessages
-                isLoadingOlder = false
-                hasMoreOlder = fetchedMessages.size >= messageLimit
-
-                // Initial open: instantly open at latest message
-                if (!hasInitializedScroll && fetchedMessages.isNotEmpty()) {
-                    hasInitializedScroll = true
-                    listState.scrollToItem(fetchedMessages.size - 1)
-                } else if (newSize > prevSize && prevSize > 0) {
-                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                    val isNearBottom = lastVisible >= prevSize - 2
-
-                    if (isNearBottom) {
-                        listState.animateScrollToItem(fetchedMessages.size - 1)
-                        unreadNewMessagesCount = 0
-                    } else {
-                        unreadNewMessagesCount += (newSize - prevSize)
-                    }
-                }
-            }
         }
     }
 
-    // Infinite scroll up to paginate older group messages
+    // Disappearing-message expiry enforced while the group stays open.
+    LaunchedEffect(messages) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            expiryTick = now
+            val next = messages.mapNotNull { it.expiresAt?.toDate()?.time }
+                .filter { it > now }.minOrNull() ?: break
+            delay((next - now).coerceIn(1L, 30_000L))
+        }
+    }
+
+    // Paginate older only after scrolling away from the top and back.
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex }
             .collect { firstIndex ->
-                if (firstIndex == 0 && hasMoreOlder && !isLoadingOlder && messages.size >= messageLimit) {
+                if (firstIndex > 2) paginationArmed = true
+                if (firstIndex == 0 && paginationArmed && hasMoreOlder &&
+                    !isLoadingOlder && messages.size >= messageLimit
+                ) {
+                    paginationArmed = false
                     isLoadingOlder = true
                     messageLimit += 40
                 }
             }
     }
 
+    val isGroupAdmin = groupDetails?.adminIds?.contains(currentUser.uid) == true ||
+        groupDetails?.createdBy == currentUser.uid
+    // onlyAdminsMessage blocks text, media, polls and disappearing changes.
+    val messagingBlocked = groupDetails?.onlyAdminsMessage == true && !isGroupAdmin
+    val visibleMessages = remember(messages, expiryTick) {
+        messages.filter { (it.expiresAt?.toDate()?.time ?: Long.MAX_VALUE) > expiryTick }
+    }
+    val messageKeys = remember(visibleMessages) {
+        val seenCounts = mutableMapOf<String, Int>()
+        visibleMessages.mapIndexed { index, msg ->
+            val base = msg.stableId().ifBlank { "blank_$index" }
+            val count = seenCounts.getOrDefault(base, 0)
+            seenCounts[base] = count + 1
+            if (count == 0) base else "$base#$count"
+        }
+    }
+
+    fun sendCurrentGroupMessage() {
+        if (isSending || messagingBlocked) return
+        val sentText = inputText
+        val sentUri = selectedImageUri
+        val sentReply = replyingToMessage
+        val sentViewOnce = viewOnceToggle
+        if (sentText.isBlank() && sentUri == null) return
+        performSendGroupMessage(
+            inputText = sentText,
+            selectedImageUri = sentUri,
+            replyingToMessage = sentReply,
+            groupId = groupId,
+            currentUser = currentUser,
+            context = context,
+            groupRepository = groupRepository,
+            scope = scope,
+            isSending = isSending,
+            messagingBlocked = messagingBlocked,
+            onSendingStateChange = { isSending = it },
+            viewOnce = sentViewOnce,
+            onClearState = {
+                if (inputText == sentText) inputText = ""
+                if (selectedImageUri == sentUri) selectedImageUri = null
+                if (replyingToMessage == sentReply) replyingToMessage = null
+                if (viewOnceToggle == sentViewOnce) viewOnceToggle = false
+            }
+        )
+    }
+
     val activeName = groupDetails?.groupName?.ifBlank { initialGroupName } ?: initialGroupName
     val activeImage = groupDetails?.groupImage?.ifBlank { initialGroupImage } ?: initialGroupImage
-    val memberCount = groupDetails?.memberCount ?: 0L
+    val memberCount = groupDetails?.members?.size?.toLong()
+        ?: groupDetails?.memberCount ?: 0L
 
     Scaffold(
         containerColor = Color.Transparent,
@@ -305,7 +459,15 @@ fun GroupChatScreen(
                                 text = { Text("📊 Poll banao") },
                                 onClick = {
                                     showGroupMenu = false
-                                    showPollDialog = true
+                                    if (messagingBlocked) {
+                                        Toast.makeText(
+                                            context,
+                                            "Sirf admins message bhej sakte hain",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        showPollDialog = true
+                                    }
                                 }
                             )
                             Text(
@@ -324,8 +486,24 @@ fun GroupChatScreen(
                                         },
                                         onClick = {
                                             showGroupMenu = false
-                                            scope.launch {
-                                                groupRepository.setGroupDisappearing(groupId, seconds)
+                                            if (messagingBlocked) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Sirf admins ye setting badal sakte hain",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else {
+                                                scope.launch {
+                                                    val res = groupRepository
+                                                        .setGroupDisappearing(groupId, seconds)
+                                                    if (res.isFailure) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Disappearing setting nahi badli",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                }
                                             }
                                         }
                                     )
@@ -380,7 +558,7 @@ fun GroupChatScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = if (replyTarget.messageType == "image") "📷 Photo" else replyTarget.text,
+                                        text = replySnippetFor(replyTarget),
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -430,16 +608,31 @@ fun GroupChatScreen(
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val mime = remember(imageUri) {
+                                        context.contentResolver.getType(imageUri) ?: ""
+                                    }
                                     Text(
-                                        text = "Photo Attachment Ready",
+                                        text = when {
+                                            mime.startsWith("image") -> "Photo Attachment Ready"
+                                            mime.startsWith("video") -> "Video Attachment Ready"
+                                            mime.startsWith("audio") -> "Audio Attachment Ready"
+                                            else -> "File Attachment Ready"
+                                        },
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
                                     Text(
-                                        text = "Will upload to ImgBB and send to group",
+                                        text = if (isSending) "Upload ho raha hai…"
+                                        else "Send karne par upload hoga",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                     )
+                                    if (isSending) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { selectedImageUri = null },
@@ -485,7 +678,7 @@ fun GroupChatScreen(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
-                        enabled = !isSending,
+                        enabled = !isSending && !messagingBlocked,
                         modifier = Modifier.testTag("attach_group_media_button")
                     ) {
                         Icon(
@@ -499,7 +692,7 @@ fun GroupChatScreen(
                         onClick = {
                             filePickerLauncher.launch("*/*")
                         },
-                        enabled = !isSending,
+                        enabled = !isSending && !messagingBlocked,
                         modifier = Modifier.testTag("attach_group_file_button")
                     ) {
                         Icon(
@@ -513,22 +706,18 @@ fun GroupChatScreen(
 
                     OutlinedTextField(
                         value = inputText,
-                        onValueChange = { inputText = it },
+                        onValueChange = { inputText = it.take(4000) },
                         placeholder = {
                             Text(
                                 when {
-                                    groupDetails?.onlyAdminsMessage == true &&
-                                        !(groupDetails?.adminIds?.contains(currentUser.uid) == true ||
-                                            groupDetails?.createdBy == currentUser.uid) ->
+                                    messagingBlocked ->
                                         "Sirf admins message bhej sakte hain"
                                     selectedImageUri != null -> "Add a caption..."
                                     else -> "Message group..."
                                 }
                             )
                         },
-                        enabled = !(groupDetails?.onlyAdminsMessage == true &&
-                            !(groupDetails?.adminIds?.contains(currentUser.uid) == true ||
-                                groupDetails?.createdBy == currentUser.uid)),
+                        enabled = !messagingBlocked,
                         shape = RoundedCornerShape(24.dp),
                         maxLines = 4,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -539,26 +728,8 @@ fun GroupChatScreen(
                         ),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
-                            onSend = {
-                                performSendGroupMessage(
-                                    inputText = inputText,
-                                    selectedImageUri = selectedImageUri,
-                                    replyingToMessage = replyingToMessage,
-                                    groupId = groupId,
-                                    currentUser = currentUser,
-                                    context = context,
-                                    groupRepository = groupRepository,
-                                    scope = scope,
-                                    onSendingStateChange = { isSending = it },
-                                    viewOnce = viewOnceToggle,
-                                    onClearState = {
-                                        inputText = ""
-                                        selectedImageUri = null
-                                        replyingToMessage = null
-                                        viewOnceToggle = false
-                                    }
-                                )
-                            }
+                            // Same guard as FAB: isSending + onlyAdminsMessage.
+                            onSend = { sendCurrentGroupMessage() }
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -567,33 +738,13 @@ fun GroupChatScreen(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val isGroupAdmin = groupDetails?.adminIds?.contains(currentUser.uid) == true ||
-                        groupDetails?.createdBy == currentUser.uid
-                    val messagingBlocked = groupDetails?.onlyAdminsMessage == true && !isGroupAdmin
                     val canSend = (inputText.isNotBlank() || selectedImageUri != null) &&
                         !isSending && !messagingBlocked
 
                     FloatingActionButton(
                         onClick = {
                             if (canSend) {
-                                performSendGroupMessage(
-                                    inputText = inputText,
-                                    selectedImageUri = selectedImageUri,
-                                    replyingToMessage = replyingToMessage,
-                                    groupId = groupId,
-                                    currentUser = currentUser,
-                                    context = context,
-                                    groupRepository = groupRepository,
-                                    scope = scope,
-                                    onSendingStateChange = { isSending = it },
-                                    viewOnce = viewOnceToggle,
-                                    onClearState = {
-                                        inputText = ""
-                                        selectedImageUri = null
-                                        replyingToMessage = null
-                                        viewOnceToggle = false
-                                    }
-                                )
+                                sendCurrentGroupMessage()
                             }
                         },
                         shape = CircleShape,
@@ -627,7 +778,7 @@ fun GroupChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
+                
         ) {
             if (messages.isEmpty()) {
                 Column(
@@ -678,8 +829,9 @@ fun GroupChatScreen(
                         }
                     }
 
-                    items(messages, key = { it.messageId }) { message ->
-                        if (message.messageId == initialUnreadSeparatedMessageId) {
+                    items(visibleMessages.size, key = { messageKeys[it] }) { index ->
+                        val message = visibleMessages[index]
+                        if (message.stableId() == initialUnreadSeparatedMessageId) {
                             GroupUnreadMessagesDivider()
                         }
                         val isMine = message.senderId == currentUser.uid
@@ -712,8 +864,22 @@ fun GroupChatScreen(
                                             message = message,
                                             currentUid = currentUser.uid,
                                             onVote = { index ->
-                                                scope.launch {
-                                                    groupRepository.votePoll(groupId, message, index)
+                                                if (index in message.pollOptions.indices &&
+                                                    !message.deleted
+                                                ) {
+                                                    scope.launch {
+                                                        val ok = runCatching {
+                                                            groupRepository.votePoll(
+                                                                groupId, message, index
+                                                            )
+                                                        }.isSuccess
+                                                        if (!ok) {
+                                                            Toast.makeText(
+                                                                context, "Vote nahi laga",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        }
+                                                    }
                                                 }
                                             }
                                         )
@@ -725,11 +891,17 @@ fun GroupChatScreen(
                             message = message,
                             isMine = isMine,
                             currentUserId = currentUser.uid,
-                            onReplyClick = { replyingToMessage = message },
+                            onReplyClick = {
+                                if (!message.deleted) replyingToMessage = message
+                            },
                             onLongPress = { actionMessage = message },
                             onViewOnceOpen = {
                                 scope.launch {
-                                    groupRepository.markGroupViewOnceOpened(groupId, message)
+                                    runCatching {
+                                        groupRepository.markGroupViewOnceOpened(
+                                            groupId, message
+                                        )
+                                    }
                                 }
                             },
                             onImageClick = { url -> viewingImageUrl = url }
@@ -751,8 +923,8 @@ fun GroupChatScreen(
                 FloatingActionButton(
                     onClick = {
                         scope.launch {
-                            if (messages.isNotEmpty()) {
-                                listState.animateScrollToItem(messages.size - 1)
+                            if (visibleMessages.isNotEmpty()) {
+                                listState.animateScrollToItem(visibleMessages.size - 1)
                                 unreadNewMessagesCount = 0
                             }
                         }
@@ -783,17 +955,63 @@ fun GroupChatScreen(
 
             if (showPollDialog) {
                 com.example.ui.components.CreatePollDialog(
-                    onDismiss = { showPollDialog = false },
+                    onDismiss = { if (!isCreatingPoll) showPollDialog = false },
                     onCreate = { question, options ->
-                        showPollDialog = false
+                        if (messagingBlocked) {
+                            Toast.makeText(
+                                context, "Sirf admins message bhej sakte hain",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@CreatePollDialog
+                        }
+                        if (isCreatingPoll) return@CreatePollDialog
+                        val cleanQuestion = question.trim().take(200)
+                        val cleanOptions = options
+                            .map { it.trim().take(80) }
+                            .filter { it.isNotEmpty() }
+                            .distinctBy { it.lowercase() }
+                            .take(6)
+                        if (cleanQuestion.isBlank() || cleanOptions.size < 2) {
+                            Toast.makeText(
+                                context,
+                                "Poll me question aur kam se kam 2 alag options chahiye",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@CreatePollDialog
+                        }
+                        isCreatingPoll = true
                         scope.launch {
-                            val res = groupRepository.createPoll(groupId, question, options)
-                            if (res.isFailure) {
+                            try {
+                                val res = withTimeoutOrNull(20_000) {
+                                    groupRepository.createPoll(
+                                        groupId, cleanQuestion, cleanOptions
+                                    )
+                                }
+                                when {
+                                    res == null -> {
+                                        showPollDialog = false
+                                        Toast.makeText(
+                                            context,
+                                            "Network slow/offline hai — poll queue me hai",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    res.isSuccess -> showPollDialog = false
+                                    else -> Toast.makeText(
+                                        context,
+                                        res.exceptionOrNull()?.message
+                                            ?: "Poll nahi bana",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
                                 Toast.makeText(
-                                    context,
-                                    res.exceptionOrNull()?.message ?: "Poll nahi bana",
-                                    Toast.LENGTH_LONG
+                                    context, "Poll nahi bana", Toast.LENGTH_SHORT
                                 ).show()
+                            } finally {
+                                isCreatingPoll = false
                             }
                         }
                     }
@@ -801,21 +1019,73 @@ fun GroupChatScreen(
             }
 
             actionMessage?.let { msg ->
+                val decryptPlaceholder = msg.encrypted &&
+                    msg.text == "🔒 Encrypted message"
                 MessageActionsDialog(
                     isMine = msg.senderId == currentUser.uid,
-                    isMedia = msg.messageType != "text" && !msg.deleted,
-                    canEdit = msg.senderId == currentUser.uid && msg.messageType == "text" && !msg.deleted,
+                    isMedia = msg.messageType != "text" && !msg.deleted &&
+                        !(msg.viewOnce && msg.senderId != currentUser.uid),
+                    viewOnce = msg.viewOnce,
+                    deleted = msg.deleted,
+                    isSystem = msg.messageType == "system",
+                    canEdit = msg.senderId == currentUser.uid &&
+                        msg.messageType == "text" && !msg.deleted &&
+                        !decryptPlaceholder,
                     onReact = { emoji ->
-                        scope.launch { groupRepository.toggleGroupReaction(groupId, msg, emoji) }
-                    },
-                    onReply = { replyingToMessage = msg },
-                    onEdit = { editTarget = msg },
-                    onDelete = {
-                        scope.launch {
-                            groupRepository.deleteGroupMessageForEveryone(groupId, msg)
+                        if (msg.deleted) {
+                            Toast.makeText(
+                                context, "Deleted message par reaction nahi",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val ok = runCatching {
+                                    groupRepository.toggleGroupReaction(
+                                        groupId, msg, emoji
+                                    )
+                                }.isSuccess
+                                if (!ok) {
+                                    Toast.makeText(
+                                        context, "Reaction nahi laga",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         }
                     },
-                    onForward = { forwardTarget = msg },
+                    onReply = {
+                        if (msg.deleted) {
+                            Toast.makeText(
+                                context, "Deleted message ko reply nahi kar sakte",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            replyingToMessage = msg
+                        }
+                    },
+                    onEdit = { editTarget = msg },
+                    onDelete = { deleteTarget = msg },
+                    onForward = {
+                        when {
+                            msg.deleted -> Toast.makeText(
+                                context, "Deleted message forward nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            msg.viewOnce -> Toast.makeText(
+                                context, "View-once message forward nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            msg.messageType == "poll" -> Toast.makeText(
+                                context, "Poll forward nahi hota",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            decryptPlaceholder -> Toast.makeText(
+                                context, "Ye message decrypt nahi hua, forward nahi hoga",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            else -> forwardTarget = msg
+                        }
+                    },
                     onDownload = {
                         downloadMediaToPhone(
                             context,
@@ -827,11 +1097,52 @@ fun GroupChatScreen(
                 )
             }
 
+            deleteTarget?.let { msg ->
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { deleteTarget = null },
+                    title = { Text("Message delete karein?") },
+                    text = { Text("Ye message sabke liye delete ho jayega.") },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                deleteTarget = null
+                                scope.launch {
+                                    val res = runCatching {
+                                        groupRepository
+                                            .deleteGroupMessageForEveryone(groupId, msg)
+                                    }.getOrNull()
+                                    if (res == null || res.isFailure) {
+                                        Toast.makeText(
+                                            context, "Delete nahi hua",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        ) { Text("Delete") }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { deleteTarget = null }
+                        ) { Text("Cancel") }
+                    }
+                )
+            }
+
             editTarget?.let { msg ->
                 EditMessageDialog(
                     initialText = msg.text,
                     onSave = { newText ->
-                        scope.launch { groupRepository.editGroupMessage(groupId, msg, newText) }
+                        scope.launch {
+                            val res = runCatching {
+                                groupRepository.editGroupMessage(groupId, msg, newText)
+                            }.getOrNull()
+                            if (res == null || res.isFailure) {
+                                Toast.makeText(
+                                    context, "Edit nahi hua", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     },
                     onDismiss = { editTarget = null }
                 )
@@ -852,7 +1163,9 @@ fun GroupChatScreen(
                                 streamUrl = msg.streamUrl, downloadUrl = msg.downloadUrl,
                                 deleted = msg.deleted
                             )
-                            val res = chatRepository.forwardMessage(targetChatId, asDirect)
+                            val res = runCatching {
+                                chatRepository.forwardMessage(targetChatId, asDirect)
+                            }.getOrElse { Result.failure(it) }
                             Toast.makeText(
                                 context,
                                 if (res.isSuccess) "Forwarded" else "Forward failed",
@@ -884,75 +1197,130 @@ private fun performSendGroupMessage(
     context: android.content.Context,
     groupRepository: GroupRepository,
     scope: kotlinx.coroutines.CoroutineScope,
+    isSending: Boolean = false,
+    messagingBlocked: Boolean = false,
     onSendingStateChange: (Boolean) -> Unit,
     viewOnce: Boolean = false,
     onClearState: () -> Unit
 ) {
-    val replyId = replyingToMessage?.messageId.orEmpty()
-    val replySnippet = if (replyingToMessage?.messageType == "image") "📷 Photo" 
-                       else if (replyingToMessage?.messageType == "video") "🎥 Video"
-                       else if (replyingToMessage?.messageType == "audio") "🎵 Voice"
-                       else replyingToMessage?.text?.take(50).orEmpty()
-                       
-    val replySender = replyingToMessage?.senderName.orEmpty()
     val textToSend = inputText.trim()
     val imageUriToSend = selectedImageUri
+    if (isSending || messagingBlocked ||
+        (textToSend.isBlank() && imageUriToSend == null)
+    ) return
 
-    onClearState()
+    val replyId = replyingToMessage?.messageId.orEmpty()
+    val replySnippet = replyingToMessage?.let { replySnippetFor(it) }.orEmpty()
+    val replySender = replyingToMessage?.senderName.orEmpty()
+
     onSendingStateChange(true)
-    
     scope.launch {
-        if (imageUriToSend != null) {
-            val uploadRes = com.example.data.util.AttachmentUploadManager.uploadFile(context, imageUriToSend)
-            uploadRes.fold(
-                onSuccess = { fileResult ->
-                    val sendRes = groupRepository.sendGroupMediaMessage(
+        try {
+            if (imageUriToSend != null) {
+                val uploadRes = com.example.data.util.AttachmentUploadManager
+                    .uploadFile(context, imageUriToSend)
+                uploadRes.fold(
+                    onSuccess = { fileResult ->
+                        val sendRes = withTimeoutOrNull(20_000) {
+                            groupRepository.sendGroupMediaMessage(
+                                sender = currentUser,
+                                groupId = groupId,
+                                fileResult = com.example.data.util.ChatMeFileResult(
+                                    fileId = fileResult.fileId,
+                                    fileName = fileResult.fileName,
+                                    mimeType = fileResult.mimeType,
+                                    fileSize = fileResult.fileSize,
+                                    duration = fileResult.duration,
+                                    fileUrl = fileResult.fileUrl,
+                                    streamUrl = fileResult.streamUrl,
+                                    downloadUrl = fileResult.downloadUrl,
+                                    thumbnailUrl = fileResult.thumbnailUrl
+                                ),
+                                caption = textToSend,
+                                replyToMessageId = replyId,
+                                replyToText = replySnippet,
+                                replyToSenderName = replySender,
+                                viewOnce = viewOnce
+                            )
+                        }
+                        when {
+                            sendRes == null -> {
+                                onClearState()
+                                Toast.makeText(
+                                    context,
+                                    "Network slow/offline hai — message queue me hai, online hote hi jayega",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            sendRes.isSuccess -> onClearState()
+                            else -> Toast.makeText(
+                                context,
+                                "Failed to send to group — caption/attachment rakha hai, dobara try karo",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    onFailure = { error ->
+                        Toast.makeText(
+                            context,
+                            "Cloud upload failed: ${error.message} — dobara try karo",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+            } else {
+                val sendRes = withTimeoutOrNull(20_000) {
+                    groupRepository.sendGroupMessage(
                         sender = currentUser,
                         groupId = groupId,
-                        fileResult = com.example.data.util.ChatMeFileResult(
-                            fileId = fileResult.fileId,
-                            fileName = fileResult.fileName,
-                            mimeType = fileResult.mimeType,
-                            fileSize = fileResult.fileSize,
-                            duration = fileResult.duration,
-                            fileUrl = fileResult.fileUrl,
-                            streamUrl = fileResult.streamUrl,
-                            downloadUrl = fileResult.downloadUrl,
-                            thumbnailUrl = fileResult.thumbnailUrl
-                        ),
-                        caption = textToSend,
+                        text = textToSend,
                         replyToMessageId = replyId,
                         replyToText = replySnippet,
                         replyToSenderName = replySender,
                         viewOnce = viewOnce
                     )
-                    onSendingStateChange(false)
-                    if (!sendRes.isSuccess) {
-                        Toast.makeText(context, "Failed to send to group", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onFailure = { error ->
-                    onSendingStateChange(false)
-                    Toast.makeText(context, "Cloud upload failed: ${error.message}", Toast.LENGTH_LONG).show()
                 }
-            )
-        } else if (textToSend.isNotBlank()) {
-            val sendRes = groupRepository.sendGroupMessage(
-                sender = currentUser,
-                groupId = groupId,
-                text = textToSend,
-                replyToMessageId = replyId,
-                replyToText = replySnippet,
-                replyToSenderName = replySender
-            )
-            onSendingStateChange(false)
-            if (!sendRes.isSuccess) {
-                Toast.makeText(context, "Failed to send message", Toast.LENGTH_SHORT).show()
+                when {
+                    sendRes == null -> {
+                        onClearState()
+                        Toast.makeText(
+                            context,
+                            "Network slow/offline hai — message queue me hai, online hote hi jayega",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    sendRes.isSuccess -> onClearState()
+                    else -> Toast.makeText(
+                        context,
+                        "Failed to send message — text rakha hai, dobara try karo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-        } else {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Toast.makeText(
+                context, "Message send nahi hua — dobara try karo", Toast.LENGTH_LONG
+            ).show()
+        } finally {
             onSendingStateChange(false)
         }
     }
+}
+
+private fun GroupMessage.stableId(): String = id.ifBlank { messageId }
+
+private fun replySnippetFor(message: GroupMessage): String = when {
+    message.deleted -> "🚫 Deleted message"
+    message.viewOnce -> "👁 View once"
+    message.messageType == "image" -> "📷 Photo"
+    message.messageType == "video" -> "🎥 Video"
+    message.messageType == "audio" -> "🎵 Voice"
+    message.messageType == "gif" -> "🎞 GIF"
+    message.messageType == "document" || message.messageType == "file" -> "📄 File"
+    message.messageType == "poll" -> "📊 Poll"
+    else -> message.text.take(50)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -966,9 +1334,10 @@ fun GroupMessageBubble(
     onViewOnceOpen: () -> Unit = {},
     onImageClick: (String) -> Unit
 ) {
-    var viewOnceRevealed by remember(message.messageId) { mutableStateOf(false) }
-    val viewOnceHidden = message.viewOnce && !isMine && message.messageType != "text" &&
-        (currentUserId in message.viewedBy || !viewOnceRevealed)
+    var viewOnceRevealed by remember(message.stableId()) { mutableStateOf(false) }
+    // Revealed stays revealed this session; viewedBy must not re-hide it.
+    val viewOnceHidden = message.viewOnce && !isMine &&
+        message.messageType != "text" && !viewOnceRevealed
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
             topStart = 18.dp,
@@ -1030,8 +1399,8 @@ fun GroupMessageBubble(
                     )
                 }
 
-                // Reply preview if this was in response to another message
-                if (message.replyToText.isNotEmpty()) {
+                // Reply preview (never while view-once media is hidden)
+                if (message.replyToText.isNotEmpty() && !viewOnceHidden) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = if (isMine) Color.White.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface,
@@ -1084,7 +1453,6 @@ fun GroupMessageBubble(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
                         )
                     }
-                    if (message.text.isNotBlank()) Spacer(modifier = Modifier.height(6.dp))
                 } else {
                 // Render Media Attachment
                 when (message.messageType) {
@@ -1125,7 +1493,9 @@ fun GroupMessageBubble(
                                 .height(200.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black.copy(alpha = 0.2f))
-                                .clickable { onImageClick(displayUrl) }
+                                .clickable(enabled = displayUrl.isNotBlank()) {
+                                    onImageClick(displayUrl)
+                                }
                         ) {
                             AsyncImage(
                                 model = displayUrl,
@@ -1161,7 +1531,9 @@ fun GroupMessageBubble(
                                     .height(200.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(Color.Black.copy(alpha = 0.2f))
-                                    .clickable { onImageClick(displayUrl) }
+                                    .clickable(enabled = displayUrl.isNotBlank()) {
+                                    onImageClick(displayUrl)
+                                }
                             ) {
                                 AsyncImage(
                                     model = displayUrl,
@@ -1177,8 +1549,8 @@ fun GroupMessageBubble(
 
                 }
 
-                // Message text
-                if (!message.deleted && message.text.isNotBlank()) {
+                // Message text / caption (hidden with view-once media)
+                if (!message.deleted && !viewOnceHidden && message.text.isNotBlank()) {
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyLarge,
@@ -1223,7 +1595,7 @@ fun GroupMessageBubble(
                         )
                     }
                 }
-                ReactionsRow(message.reactions)
+                if (!message.deleted) ReactionsRow(message.reactions)
             }
         }
     }

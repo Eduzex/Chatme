@@ -46,7 +46,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.example.data.util.ImgBbUploader
 import com.example.ui.theme.OfflineGray
 import com.example.ui.theme.OnlineGreen
 import kotlinx.coroutines.launch
@@ -78,6 +77,22 @@ fun UserAvatar(
         modifier = modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
+        // Initial/gradient always sits behind the photo, so a failed or
+        // slow avatar load shows the initial instead of a blank circle.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .background(Brush.linearGradient(gradientColors)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = initial,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = (size.value * 0.42f).sp
+            )
+        }
         if (!imageUrl.isNullOrBlank()) {
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
@@ -91,21 +106,6 @@ fun UserAvatar(
                     .clip(CircleShape)
                     .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
             )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape)
-                    .background(Brush.linearGradient(gradientColors)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = initial,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = (size.value * 0.42f).sp
-                )
-            }
         }
 
         // Online presence badge
@@ -143,8 +143,8 @@ fun AvatarSelector(
         if (uri != null) {
             isUploadingCustom = true
             scope.launch {
+                try {
                 val result = com.example.data.util.AttachmentUploadManager.uploadFile(context, uri, "image")
-                isUploadingCustom = false
                 result.fold(
                     onSuccess = { res ->
                         onAvatarSelected(res.fileUrl)
@@ -154,6 +154,13 @@ fun AvatarSelector(
                         Toast.makeText(context, "Upload failed: ${error.message}", Toast.LENGTH_LONG).show()
                     }
                 )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Upload failed: ${e.message}", Toast.LENGTH_LONG).show()
+                } finally {
+                    isUploadingCustom = false
+                }
             }
         }
     }
@@ -204,7 +211,7 @@ fun AvatarSelector(
             }
 
             // Preset Avatars
-            items(PRESET_AVATARS) { avatarUrl ->
+            items(PRESET_AVATARS, key = { it }) { avatarUrl ->
                 val isSelected = selectedAvatar == avatarUrl
                 Box(
                     modifier = Modifier

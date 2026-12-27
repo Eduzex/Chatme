@@ -1,83 +1,611 @@
 rules_version = '2';
+
+// ChatMe Firestore rules — membership/owner based.
+//
+// IMPORTANT: these rules are NOT deployed by this change. Deploying them
+// changes server-side enforcement for every installed client, so deploy
+// deliberately (Firebase console / CLI) and test the flows below first:
+// sign-up/profile save, friend request -> accept, 1-1 send/seen/react/
+// edit/delete/view-once, group create/send/poll/invite-join/approve,
+// status post/seen, backup pointer save.
+//
+// Shapes matched to the app (models + repositories):
+// - users/{uid}: profile; written only by its owner (saveProfile set(),
+//   presence/privacy/FCM/backup/publicKey update()). Readable by any
+//   signed-in user because search, presence and E2EE public keys need it.
+//   NOTE: email/fcmToken/backupFileId live on this doc, so signed-in
+//   users can read them; splitting private fields into users/{uid}/
+//   private/... is the follow-up that removes that exposure.
+// - usernames/{handle}: {userId, uid, createdAt}; get-only registry.
+// - friendRequests/{sender_receiver}, friends/{uid_friendUid} (both
+//   directions), chats/{sortedUidA_sortedUidB} + messages,
+//   groups/{uuid} + messages + keys/{memberUid} (wrapped group key),
+//   groupInvites/{code}: {groupId, createdAt}, statuses/{uuid}.
+//
+// get() on a possibly-missing doc is allowed (resource == null) because
+// the app probes existence (handle check, getOrCreateChat, invite lookup,
+// own group-key doc) and expects exists()==false, not permission-denied.
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isSignedIn() {
+    function signedIn() {
       return request.auth != null;
     }
 
-    // USERS COLLECTION
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function optString(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function affected() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function chatData(chatId) {
+      return get(/databases/$(database)/documents/chats/$(chatId)).data;
+    }
+
+    function isChatParticipant(chatId) {
+      return signedIn() && uid() in chatData(chatId).get('participants', []);
+    }
+
+    function groupData(groupId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)).data;
+    }
+
+    function isGroupMember(groupId) {
+      return signedIn() && uid() in groupData(groupId).get('members', []);
+    }
+
+    function isGroupAdminData(data) {
+      return signedIn()
+        && (uid() in data.get('adminIds', []) || data.get('createdBy', '') == uid());
+    }
+
+    function isGroupAdmin(groupId) {
+      return isGroupAdminData(groupData(groupId));
+    }
+
+    // Shared message-create validation (direct + group payloads).
+    function validMessageCreate(data, docId, parentField, parentId) {
+      return data.get('senderId', '') == uid()
+        && data.get('messageId', '') == docId
+        && data.get(parentField, '') == parentId
+        && data.get('messageType', 'text') in
+          ['text', 'image', 'video', 'audio', 'document', 'gif',
+           'sticker', 'animated_sticker', 'system', 'poll']
+        && optString(data, 'text', 20000)
+        && optString(data, 'encText', 40000)
+        && optString(data, 'encIv', 512)
+        && optString(data, 'imageUrl', 8192)
+        && optString(data, 'thumbnailUrl', 8192)
+        && optString(data, 'fileUrl', 8192)
+        && optString(data, 'streamUrl', 8192)
+        && optString(data, 'downloadUrl', 8192)
+        && optString(data, 'fileId', 512)
+        && optString(data, 'fileName', 512)
+        && optString(data, 'mimeType', 256)
+        && optString(data, 'replyToText', 1000)
+        && optString(data, 'senderName', 200)
+        // A fresh message cannot arrive pre-reacted / pre-viewed.
+        && data.get('reactions', {}).size() == 0
+        && data.get('viewedBy', []).size() == 0
+        && data.get('deleted', false) == false;
+    }
+
+    // Sender edit / delete-for-everyone (field-clearing update).
+    function isSenderEditOrDelete() {
+      return resource.data.get('senderId', '') == uid()
+        && affected().hasOnly([
+          'text', 'edited', 'encrypted', 'encText', 'encIv', 'replyToText',
+          'deleted', 'imageUrl', 'thumbnailUrl', 'fileUrl', 'streamUrl',
+          'downloadUrl', 'fileId', 'fileName', 'mimeType', 'fileSize',
+          'duration', 'reactions', 'pollQuestion', 'pollOptions', 'pollVotes'
+        ])
+        && optString(request.resource.data, 'text', 20000)
+        && optString(request.resource.data, 'encText', 40000);
+    }
+
+    // Reaction toggle: only my own reactions.<uid> entry may change.
+    function isOwnReaction() {
+      return affected().hasOnly(['reactions'])
+        && request.resource.data.get('reactions', {})
+            .diff(resource.data.get('reactions', {}))
+            .affectedKeys().hasOnly([uid()]);
+    }
+
+    // View-once open: viewedBy may only gain my own uid.
+    function isViewOnceOpen() {
+      return affected().hasOnly(['viewedBy'])
+        && request.resource.data.get('viewedBy', [])
+            .hasAll(resource.data.get('viewedBy', []))
+        && uid() in request.resource.data.get('viewedBy', [])
+        && request.resource.data.get('viewedBy', []).size()
+            <= resource.data.get('viewedBy', []).size() + 1;
+    }
+
+    // ---------------- USERS ----------------
     match /users/{userId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      // Profile/presence/public-key reads + handle search + getUsersByIds.
+      allow get, list: if signedIn();
+
+      allow create, update: if signedIn() && uid() == userId
+        && request.resource.data.get('uid', userId) == userId
+        && optString(request.resource.data, 'fullName', 200)
+        && optString(request.resource.data, 'email', 320)
+        && optString(request.resource.data, 'userId', 30)
+        && optString(request.resource.data, 'bio', 1000)
+        && optString(request.resource.data, 'profileImage', 8192)
+        && optString(request.resource.data, 'publicKey', 8192)
+        && optString(request.resource.data, 'fcmToken', 4096)
+        && optString(request.resource.data, 'backupFileId', 512)
+        && request.resource.data.get('pinnedChatIds', []).size() <= 20
+        && request.resource.data.get('archivedChatIds', []).size() <= 1000
+        && request.resource.data.get('blockedUserIds', []).size() <= 1000;
+
+      allow delete: if false;
     }
 
-    // USERNAMES UNIQUE REGISTRY
+    // ---------------- USERNAMES ----------------
     match /usernames/{handle} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      allow get: if signedIn();
+      allow list: if false;
+
+      allow create: if signedIn()
+        && handle.matches('^[a-z0-9_]{3,30}$')
+        && request.resource.data.get('uid', '') == uid()
+        && request.resource.data.get('userId', '') == handle;
+
+      // Re-saving my own handle (set() on the existing doc).
+      allow update: if signedIn()
+        && resource.data.get('uid', '') == uid()
+        && request.resource.data.get('uid', '') == uid()
+        && request.resource.data.get('userId', '') == handle;
+
+      allow delete: if false;
     }
 
-    // FRIEND REQUESTS COLLECTION
+    // ---------------- FRIEND REQUESTS ----------------
     match /friendRequests/{requestId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      allow get: if signedIn() && (resource == null
+        || resource.data.get('senderId', '') == uid()
+        || resource.data.get('receiverId', '') == uid());
+      // Incoming (receiverId == me) and outgoing (senderId == me) queries.
+      allow list: if signedIn()
+        && (resource.data.get('senderId', '') == uid()
+            || resource.data.get('receiverId', '') == uid());
+
+      allow create: if signedIn()
+        && request.resource.data.get('senderId', '') == uid()
+        && request.resource.data.get('receiverId', '') != uid()
+        && request.resource.data.get('receiverId', '') != ''
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.get('requestId', '') == requestId
+        && requestId == uid() + '_' + request.resource.data.receiverId
+        && optString(request.resource.data, 'senderName', 200)
+        && optString(request.resource.data, 'receiverName', 200);
+
+      allow update: if signedIn() && (
+        // Receiver accepts / rejects a pending request.
+        (resource.data.get('receiverId', '') == uid()
+          && resource.data.get('status', '') == 'pending'
+          && request.resource.data.get('status', '') in ['accepted', 'rejected']
+          && affected().hasOnly(['status', 'updatedAt']))
+        ||
+        // Sender re-sends after a rejection (set() over the rejected doc).
+        (resource.data.get('senderId', '') == uid()
+          && resource.data.get('status', '') == 'rejected'
+          && request.resource.data.get('status', '') == 'pending'
+          && request.resource.data.get('senderId', '') == uid()
+          && request.resource.data.get('receiverId', '')
+              == resource.data.get('receiverId', '')
+          && requestId == uid() + '_' + resource.data.receiverId)
+      );
+
+      // Sender may withdraw a pending request.
+      allow delete: if signedIn()
+        && resource.data.get('senderId', '') == uid()
+        && resource.data.get('status', '') == 'pending';
     }
 
-    // FRIENDS COLLECTION
+    // ---------------- FRIENDS ----------------
     match /friends/{friendshipId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      allow get: if signedIn() && (resource == null
+        || resource.data.get('uid', '') == uid()
+        || resource.data.get('friendUid', '') == uid());
+      // My friends (uid == me) and profile-sync scan (friendUid == me).
+      allow list: if signedIn()
+        && (resource.data.get('uid', '') == uid()
+            || resource.data.get('friendUid', '') == uid());
+
+      // Created in the accept batch (both directions). The matching
+      // friend request must be accepted after the batch commits
+      // (getAfter sees the in-batch status update).
+      allow create: if signedIn()
+        && uid() in [request.resource.data.get('uid', ''),
+                     request.resource.data.get('friendUid', '')]
+        && request.resource.data.get('uid', '')
+            != request.resource.data.get('friendUid', '')
+        && friendshipId == request.resource.data.uid + '_'
+            + request.resource.data.friendUid
+        && (
+          (existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid))
+            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.friendUid + '_' + request.resource.data.uid)).data.get('status', '') == 'accepted')
+          ||
+          (existsAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid))
+            && getAfter(/databases/$(database)/documents/friendRequests/$(request.resource.data.uid + '_' + request.resource.data.friendUid)).data.get('status', '') == 'accepted')
+        );
+
+      // Profile name/avatar sync touches only the denormalised fields;
+      // re-accept set() may rewrite the same pair's doc.
+      allow update: if signedIn()
+        && uid() in [resource.data.get('uid', ''),
+                     resource.data.get('friendUid', '')]
+        && request.resource.data.get('uid', '') == resource.data.get('uid', '')
+        && request.resource.data.get('friendUid', '')
+            == resource.data.get('friendUid', '')
+        && affected().hasOnly([
+          'uid', 'friendUid', 'friendName', 'friendUserId',
+          'friendProfileImage', 'createdAt'
+        ]);
+
+      // Remove-friend deletes both directions.
+      allow delete: if signedIn()
+        && uid() in [resource.data.get('uid', ''),
+                     resource.data.get('friendUid', '')];
     }
 
-    // CHATS COLLECTION & MESSAGES
+    // ---------------- CHATS (1-1) ----------------
     match /chats/{chatId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      allow get: if signedIn() && (resource == null
+        || uid() in resource.data.get('participants', []));
+      // whereArrayContains("participants", uid)
+      allow list: if signedIn()
+        && uid() in resource.data.get('participants', []);
+
+      allow create: if signedIn()
+        && uid() in request.resource.data.get('participants', [])
+        && request.resource.data.get('participants', []).size() == 2
+        && request.resource.data.participants[0]
+            != request.resource.data.participants[1]
+        && request.resource.data.get('chatId', '') == chatId
+        && (chatId == request.resource.data.participants[0] + '_'
+              + request.resource.data.participants[1]
+            || chatId == request.resource.data.participants[1] + '_'
+              + request.resource.data.participants[0]);
+
+      // Participants update the summary/settings only; membership and
+      // identity fields are immutable. Covers send summary +
+      // unreadCount.<receiver> increment, clear-unread, streak
+      // transaction, disappearing/vanish toggles, and the accept-batch
+      // set() over an existing chat.
+      allow update: if signedIn()
+        && uid() in resource.data.get('participants', [])
+        && request.resource.data.get('participants', [])
+            == resource.data.get('participants', [])
+        && request.resource.data.get('chatId', chatId) == chatId
+        && affected().hasOnly([
+          'chatId', 'chatType', 'participants', 'participantDetails',
+          'lastMessage', 'lastMessageSenderId', 'lastMessageTime',
+          'unreadCount', 'disappearingSeconds', 'vanishMode',
+          'streakCount', 'streakLastDate', 'streakDays',
+          'createdAt', 'updatedAt'
+        ])
+        && optString(request.resource.data, 'lastMessage', 20000);
+
+      allow delete: if false;
 
       match /messages/{messageId} {
-        allow get, list: if isSignedIn();
-        allow create, update, delete: if isSignedIn();
+        allow get, list: if isChatParticipant(chatId);
+
+        allow create: if isChatParticipant(chatId)
+          && validMessageCreate(request.resource.data, messageId, 'chatId', chatId);
+
+        allow update: if isChatParticipant(chatId) && (
+          isSenderEditOrDelete()
+          || isOwnReaction()
+          || isViewOnceOpen()
+          // Seen marking (incl. vanish expiry stamp) by the reader.
+          || (affected().hasOnly(['seen', 'delivered', 'expiresAt', 'seenBy'])
+              && request.resource.data.get('seen', false) == true
+              && request.resource.data.get('seenBy', [])
+                  .hasAll(resource.data.get('seenBy', []))
+              && request.resource.data.get('seenBy', []).size()
+                  <= resource.data.get('seenBy', []).size() + 1)
+        );
+
+        // Own message, or expiry/vanish cleanup of a dead message.
+        allow delete: if isChatParticipant(chatId) && (
+          resource.data.get('senderId', '') == uid()
+          || (resource.data.get('expiresAt', null) != null
+              && resource.data.expiresAt < request.time)
+          || (resource.data.get('vanish', false) == true
+              && resource.data.get('seen', false) == true)
+        );
       }
     }
 
-    // STATUS / STORY (Batch B, 24h expiry filtered on read)
-    // Chat docs may carry vanishMode, streakCount, streakLastDate, streakDays.
-    // Message docs may carry vanish, system; messageType may be
-    // sticker | animated_sticker | gif | audio | system.
+    // ---------------- STATUSES ----------------
     match /statuses/{statusId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      // The app lists recent statuses for everyone (limit 100); expiry is
+      // filtered client-side. Friends-only would need a query change.
+      allow get, list: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.get('uid', '') == uid()
+        && request.resource.data.get('statusId', '') == statusId
+        && optString(request.resource.data, 'text', 1000)
+        && optString(request.resource.data, 'imageUrl', 8192)
+        && optString(request.resource.data, 'userName', 200)
+        && request.resource.data.get('expiresAt', null) is timestamp
+        && request.resource.data.get('seenBy', []) == [uid()];
+
+      allow update: if signedIn() && (
+        // Mark seen: seenBy may only gain my own uid.
+        (affected().hasOnly(['seenBy'])
+          && request.resource.data.get('seenBy', [])
+              .hasAll(resource.data.get('seenBy', []))
+          && uid() in request.resource.data.get('seenBy', [])
+          && request.resource.data.get('seenBy', []).size()
+              <= resource.data.get('seenBy', []).size() + 1)
+        ||
+        // Owner edits own status (identity fields immutable).
+        (resource.data.get('uid', '') == uid()
+          && request.resource.data.get('uid', '') == uid()
+          && request.resource.data.get('statusId', '') == statusId
+          && affected().hasOnly([
+            'text', 'imageUrl', 'bgColor', 'expiresAt', 'seenBy',
+            'userName', 'userAvatar'
+          ]))
+      );
+
+      allow delete: if signedIn()
+        && resource.data.get('uid', '') == uid();
     }
 
-    // Batch C: group docs may carry onlyAdminsMessage, onlyAdminsEditInfo,
-    // inviteCode, joinApprovalRequired, pendingMembers; group messages may
-    // be polls (pollQuestion/pollOptions/pollVotes). User docs may carry
-    // hideLastSeen, hideSeen, backupFileId. Invite lookup by code:
+    // ---------------- GROUP INVITES ----------------
     match /groupInvites/{inviteCode} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      // Lookup by exact code only; codes must not be enumerable.
+      allow get: if signedIn();
+      allow list: if false;
+
+      // Only a group admin may mint/rewrite its invite lookup, and the
+      // group doc must already carry this code (the app writes the group
+      // field first, then this doc).
+      allow create, update: if signedIn()
+        && request.resource.data.get('groupId', '') != ''
+        && isGroupAdmin(request.resource.data.groupId)
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId))
+            .data.get('inviteCode', '') == inviteCode
+        && (resource == null
+            || request.resource.data.get('groupId', '')
+                == resource.data.get('groupId', ''));
+
+      allow delete: if signedIn()
+        && (isGroupAdmin(resource.data.get('groupId', ''))
+            || groupData(resource.data.get('groupId', ''))
+                .get('members', []).size() == 0);
     }
 
-    // GROUPS COLLECTION & MESSAGES
+    // ---------------- GROUPS ----------------
     match /groups/{groupId} {
-      allow get, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+      // get by id is allowed for any signed-in user: the invite-join flow
+      // reads the group (approval flag / members) before joining, and the
+      // id is an unguessable UUID. Listing is members-only, and messages
+      // below are members-only, so approval still gates content.
+      allow get: if signedIn();
+      // whereArrayContains("members", uid)
+      allow list: if signedIn()
+        && uid() in resource.data.get('members', []);
+
+      allow create: if signedIn()
+        && request.resource.data.get('createdBy', '') == uid()
+        && uid() in request.resource.data.get('members', [])
+        && uid() in request.resource.data.get('adminIds', [])
+        && request.resource.data.get('groupId', '') == groupId
+        && request.resource.data.get('memberCount', 0)
+            == request.resource.data.get('members', []).size()
+        && request.resource.data.get('members', []).size() >= 1
+        && request.resource.data.get('members', []).size() <= 1000
+        && optString(request.resource.data, 'groupName', 200)
+        && optString(request.resource.data, 'description', 1000)
+        && optString(request.resource.data, 'groupImage', 8192);
+
+      allow update: if signedIn()
+        && request.resource.data.get('groupId', groupId) == groupId
+        && request.resource.data.get('createdBy', '')
+            == resource.data.get('createdBy', '')
+        && (
+          // Admin: settings, info, members, pending, invite code.
+          (isGroupAdminData(resource.data)
+            && affected().hasOnly([
+              'groupName', 'description', 'groupImage', 'adminIds',
+              'members', 'memberCount', 'pendingMembers', 'inviteCode',
+              'onlyAdminsMessage', 'onlyAdminsEditInfo',
+              'joinApprovalRequired', 'disappearingSeconds',
+              'lastMessage', 'lastMessageSenderId', 'lastMessageSenderName',
+              'lastMessageTime', 'unreadCount', 'createdAt', 'updatedAt',
+              'keyVersion', 'keyCreatedBy', 'keyRotationPending',
+              'keyRotationClaimBy', 'keyRotationClaimedAt'
+            ]))
+          ||
+          // Member: send summary / clear own unread / disappearing.
+          (uid() in resource.data.get('members', [])
+            && affected().hasOnly([
+              'lastMessage', 'lastMessageSenderId', 'lastMessageSenderName',
+              'lastMessageTime', 'unreadCount', 'disappearingSeconds',
+              'updatedAt'
+            ])
+            && (!affected().hasAny(['lastMessage'])
+                || request.resource.data.get('lastMessageSenderId', '') == uid()))
+          ||
+          // Member edits info/image only when admins have not locked it.
+          (uid() in resource.data.get('members', [])
+            && resource.data.get('onlyAdminsEditInfo', false) != true
+            && affected().hasOnly([
+              'groupName', 'description', 'groupImage', 'updatedAt'
+            ]))
+          ||
+          // Member adds members (app allows any member to add): membership
+          // only grows, pending only shrinks.
+          (uid() in resource.data.get('members', [])
+            && affected().hasOnly([
+              'members', 'memberCount', 'pendingMembers', 'updatedAt'
+            ])
+            && request.resource.data.get('members', [])
+                .hasAll(resource.data.get('members', []))
+            && resource.data.get('pendingMembers', [])
+                .hasAll(request.resource.data.get('pendingMembers', []))
+            && request.resource.data.get('members', []).size() <= 1000)
+          ||
+          // Member claims/creates/rotates the group E2EE key: only the
+          // key bookkeeping fields, version moves by at most one step,
+          // and the claim/creator must be me (or cleared).
+          (uid() in resource.data.get('members', [])
+            && affected().hasOnly([
+              'keyVersion', 'keyCreatedBy', 'keyRotationPending',
+              'keyRotationClaimBy', 'keyRotationClaimedAt', 'updatedAt'
+            ])
+            && request.resource.data.get('keyVersion', 0)
+                >= resource.data.get('keyVersion', 0)
+            && request.resource.data.get('keyVersion', 0)
+                <= resource.data.get('keyVersion', 0) + 1
+            && request.resource.data.get('keyRotationClaimBy', '')
+                in ['', uid()]
+            && (!affected().hasAny(['keyCreatedBy'])
+                || request.resource.data.get('keyCreatedBy', '') == uid()))
+          ||
+          // Member leaves: removes only themselves.
+          (uid() in resource.data.get('members', [])
+            && affected().hasOnly([
+              'members', 'memberCount', 'adminIds', 'pendingMembers',
+              'unreadCount', 'updatedAt', 'keyVersion',
+              'keyRotationPending', 'keyRotationClaimBy',
+              'keyRotationClaimedAt'
+            ])
+            && !(uid() in request.resource.data.get('members', []))
+            && request.resource.data.get('members', []).size()
+                == resource.data.get('members', []).size() - 1
+            && resource.data.get('members', [])
+                .hasAll(request.resource.data.get('members', []))
+            && request.resource.data.get('members', [])
+                .hasAll(request.resource.data.get('adminIds', []))
+            && resource.data.get('pendingMembers', [])
+                .hasAll(request.resource.data.get('pendingMembers', []))
+            && request.resource.data.get('keyVersion', 0)
+                >= resource.data.get('keyVersion', 0)
+            && request.resource.data.get('keyVersion', 0)
+                <= resource.data.get('keyVersion', 0) + 1)
+          ||
+          // Join with approval on: pendingMembers gains only me.
+          (resource.data.get('joinApprovalRequired', false) == true
+            && !(uid() in resource.data.get('members', []))
+            && affected().hasOnly(['pendingMembers', 'updatedAt'])
+            && request.resource.data.get('pendingMembers', [])
+                .hasAll(resource.data.get('pendingMembers', []))
+            && uid() in request.resource.data.get('pendingMembers', [])
+            && request.resource.data.get('pendingMembers', []).size()
+                <= resource.data.get('pendingMembers', []).size() + 1)
+          ||
+          // Join with approval off: members gains only me.
+          (resource.data.get('joinApprovalRequired', false) != true
+            && !(uid() in resource.data.get('members', []))
+            && affected().hasOnly([
+              'members', 'memberCount', 'pendingMembers', 'updatedAt'
+            ])
+            && request.resource.data.get('members', [])
+                .hasAll(resource.data.get('members', []))
+            && uid() in request.resource.data.get('members', [])
+            && request.resource.data.get('members', []).size()
+                == resource.data.get('members', []).size() + 1
+            && resource.data.get('pendingMembers', [])
+                .hasAll(request.resource.data.get('pendingMembers', [])))
+        )
+        // memberCount stays consistent whenever membership changes.
+        && (!affected().hasAny(['members', 'memberCount'])
+            || request.resource.data.get('memberCount', 0)
+                == request.resource.data.get('members', []).size());
+
+      // Admin deletes the group; an empty shell (last member left) may
+      // also be deleted so it does not linger resurrectable.
+      allow delete: if isGroupAdminData(resource.data)
+        || resource.data.get('members', []).size() == 0;
 
       match /messages/{messageId} {
-        allow get, list: if isSignedIn();
-        allow create, update, delete: if isSignedIn();
+        allow get, list: if isGroupMember(groupId);
+
+        allow create: if isGroupMember(groupId)
+          && validMessageCreate(request.resource.data, messageId, 'groupId', groupId)
+          // onlyAdminsMessage is enforced here, not just in the UI
+          // (covers text/media/poll creation alike).
+          && (groupData(groupId).get('onlyAdminsMessage', false) != true
+              || isGroupAdmin(groupId))
+          && (request.resource.data.get('messageType', '') != 'poll'
+              || (request.resource.data.get('pollOptions', []).size() >= 2
+                  && request.resource.data.get('pollOptions', []).size() <= 6
+                  && optString(request.resource.data, 'pollQuestion', 1000)
+                  && request.resource.data.get('pollVotes', {}).size() == 0));
+
+        allow update: if isGroupMember(groupId) && (
+          isSenderEditOrDelete()
+          || isOwnReaction()
+          || isViewOnceOpen()
+          // Poll vote: only my own pollVotes.<uid>, in range.
+          || (affected().hasOnly(['pollVotes'])
+              && resource.data.get('messageType', '') == 'poll'
+              && resource.data.get('deleted', false) != true
+              && request.resource.data.get('pollVotes', {})
+                  .diff(resource.data.get('pollVotes', {}))
+                  .affectedKeys().hasOnly([uid()])
+              && request.resource.data.pollVotes[uid()] is int
+              && request.resource.data.pollVotes[uid()] >= 0
+              && request.resource.data.pollVotes[uid()]
+                  < resource.data.get('pollOptions', []).size())
+          || (affected().hasOnly(['seen', 'delivered', 'expiresAt', 'seenBy'])
+              && request.resource.data.get('seen', false) == true
+              && request.resource.data.get('seenBy', [])
+                  .hasAll(resource.data.get('seenBy', []))
+              && request.resource.data.get('seenBy', []).size()
+                  <= resource.data.get('seenBy', []).size() + 1)
+        );
+
+        allow delete: if isGroupMember(groupId) && (
+          resource.data.get('senderId', '') == uid()
+          || isGroupAdmin(groupId)
+          || (resource.data.get('expiresAt', null) != null
+              && resource.data.expiresAt < request.time)
+        );
       }
 
-      // Group E2EE keys, wrapped per member (Batch A).
-      // Message docs may carry: encrypted, encText, encIv, reactions,
-      // edited, deleted, viewOnce, viewedBy, expiresAt.
-      // Chat/group docs may carry disappearingSeconds.
-      // User docs carry publicKey (E2EE identity public key).
+      // Wrapped group E2EE keys, one doc per member. Members may read the
+      // collection because the app probes limit(1) for key existence and
+      // every value is wrapped for its member's pairwise secret; a member
+      // may write a wrapped key only for a current member, as themselves.
+      // Tighten to own-doc reads once the app stops listing keys.
       match /keys/{memberUid} {
-        allow get, list: if isSignedIn();
-        allow create, update, delete: if isSignedIn();
+        allow get: if signedIn() && (resource == null || isGroupMember(groupId));
+        allow list: if isGroupMember(groupId);
+
+        allow create, update: if isGroupMember(groupId)
+          && memberUid in groupData(groupId).get('members', [])
+          && request.resource.data.get('wrappedBy', '') == uid()
+          && optString(request.resource.data, 'wrappedKey', 8192)
+          && optString(request.resource.data, 'iv', 512)
+          && request.resource.data.get('wrappedKey', '') != '';
+
+        allow delete: if signedIn()
+          && (memberUid == uid() || isGroupAdmin(groupId));
       }
+    }
+
+    // Everything else is denied.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

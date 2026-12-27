@@ -63,7 +63,7 @@ object ChatNotificationManager {
                 setVibrationPattern(vibrationPattern)
                 setSound(soundUri, null)
                 setShowBadge(true)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
 
             // Direct Messages Channel
@@ -77,7 +77,7 @@ object ChatNotificationManager {
                 setVibrationPattern(vibrationPattern)
                 setSound(soundUri, null)
                 setShowBadge(true)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
 
             // Friend Requests Channel
@@ -91,7 +91,7 @@ object ChatNotificationManager {
                 setVibrationPattern(vibrationPattern)
                 setSound(soundUri, null)
                 setShowBadge(true)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
 
             notificationManager.createNotificationChannels(listOf(groupChannel, chatChannel, friendChannel))
@@ -116,7 +116,10 @@ object ChatNotificationManager {
     }
 
     fun startListening(context: Context, uid: String) {
-        if (currentUserId == uid && (groupsListener != null || chatsListener != null)) {
+        if (uid.isBlank()) return
+        if (currentUserId == uid && groupsListener != null &&
+            chatsListener != null && friendRequestsListener != null
+        ) {
             Log.d(TAG, "Already listening for notifications for uid: $uid")
             return
         }
@@ -138,6 +141,7 @@ object ChatNotificationManager {
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e(TAG, "Error listening to groups for notifications", error)
+                    groupsListener?.remove(); groupsListener = null
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
@@ -145,7 +149,8 @@ object ChatNotificationManager {
                 if (isGroupsInitial) {
                     // Record existing states without notifying
                     for (doc in snapshot.documents) {
-                        val group = doc.toObject(Group::class.java) ?: continue
+                        val group = runCatching { doc.toObject(Group::class.java) }
+                            .getOrNull() ?: continue
                         group.lastMessageTime?.let { t ->
                             recordEventKey("${group.groupId}:${t.seconds}:${group.lastMessage}")
                         }
@@ -156,7 +161,9 @@ object ChatNotificationManager {
 
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.MODIFIED || change.type == DocumentChange.Type.ADDED) {
-                        val group = change.document.toObject(Group::class.java)
+                        val group = runCatching {
+                            change.document.toObject(Group::class.java)
+                        }.getOrNull() ?: continue
                         handleGroupUpdate(appContext, group, uid, startTime)
                     }
                 }
@@ -169,13 +176,15 @@ object ChatNotificationManager {
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e(TAG, "Error listening to chats for notifications", error)
+                    chatsListener?.remove(); chatsListener = null
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
 
                 if (isChatsInitial) {
                     for (doc in snapshot.documents) {
-                        val chat = doc.toObject(Chat::class.java) ?: continue
+                        val chat = runCatching { doc.toObject(Chat::class.java) }
+                            .getOrNull() ?: continue
                         chat.lastMessageTime?.let { t ->
                             recordEventKey("${chat.chatId}:${t.seconds}:${chat.lastMessage}")
                         }
@@ -186,7 +195,9 @@ object ChatNotificationManager {
 
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.MODIFIED || change.type == DocumentChange.Type.ADDED) {
-                        val chat = change.document.toObject(Chat::class.java)
+                        val chat = runCatching {
+                            change.document.toObject(Chat::class.java)
+                        }.getOrNull() ?: continue
                         handleChatUpdate(appContext, chat, uid, startTime)
                     }
                 }
@@ -200,6 +211,7 @@ object ChatNotificationManager {
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e(TAG, "Error listening to friend requests for notifications", error)
+                    friendRequestsListener?.remove(); friendRequestsListener = null
                     return@addSnapshotListener
                 }
                 if (snapshot == null) return@addSnapshotListener
@@ -211,7 +223,9 @@ object ChatNotificationManager {
 
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.ADDED) {
-                        val req = change.document.toObject(FriendRequest::class.java)
+                        val req = runCatching {
+                            change.document.toObject(FriendRequest::class.java)
+                        }.getOrNull() ?: continue
                         handleFriendRequest(appContext, req)
                     }
                 }
@@ -236,6 +250,9 @@ object ChatNotificationManager {
         if (activeGroupId == gid) return
 
         val messageTime = group.lastMessageTime
+        if (messageTime != null &&
+            messageTime.seconds < startTime.seconds - 5
+        ) return
         val eventKey = "grp:$gid:${messageTime?.seconds ?: 0}:${group.lastMessage}"
         if (!recordEventKey(eventKey)) {
             return // Already notified
@@ -274,8 +291,11 @@ object ChatNotificationManager {
         // Skip if user is currently viewing this chat
         if (activeChatId == cid) return
 
-        // Check freshness
+        // Check freshness (ignore stale replays from before listening started)
         val messageTime = chat.lastMessageTime
+        if (messageTime != null &&
+            messageTime.seconds < startTime.seconds - 5
+        ) return
         val eventKey = "chat:$cid:${messageTime?.seconds ?: 0}:${chat.lastMessage}"
         if (!recordEventKey(eventKey)) {
             return // Already notified
@@ -283,7 +303,8 @@ object ChatNotificationManager {
 
         val partnerUid = chat.participants.firstOrNull { it != currentUid }.orEmpty()
         val partnerData = chat.participantDetails[partnerUid]
-        val partnerName = partnerData?.get("fullName")?.ifBlank { null }
+        val partnerName = partnerData?.get("name")?.ifBlank { null }
+            ?: partnerData?.get("fullName")?.ifBlank { null }
             ?: partnerData?.get("userId")
             ?: "Friend"
         val partnerAvatar = partnerData?.get("profileImage").orEmpty()
@@ -332,6 +353,9 @@ object ChatNotificationManager {
         message: String,
         intentExtras: Map<String, String>
     ) {
+        val notifEnabled = context.getSharedPreferences("chatme_batchc_prefs", Context.MODE_PRIVATE)
+            .getBoolean("notifications_enabled", true)
+        if (!notifEnabled) return
         try {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -357,7 +381,7 @@ object ChatNotificationManager {
                 .setVibrate(longArrayOf(0, 250, 150, 250))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setContentIntent(pendingIntent)
 
             val notificationManager = NotificationManagerCompat.from(context)
@@ -390,6 +414,9 @@ object ChatNotificationManager {
         friendRequestsListener?.remove()
         friendRequestsListener = null
         currentUserId = null
+        activeChatId = null
+        activeGroupId = null
+        synchronized(notifiedEvents) { notifiedEvents.clear() }
         Log.d(TAG, "Stopped notification listeners")
     }
 }

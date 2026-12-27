@@ -7,7 +7,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,10 +63,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -84,6 +90,7 @@ import com.example.ui.components.StatusComposerDialog
 import com.example.ui.components.StatusRingRow
 import com.example.ui.components.StatusViewerDialog
 import com.example.ui.components.UserAvatar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -143,21 +150,50 @@ fun HomeScreen(
     currentThemeMode: com.example.ui.theme.AppThemeMode =
         com.example.ui.theme.AppThemeMode.LIGHT,
     onThemeModeChanged: (com.example.ui.theme.AppThemeMode) -> Unit = {},
-    onAppearanceChanged: () -> Unit = {}
+    onAppearanceChanged: () -> Unit = {},
+    requestedTab: String? = null,
+    requestedTabTick: Int = 0,
+    searchHandleRequest: String? = null,
+    searchHandleTick: Int = 0
 ) {
+    // QR-scan / deep-link search prefill, shared by both layouts.
+    var pendingSearchHandle by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSearchTick by rememberSaveable { mutableIntStateOf(0) }
+    var handledSearchTick by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(searchHandleTick) {
+        if (searchHandleTick > 0 && searchHandleTick != handledSearchTick &&
+            !searchHandleRequest.isNullOrBlank()
+        ) {
+            handledSearchTick = searchHandleTick
+            pendingSearchHandle = searchHandleRequest
+            pendingSearchTick++
+        }
+    }
+    val onSearchHandle: (String) -> Unit = { handle ->
+        pendingSearchHandle = handle
+        pendingSearchTick++
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // Phone: normal single pane. Tablet/TV (>=600dp): rail + two panes.
-        if (maxWidth < 600.dp) {
+        // Phone: single pane. Tablet/TV: rail + two panes. A landscape
+        // phone (>=600dp wide but short) stays single-pane.
+        val expanded = maxWidth >= 840.dp ||
+            (maxWidth >= 600.dp && maxHeight >= 480.dp)
+        if (!expanded) {
             PhoneHome(
                 currentUser, userRepository, friendRepository, chatRepository,
                 groupRepository, onOpenChat, onOpenGroupChat, onCreateGroup,
-                onNavigateToEditProfile, onNavigateToSettings
+                onNavigateToEditProfile, onNavigateToSettings,
+                requestedTab, requestedTabTick,
+                pendingSearchHandle, pendingSearchTick, onSearchHandle
             )
         } else {
             ExpandedHome(
                 currentUser, userRepository, friendRepository, chatRepository,
                 groupRepository, currentThemeMode, onThemeModeChanged,
-                onAppearanceChanged
+                onAppearanceChanged,
+                requestedTab, requestedTabTick,
+                pendingSearchHandle, pendingSearchTick, onSearchHandle
             )
         }
     }
@@ -174,17 +210,48 @@ private fun PhoneHome(
     onOpenGroupChat: (String, String, String) -> Unit,
     onCreateGroup: () -> Unit,
     onNavigateToEditProfile: () -> Unit,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    requestedTab: String? = null,
+    requestedTabTick: Int = 0,
+    pendingSearchHandle: String? = null,
+    pendingSearchTick: Int = 0,
+    onSearchHandle: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    // Save the tab NAME (distinct key): a restored index from the tablet
+    // layout / an older build can never crash or blank this screen.
+    var selectedTabName by rememberSaveable("phoneTab") {
+        mutableStateOf(HomeTab.CHATS.name)
+    }
+    val selectedTab = runCatching { HomeTab.valueOf(selectedTabName) }
+        .getOrDefault(HomeTab.CHATS)
+    fun selectTab(tab: HomeTab) { selectedTabName = tab.name }
+    var handledTabTick by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(requestedTabTick) {
+        if (requestedTabTick > 0 && requestedTabTick != handledTabTick) {
+            handledTabTick = requestedTabTick
+            runCatching { HomeTab.valueOf(requestedTab ?: "") }
+                .getOrNull()?.let { selectTab(it) }
+        }
+    }
+    // Back on a non-Chats tab returns to Chats instead of exiting.
+    BackHandler(enabled = selectedTab != HomeTab.CHATS) { selectTab(HomeTab.CHATS) }
+    val tabStateHolder = rememberSaveableStateHolder()
     var pendingIncomingRequestsCount by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(currentUser.uid) {
-        if (currentUser.uid.isNotEmpty()) {
-            friendRepository.observeIncomingRequests(currentUser.uid).collectLatest { requests ->
-                pendingIncomingRequestsCount = requests.size
+        if (currentUser.uid.isNotBlank()) {
+            try {
+                friendRepository.observeIncomingRequests(currentUser.uid)
+                    .collectLatest { requests ->
+                        pendingIncomingRequestsCount =
+                            requests.count { it.status == "pending" }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pendingIncomingRequestsCount = 0
             }
         }
     }
@@ -198,11 +265,11 @@ private fun PhoneHome(
                 tonalElevation = 6.dp,
                 modifier = Modifier.testTag("home_bottom_navigation")
             ) {
-                HomeTab.entries.forEachIndexed { index, tab ->
-                    val isSelected = selectedTab == index
+                HomeTab.entries.forEach { tab ->
+                    val isSelected = selectedTab == tab
                     NavigationBarItem(
                         selected = isSelected,
-                        onClick = { selectedTab = index },
+                        onClick = { selectTab(tab) },
                         icon = {
                             if (tab == HomeTab.FRIENDS && pendingIncomingRequestsCount > 0) {
                                 BadgedBox(
@@ -246,15 +313,15 @@ private fun PhoneHome(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
         ) {
             AnimatedContent(
                 targetState = selectedTab,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "HomeTabContent"
-            ) { targetIndex ->
-                when (targetIndex) {
-                    0 -> ChatsScreen(
+            ) { targetTab ->
+              tabStateHolder.SaveableStateProvider(targetTab.name) {
+                when (targetTab) {
+                    HomeTab.CHATS -> ChatsScreen(
                         currentUser = currentUser,
                         chatRepository = chatRepository,
                         groupRepository = groupRepository,
@@ -262,32 +329,40 @@ private fun PhoneHome(
                         onOpenChat = onOpenChat,
                         onOpenGroupChat = onOpenGroupChat,
                         onCreateGroup = onCreateGroup,
-                        onNavigateToSearch = { selectedTab = 2 }
+                        onNavigateToSearch = { selectTab(HomeTab.SEARCH) }
                     )
-                    1 -> FriendsScreen(
+                    HomeTab.FRIENDS -> FriendsScreen(
                         currentUser = currentUser,
                         friendRepository = friendRepository,
                         userRepository = userRepository,
                         chatRepository = chatRepository,
                         onOpenChat = onOpenChat,
-                        onNavigateToSearch = { selectedTab = 2 }
+                        onNavigateToSearch = { selectTab(HomeTab.SEARCH) },
+                        openRequestsTick =
+                            if (requestedTab == HomeTab.FRIENDS.name) requestedTabTick else 0
                     )
-                    2 -> SearchUsersScreen(
+                    HomeTab.SEARCH -> SearchUsersScreen(
                         currentUser = currentUser,
                         userRepository = userRepository,
                         friendRepository = friendRepository,
                         chatRepository = chatRepository,
-                        onOpenChat = onOpenChat
+                        onOpenChat = onOpenChat,
+                        initialQuery = pendingSearchHandle,
+                        initialQueryTick = pendingSearchTick
                     )
-                    3 -> ProfileScreen(
+                    HomeTab.PROFILE -> ProfileScreen(
                         currentUser = currentUser,
                         onNavigateToEditProfile = onNavigateToEditProfile,
                         onNavigateToSettings = onNavigateToSettings,
                         onScanResult = { scanned ->
-                            handleScan(context, scope, scanned, groupRepository) { selectedTab = 2 }
+                            handleScan(context, scope, scanned, groupRepository) { handle ->
+                                onSearchHandle(handle)
+                                selectTab(HomeTab.SEARCH)
+                            }
                         }
                     )
                 }
+              }
             }
         }
     }
@@ -302,23 +377,83 @@ private fun ExpandedHome(
     groupRepository: GroupRepository,
     currentThemeMode: com.example.ui.theme.AppThemeMode,
     onThemeModeChanged: (com.example.ui.theme.AppThemeMode) -> Unit,
-    onAppearanceChanged: () -> Unit
+    onAppearanceChanged: () -> Unit,
+    requestedTab: String? = null,
+    requestedTabTick: Int = 0,
+    pendingSearchHandle: String? = null,
+    pendingSearchTick: Int = 0,
+    onSearchHandle: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    // Tab NAME with its own key: restored values can never index-crash.
+    var selectedTabName by rememberSaveable("railTab") {
+        mutableStateOf(RailTab.CHATS.name)
+    }
+    val selectedTab = runCatching { RailTab.valueOf(selectedTabName) }
+        .getOrDefault(RailTab.CHATS)
     // Selected chat survives rotation/resize via saveable fields.
     var detailKind by rememberSaveable { mutableStateOf("none") }
     var detailId by rememberSaveable { mutableStateOf("") }
     var detailPartnerUid by rememberSaveable { mutableStateOf("") }
     var detailName by rememberSaveable { mutableStateOf("") }
     var detailAvatar by rememberSaveable { mutableStateOf("") }
+    // Remember the group chat under GroupInfo so Back returns to it.
+    var prevGroupName by rememberSaveable { mutableStateOf("") }
+    var prevGroupAvatar by rememberSaveable { mutableStateOf("") }
     var pendingRequests by remember { mutableIntStateOf(0) }
+    val listStateHolder = rememberSaveableStateHolder()
+    val railFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        // D-pad/TV: give the rail initial focus.
+        runCatching { railFocusRequester.requestFocus() }
+    }
+
+    fun selectRailTab(tab: RailTab) {
+        selectedTabName = tab.name
+        // Detail pane is tied to the tab: Settings/EditProfile/CreateGroup
+        // must not linger next to another tab's list. Chat/group stay.
+        if (detailKind == "settings" || detailKind == "editProfile" ||
+            detailKind == "createGroup"
+        ) {
+            detailKind = "none"
+        }
+    }
+    var handledTabTick by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(requestedTabTick) {
+        if (requestedTabTick > 0 && requestedTabTick != handledTabTick) {
+            handledTabTick = requestedTabTick
+            // Phone tab names map onto rail tabs with the same name.
+            runCatching { RailTab.valueOf(requestedTab ?: "") }
+                .getOrNull()?.let { selectRailTab(it) }
+        }
+    }
+    // Back: close detail first, then return to Chats tab.
+    BackHandler(
+        enabled = detailKind != "none" || selectedTab != RailTab.CHATS
+    ) {
+        when {
+            detailKind == "groupInfo" -> {
+                detailKind = "group"
+                detailName = prevGroupName
+                detailAvatar = prevGroupAvatar
+            }
+            detailKind != "none" -> detailKind = "none"
+            else -> selectRailTab(RailTab.CHATS)
+        }
+    }
 
     LaunchedEffect(currentUser.uid) {
-        if (currentUser.uid.isNotEmpty()) {
-            friendRepository.observeIncomingRequests(currentUser.uid).collectLatest {
-                pendingRequests = it.size
+        if (currentUser.uid.isNotBlank()) {
+            try {
+                friendRepository.observeIncomingRequests(currentUser.uid)
+                    .collectLatest {
+                        pendingRequests = it.count { r -> r.status == "pending" }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pendingRequests = 0
             }
         }
     }
@@ -330,9 +465,10 @@ private fun ExpandedHome(
     fun openGroup(groupId: String, name: String, image: String) {
         detailKind = "group"; detailId = groupId
         detailName = name; detailAvatar = image
+        prevGroupName = name; prevGroupAvatar = image
     }
 
-    Row(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Row(modifier = Modifier.fillMaxSize()) {
         // Slim navigation rail (TV D-pad focusable, visible focus ring).
         Column(
             modifier = Modifier
@@ -342,12 +478,14 @@ private fun ExpandedHome(
                 .padding(vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            RailTab.entries.dropLast(1).forEachIndexed { index, tab ->
+            RailTab.entries.dropLast(1).forEach { tab ->
                 RailItem(
                     tab = tab,
-                    selected = selectedTab == index,
+                    selected = selectedTab == tab,
                     badge = if (tab == RailTab.FRIENDS) pendingRequests else 0,
-                    onClick = { selectedTab = index }
+                    onClick = { selectRailTab(tab) },
+                    modifier = if (tab == RailTab.CHATS)
+                        Modifier.focusRequester(railFocusRequester) else Modifier
                 )
                 Spacer(Modifier.height(6.dp))
             }
@@ -359,20 +497,19 @@ private fun ExpandedHome(
                     .size(56.dp)
                     .clip(CircleShape)
                     .then(
-                        if (avatarFocused || selectedTab == RailTab.PROFILE.ordinal)
+                        if (avatarFocused || selectedTab == RailTab.PROFILE)
                             Modifier.border(3.dp, MaterialTheme.colorScheme.primary, CircleShape)
                         else Modifier
                     )
                     .onFocusChanged { avatarFocused = it.isFocused }
-                    .focusable()
-                    .clickable { selectedTab = RailTab.PROFILE.ordinal },
+                    .clickable { selectRailTab(RailTab.PROFILE) },
                 contentAlignment = Alignment.Center
             ) {
                 UserAvatar(
                     imageUrl = currentUser.profileImage,
                     name = currentUser.fullName,
                     size = 50.dp,
-                    isOnline = true
+                    isOnline = currentUser.isOnline && !currentUser.hideLastSeen
                 )
             }
         }
@@ -382,9 +519,9 @@ private fun ExpandedHome(
             modifier = Modifier
                 .weight(0.42f)
                 .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.background)
         ) {
-            when (RailTab.entries[selectedTab]) {
+          listStateHolder.SaveableStateProvider(selectedTab.name) {
+            when (selectedTab) {
                 RailTab.CHATS -> ChatsScreen(
                     currentUser = currentUser,
                     chatRepository = chatRepository,
@@ -393,7 +530,7 @@ private fun ExpandedHome(
                     onOpenChat = ::openChat,
                     onOpenGroupChat = ::openGroup,
                     onCreateGroup = { detailKind = "createGroup" },
-                    onNavigateToSearch = { selectedTab = RailTab.SEARCH.ordinal }
+                    onNavigateToSearch = { selectRailTab(RailTab.SEARCH) }
                 )
                 RailTab.UPDATES -> UpdatesPane(currentUser, chatRepository)
                 RailTab.COMMUNITIES -> CommunitiesPane(
@@ -409,26 +546,32 @@ private fun ExpandedHome(
                     userRepository = userRepository,
                     chatRepository = chatRepository,
                     onOpenChat = ::openChat,
-                    onNavigateToSearch = { selectedTab = RailTab.SEARCH.ordinal }
+                    onNavigateToSearch = { selectRailTab(RailTab.SEARCH) },
+                    openRequestsTick =
+                        if (requestedTab == RailTab.FRIENDS.name) requestedTabTick else 0
                 )
                 RailTab.SEARCH -> SearchUsersScreen(
                     currentUser = currentUser,
                     userRepository = userRepository,
                     friendRepository = friendRepository,
                     chatRepository = chatRepository,
-                    onOpenChat = ::openChat
+                    onOpenChat = ::openChat,
+                    initialQuery = pendingSearchHandle,
+                    initialQueryTick = pendingSearchTick
                 )
                 RailTab.PROFILE -> ProfileScreen(
                     currentUser = currentUser,
                     onNavigateToEditProfile = { detailKind = "editProfile" },
                     onNavigateToSettings = { detailKind = "settings" },
                     onScanResult = { scanned ->
-                        handleScan(context, scope, scanned, groupRepository) {
-                            selectedTab = RailTab.SEARCH.ordinal
+                        handleScan(context, scope, scanned, groupRepository) { handle ->
+                            onSearchHandle(handle)
+                            selectRailTab(RailTab.SEARCH)
                         }
                     }
                 )
             }
+          }
         }
 
         Box(
@@ -437,6 +580,16 @@ private fun ExpandedHome(
                 .fillMaxHeight()
                 .background(MaterialTheme.colorScheme.outlineVariant)
         )
+
+        // Keep notification suppression in sync with the detail pane.
+        LaunchedEffect(detailKind, detailId) {
+            com.example.data.util.ChatNotificationManager.setActiveConversation(
+                chatId = if (detailKind == "chat") detailId else null,
+                groupId = if (detailKind == "group" || detailKind == "groupInfo")
+                    detailId else null,
+                context = context
+            )
+        }
 
         // Detail pane (~58%).
         Box(modifier = Modifier.weight(0.58f).fillMaxHeight()) {
@@ -458,6 +611,8 @@ private fun ExpandedHome(
                     currentUser = currentUser,
                     groupRepository = groupRepository,
                     onOpenGroupInfo = { gid ->
+                        prevGroupName = detailName
+                        prevGroupAvatar = detailAvatar
                         detailKind = "groupInfo"; detailId = gid
                     },
                     onBack = { detailKind = "none" }
@@ -469,7 +624,11 @@ private fun ExpandedHome(
                     friendRepository = friendRepository,
                     userRepository = userRepository,
                     onLeaveOrDeleted = { detailKind = "none" },
-                    onBack = { detailKind = "none" }
+                    onBack = {
+                        detailKind = "group"
+                        detailName = prevGroupName
+                        detailAvatar = prevGroupAvatar
+                    }
                 )
                 "createGroup" -> CreateGroupScreen(
                     currentUser = currentUser,
@@ -493,7 +652,7 @@ private fun ExpandedHome(
                     onLogout = { detailKind = "none" },
                     onBack = { detailKind = "none" }
                 )
-                else -> when (RailTab.entries[selectedTab]) {
+                else -> when (selectedTab) {
                     RailTab.CALLS -> EmptyDetailPane(
                         "No call selected", "Calls Batch D me aayengi"
                     )
@@ -511,11 +670,17 @@ private fun ExpandedHome(
 }
 
 @Composable
-private fun RailItem(tab: RailTab, selected: Boolean, badge: Int, onClick: () -> Unit) {
+private fun RailItem(
+    tab: RailTab,
+    selected: Boolean,
+    badge: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     var focused by remember { mutableStateOf(false) }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
+        modifier = modifier
             .size(68.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(
@@ -531,7 +696,6 @@ private fun RailItem(tab: RailTab, selected: Boolean, badge: Int, onClick: () ->
                 ) else Modifier
             )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(vertical = 8.dp)
             .testTag("rail_tab_${tab.title.lowercase()}")
@@ -563,11 +727,52 @@ private fun RailItem(tab: RailTab, selected: Boolean, badge: Int, onClick: () ->
 @Composable
 private fun UpdatesPane(currentUser: User, chatRepository: ChatRepository) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var statuses by remember { mutableStateOf<List<Status>>(emptyList()) }
     var showComposer by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<Status?>(null) }
+    var posting by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        chatRepository.observeStatuses().collectLatest { statuses = it }
+        try {
+            chatRepository.observeStatuses().collectLatest { statuses = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            statuses = emptyList()
+        }
+    }
+    // Photo status: pick -> upload to vault -> post (was a dead button).
+    val statusPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null && !posting) {
+            posting = true
+            scope.launch {
+                val up = com.example.data.util.AttachmentUploadManager
+                    .uploadFile(context, uri)
+                val posted = up.fold(
+                    onSuccess = { fr ->
+                        try {
+                            chatRepository.postStatus(
+                                currentUser, "", 0xFFFFE9A8L, fr.fileUrl
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                    },
+                    onFailure = { Result.failure(it) }
+                )
+                posting = false
+                android.widget.Toast.makeText(
+                    context,
+                    if (posted.isSuccess) "Status lag gaya ✅"
+                    else "Photo status nahi laga, net check karo",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
     Column(modifier = Modifier.fillMaxSize().padding(18.dp)) {
         Text("Updates", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
@@ -579,7 +784,15 @@ private fun UpdatesPane(currentUser: User, chatRepository: ChatRepository) {
             onAddStatus = { showComposer = true },
             onOpenStatus = { status ->
                 viewing = status
-                scope.launch { chatRepository.markStatusSeen(status.statusId) }
+                scope.launch {
+                    try {
+                        chatRepository.markStatusSeen(status.statusId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Seen marking is best-effort.
+                    }
+                }
             }
         )
         Spacer(Modifier.height(20.dp))
@@ -603,10 +816,35 @@ private fun UpdatesPane(currentUser: User, chatRepository: ChatRepository) {
     if (showComposer) {
         StatusComposerDialog(
             onPostText = { text, bg ->
-                scope.launch { chatRepository.postStatus(currentUser, text, bg) }
-                showComposer = false
+                if (!posting) {
+                    posting = true
+                    showComposer = false
+                    scope.launch {
+                        val posted = try {
+                            chatRepository.postStatus(currentUser, text, bg)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        posting = false
+                        android.widget.Toast.makeText(
+                            context,
+                            if (posted.isSuccess) "Status lag gaya ✅"
+                            else "Status nahi laga, dobara try karo",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             },
-            onPickPhoto = { showComposer = false },
+            onPickPhoto = {
+                showComposer = false
+                statusPhotoLauncher.launch(
+                    PickVisualMediaRequest(
+                        ActivityResultContracts.PickVisualMedia.ImageOnly
+                    )
+                )
+            },
             onDismiss = { showComposer = false }
         )
     }
@@ -624,7 +862,16 @@ private fun CommunitiesPane(
 ) {
     var groups by remember { mutableStateOf<List<Group>>(emptyList()) }
     LaunchedEffect(currentUser.uid) {
-        groupRepository.observeUserGroups(currentUser.uid).collectLatest { groups = it }
+        try {
+            groupRepository.observeUserGroups(currentUser.uid).collectLatest {
+                groups = it.filter { g -> g.groupId.ifBlank { g.id }.isNotBlank() }
+                    .distinctBy { g -> g.groupId.ifBlank { g.id } }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            groups = emptyList()
+        }
     }
     Column(modifier = Modifier.fillMaxSize().padding(18.dp)) {
         Text("Communities", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
@@ -654,7 +901,14 @@ private fun CommunitiesPane(
             Button(onClick = {
                 if (joinCode.isNotBlank()) {
                     joinScope.launch {
-                        groupRepository.joinGroupByInvite(joinCode).fold(
+                        val joinRes = try {
+                            groupRepository.joinGroupByInvite(joinCode.trim())
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        joinRes.fold(
                             onSuccess = { result ->
                                 android.widget.Toast.makeText(
                                     joinContext,
@@ -713,7 +967,6 @@ private fun CommunitiesPane(
                                 ) else Modifier
                             )
                             .onFocusChanged { focused = it.isFocused }
-                            .focusable()
                             .clickable {
                                 onOpenGroup(group.groupId.ifBlank { group.id }, group.groupName, group.groupImage)
                             }
@@ -776,13 +1029,27 @@ private fun handleScan(
     scope: kotlinx.coroutines.CoroutineScope,
     scanned: String,
     groupRepository: GroupRepository,
-    onSearch: () -> Unit
+    onSearch: (String) -> Unit
 ) {
+    val raw = scanned.trim()
     when {
-        scanned.startsWith("chatme://group/") -> {
-            val code = scanned.removePrefix("chatme://group/").trim()
+        raw.startsWith("chatme://group/") -> {
+            val code = raw.removePrefix("chatme://group/").trim()
+            if (code.isBlank()) {
+                android.widget.Toast.makeText(
+                    context, "Group code khaali hai", android.widget.Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
             scope.launch {
-                groupRepository.joinGroupByInvite(code).fold(
+                val joinRes = try {
+                    groupRepository.joinGroupByInvite(code)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                joinRes.fold(
                     onSuccess = { result ->
                         android.widget.Toast.makeText(
                             context,
@@ -801,13 +1068,18 @@ private fun handleScan(
                 )
             }
         }
-        scanned.startsWith("chatme://user/") -> {
-            val handle = scanned.removePrefix("chatme://user/").trim()
-            android.widget.Toast.makeText(
-                context, "@$handle ko Search me dhundho aur add karo",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
-            onSearch()
+        raw.startsWith("chatme://user/") -> {
+            val handle = raw.removePrefix("chatme://user/")
+                .trim().removePrefix("@").lowercase()
+            if (!handle.matches(Regex("^[a-z0-9_]{3,30}$"))) {
+                android.widget.Toast.makeText(
+                    context, "QR me sahi @user_id nahi hai",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                // Prefill Search with the handle; user taps Add Friend there.
+                onSearch(handle)
+            }
         }
         else -> android.widget.Toast.makeText(
             context, "Ye ChatMe QR nahi hai", android.widget.Toast.LENGTH_SHORT

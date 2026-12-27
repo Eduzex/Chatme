@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,18 +18,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
-import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.User
 import com.example.ui.components.UserAvatar
-import com.example.ui.theme.OnlineGreen
 
 @Composable
 fun ProfileScreen(
@@ -59,7 +53,6 @@ fun ProfileScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .testTag("profile_screen")
     ) {
         Column(
@@ -111,7 +104,7 @@ fun ProfileScreen(
                         imageUrl = currentUser.profileImage,
                         name = currentUser.fullName,
                         size = 90.dp,
-                        isOnline = true
+                        isOnline = currentUser.isOnline && !currentUser.hideLastSeen
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -197,7 +190,11 @@ fun ProfileScreen(
                     ProfileInfoRow(
                         icon = Icons.Default.Security,
                         label = "Online Status",
-                        value = if (currentUser.isOnline) "Active Now" else "Offline"
+                        value = when {
+                            currentUser.hideLastSeen -> "Hidden"
+                            currentUser.isOnline -> "Active Now"
+                            else -> "Offline"
+                        }
                     )
                 }
             }

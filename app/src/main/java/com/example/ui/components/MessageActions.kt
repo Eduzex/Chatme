@@ -3,7 +3,9 @@ package com.example.ui.components
 import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,16 +32,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 val ReactionEmojis = listOf("❤️", "😂", "😮", "😢", "🙏", "👍")
 
-/** Long-press menu: react, reply, edit, delete, forward, download. No share link anywhere. */
+/**
+ * Long-press menu: react, reply, edit, delete, forward, download.
+ * No share link anywhere.
+ *
+ * [viewOnce] messages never offer Forward/Download/Edit (that would bypass
+ * view-once); [deleted]/[isSystem] messages offer no actions at all.
+ * Callers should pass these from the message; they default to false so
+ * existing call sites keep compiling.
+ */
 @Composable
 fun MessageActionsDialog(
     isMine: Boolean,
     isMedia: Boolean,
     canEdit: Boolean,
+    viewOnce: Boolean = false,
+    deleted: Boolean = false,
+    isSystem: Boolean = false,
     onReact: (String) -> Unit,
     onReply: () -> Unit,
     onEdit: () -> Unit,
@@ -54,6 +70,12 @@ fun MessageActionsDialog(
         title = { Text("Message") },
         text = {
             Column {
+                if (deleted || isSystem) {
+                    Text(
+                        if (deleted) "Ye message delete ho gaya hai" else "System message",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                } else {
                 Row(modifier = Modifier.fillMaxWidth()) {
                     ReactionEmojis.forEach { emoji ->
                         Text(
@@ -67,10 +89,13 @@ fun MessageActionsDialog(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 ActionRow("↩️  Reply") { onReply(); onDismiss() }
-                if (canEdit) ActionRow("✏️  Edit") { onEdit(); onDismiss() }
-                ActionRow("➡️  Forward") { onForward(); onDismiss() }
-                if (isMedia) ActionRow("⬇️  Download to phone") { onDownload(); onDismiss() }
+                if (canEdit && !viewOnce) ActionRow("✏️  Edit") { onEdit(); onDismiss() }
+                if (!viewOnce) ActionRow("➡️  Forward") { onForward(); onDismiss() }
+                if (isMedia && !viewOnce) {
+                    ActionRow("⬇️  Download to phone") { onDownload(); onDismiss() }
+                }
                 if (isMine) ActionRow("🗑️  Delete for everyone") { onDelete(); onDismiss() }
+                }
             }
         },
         confirmButton = {
@@ -97,7 +122,7 @@ fun EditMessageDialog(
     onSave: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var text by remember { mutableStateOf(initialText) }
+    var text by remember(initialText) { mutableStateOf(initialText) }
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
@@ -106,13 +131,14 @@ fun EditMessageDialog(
         text = {
             OutlinedTextField(
                 value = text,
-                onValueChange = { text = it },
+                onValueChange = { if (it.length <= 4000) text = it },
                 modifier = Modifier.fillMaxWidth()
             )
         },
         confirmButton = {
             TextButton(
-                onClick = { if (text.isNotBlank()) { onSave(text.trim()); onDismiss() } }
+                enabled = text.isNotBlank() && text.trim() != initialText.trim(),
+                onClick = { onSave(text.trim()); onDismiss() }
             ) { Text("Save") }
         },
         dismissButton = {
@@ -137,10 +163,13 @@ fun ForwardPickerDialog(
             if (targets.isEmpty()) {
                 Text("No chats yet")
             } else {
-                LazyColumn {
-                    items(targets, key = { it.first }) { (chatId, name) ->
+                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                    items(
+                        targets.filter { it.first.isNotBlank() }.distinctBy { it.first },
+                        key = { it.first }
+                    ) { (chatId, name) ->
                         Text(
-                            text = name,
+                            text = name.ifBlank { "Chat" },
                             style = MaterialTheme.typography.bodyLarge,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -179,33 +208,116 @@ fun ReactionsRow(reactions: Map<String, String>) {
     }
 }
 
-/** Download media straight to the phone. The URL itself is never shown/shared. */
-fun downloadMediaToPhone(context: Context, url: String, fileName: String) {
+/**
+ * Download media straight to the phone. The URL itself is never shown/shared.
+ *
+ * Storage files are downloaded through a short-lived signed URL, so neither
+ * the raw Worker URL nor the Firebase token is handed to DownloadManager
+ * (which persists request headers). If signing fails we abort with a Toast
+ * instead of enqueueing an unauthenticated request that would 401 silently.
+ */
+fun downloadMediaToPhone(
+    context: Context,
+    url: String,
+    fileName: String,
+    mimeType: String = ""
+) {
+    val appContext = context.applicationContext
     if (url.isBlank()) {
-        Toast.makeText(context, "Download not available", Toast.LENGTH_SHORT).show()
+        Toast.makeText(appContext, "Download not available", Toast.LENGTH_SHORT).show()
         return
     }
-    // Storage Worker downloads need the Firebase token header.
     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
         try {
-            val safeName = fileName.ifBlank { "chatme_${System.currentTimeMillis()}" }
-            val downloadUrl = if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
-                url + if (url.contains("?")) "&download=1" else "?download=1"
-            } else url
+            val downloadUrl: String =
+                if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
+                    val fileId = com.example.data.util.ChatMeCloudClient.fileIdFromUrl(url)
+                    val signed = fileId?.let {
+                        com.example.data.util.ChatMeCloudClient.signedUrl(it)
+                    }
+                    if (signed.isNullOrBlank()) {
+                        Toast.makeText(
+                            appContext,
+                            "Download nahi ho paya — net check karke dobara try karo",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@launch
+                    }
+                    signed
+                } else {
+                    if (Uri.parse(url).scheme?.lowercase(Locale.US) != "https") {
+                        Toast.makeText(
+                            appContext, "Download not available", Toast.LENGTH_SHORT
+                        ).show()
+                        return@launch
+                    }
+                    url
+                }
+
+            val mime = mimeType.takeIf { it.contains("/") }
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                    fileName.substringAfterLast('.', "").lowercase(Locale.US)
+                ).orEmpty()
+            val safeName = sanitizeDownloadFileName(fileName, mime, url)
+
             val request = DownloadManager.Request(Uri.parse(downloadUrl))
                 .setTitle(safeName)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
-            if (com.example.data.util.ChatMeCloudClient.isStorageUrl(url)) {
-                com.example.data.util.ChatMeCloudClient.getFirebaseToken()?.let { token ->
-                    request.addRequestHeader("Authorization", "Bearer $token")
-                }
+                .setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+            if (mime.isNotBlank()) request.setMimeType(mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                request.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, safeName
+                )
+            } else {
+                // Pre-Q public Downloads needs WRITE_EXTERNAL_STORAGE; the
+                // app-specific dir needs no permission and always works.
+                request.setDestinationInExternalFilesDir(
+                    appContext, Environment.DIRECTORY_DOWNLOADS, safeName
+                )
             }
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val manager =
+                appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+            if (manager == null) {
+                Toast.makeText(appContext, "Download failed", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             manager.enqueue(request)
-            Toast.makeText(context, "Downloading…", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(context, "Download failed", Toast.LENGTH_SHORT).show()
+            Toast.makeText(appContext, "Downloading…", Toast.LENGTH_SHORT).show()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toast.makeText(appContext, "Download failed", Toast.LENGTH_SHORT).show()
         }
     }
+}
+
+/** Basename-only, safe-charset file name with an extension guaranteed. */
+private fun sanitizeDownloadFileName(fileName: String, mimeType: String, url: String): String {
+    var name = fileName.substringAfterLast('/').substringAfterLast('\\').trim()
+    name = name.replace(Regex("[^A-Za-z0-9._\\- ]"), "_")
+        .replace(Regex("\\.{2,}"), ".")
+        .trim('.', ' ')
+    if (name.isBlank()) name = "chatme_${System.currentTimeMillis()}"
+    val hasExtension = name.substringAfterLast('.', "").let {
+        it.isNotBlank() && it.length <= 10 && name.contains('.')
+    }
+    if (!hasExtension) {
+        val ext = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(mimeType.lowercase(Locale.US))
+            ?: Uri.parse(url).path?.substringAfterLast('.', "")
+                ?.lowercase(Locale.US)
+                ?.takeIf { it.length in 2..5 && it.all { c -> c.isLetterOrDigit() } }
+        if (!ext.isNullOrBlank()) name = "$name.$ext"
+    }
+    if (name.length > 120) {
+        val ext = name.substringAfterLast('.', "")
+        name = if (ext.isNotBlank() && ext.length <= 10) {
+            name.take(120 - ext.length - 1) + "." + ext
+        } else {
+            name.take(120)
+        }
+    }
+    return name
 }

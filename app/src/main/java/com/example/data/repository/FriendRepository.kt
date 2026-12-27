@@ -11,9 +11,11 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -35,45 +37,80 @@ class FriendRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun sendFriendRequest(sender: User, receiver: User): Result<Unit> {
-        val uid = requireUserId()
-        if (uid == receiver.uid) {
-            return Result.failure(IllegalArgumentException("You cannot send a friend request to yourself."))
-        }
-
-        val requestId = "${uid}_${receiver.uid}"
-        val path = "friendRequests/$requestId"
         return try {
-            // Check if already friends
-            val isAlreadyFriend = runCatching {
-                val friendshipCheck = db.collection("friends").document("${uid}_${receiver.uid}").get().await()
-                friendshipCheck.exists()
-            }.getOrDefault(false)
+            val uid = requireUserId()
+            if (receiver.uid.isBlank()) {
+                return Result.failure(IllegalArgumentException("User nahi mila"))
+            }
+            if (uid == receiver.uid) {
+                return Result.failure(
+                    IllegalArgumentException("You cannot send a friend request to yourself.")
+                )
+            }
+            val requestId = "${uid}_${receiver.uid}"
 
-            if (isAlreadyFriend) {
-                return Result.failure(IllegalStateException("You are already friends with @${receiver.userId}."))
+            // Pre-checks: a failed check is a failure, never "all clear"
+            // (that used to overwrite accepted requests back to pending).
+            val alreadyFriend = db.collection("friends")
+                .document("${uid}_${receiver.uid}").get().await().exists()
+            if (alreadyFriend) {
+                return Result.failure(
+                    IllegalStateException("You are already friends with @${receiver.userId}.")
+                )
+            }
+            // Blocked by receiver / I blocked receiver.
+            val receiverDoc = db.collection("users").document(receiver.uid).get().await()
+            @Suppress("UNCHECKED_CAST")
+            val receiverBlocked = (receiverDoc.get("blockedUserIds") as? List<String>)
+                ?: emptyList()
+            if (uid in receiverBlocked) {
+                return Result.failure(IllegalStateException("Request bhejna possible nahi hai"))
+            }
+            val myDoc = db.collection("users").document(uid).get().await()
+            @Suppress("UNCHECKED_CAST")
+            val myBlocked = (myDoc.get("blockedUserIds") as? List<String>) ?: emptyList()
+            if (receiver.uid in myBlocked) {
+                return Result.failure(
+                    IllegalStateException("Pehle is user ko unblock karo")
+                )
             }
 
-            // Check if existing pending request exists
-            val isAlreadySent = runCatching {
-                val existingReq = db.collection("friendRequests").document(requestId).get().await()
-                existingReq.exists() && existingReq.getString("status") == "pending"
-            }.getOrDefault(false)
-
-            if (isAlreadySent) {
-                return Result.failure(IllegalStateException("Friend request has already been sent."))
+            val existingReq = db.collection("friendRequests")
+                .document(requestId).get().await()
+            if (existingReq.exists()) {
+                when (existingReq.getString("status")) {
+                    "pending" -> return Result.failure(
+                        IllegalStateException("Friend request has already been sent.")
+                    )
+                    "accepted" -> return Result.failure(
+                        IllegalStateException("You are already friends with @${receiver.userId}.")
+                    )
+                    "rejected" -> {
+                        // Cooldown after rejection so re-send cannot spam.
+                        val updated = existingReq.getTimestamp("updatedAt")
+                        if (updated != null &&
+                            System.currentTimeMillis() - updated.toDate().time < 24 * 60 * 60_000L
+                        ) {
+                            return Result.failure(
+                                IllegalStateException(
+                                    "Request reject hui thi, 24 ghante baad dobara try karo"
+                                )
+                            )
+                        }
+                    }
+                }
             }
 
-            // Check if reverse request exists (receiver already sent request to us)
-            val reversePendingRequest = runCatching {
-                val reverseRequestId = "${receiver.uid}_${uid}"
-                val reverseReq = db.collection("friendRequests").document(reverseRequestId).get().await()
-                if (reverseReq.exists() && reverseReq.getString("status") == "pending") {
+            // Reverse pending request -> accept it instead of duplicating.
+            val reverseReq = db.collection("friendRequests")
+                .document("${receiver.uid}_$uid").get().await()
+            if (reverseReq.exists() && reverseReq.getString("status") == "pending") {
+                val reverse = runCatching {
                     reverseReq.toObject(FriendRequest::class.java)
-                } else null
-            }.getOrNull()
-
-            if (reversePendingRequest != null) {
-                return acceptFriendRequest(reversePendingRequest, sender)
+                }.getOrNull()?.let {
+                    if (it.requestId.isBlank()) it.copy(requestId = reverseReq.id) else it
+                }
+                if (reverse != null) return acceptFriendRequest(reverse, sender)
             }
 
             val payload = mapOf(
@@ -90,11 +127,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            android.util.Log.d("FriendRepo", "Sending friend request: $requestId")
             db.collection("friendRequests").document(requestId).set(payload).await()
-            android.util.Log.d("FriendRepo", "Friend request document set successfully")
 
-            // Trigger push notification to receiver
             try {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
                     targetUserId = receiver.uid,
@@ -102,141 +136,238 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     body = "${sender.fullName} sent you a friend request.",
                     data = mapOf(
                         "type" to "friend_request",
-                        "senderId" to sender.uid,
+                        "senderId" to uid,
                         "requestId" to requestId,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Ignore notification failure
             }
-
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            android.util.Log.e("FriendRepo", "Critical error in sendFriendRequest", e)
-            handleFirestoreError(e, OperationType.WRITE, path)
+            handleFirestoreError(e, OperationType.WRITE, "friendRequests")
             Result.failure(e)
         }
     }
 
     fun observeIncomingRequests(uid: String): Flow<List<FriendRequest>> = flow {
-        val path = "friendRequests"
-        emitAll(
-            db.collection("friendRequests")
-                .whereEqualTo("receiverId", uid)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(FriendRequest::class.java) }.getOrNull() }.filter { it.status == "pending" }
-                }
-                .catch { error ->
-                    if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
-                }
-        )
+        var last: List<FriendRequest> = emptyList()
+        while (true) {
+            try {
+                emitAll(
+                    db.collection("friendRequests")
+                        .whereEqualTo("receiverId", uid)
+                        .snapshots()
+                        .map { snapshot ->
+                            val list = snapshot.documents.mapNotNull { doc ->
+                                runCatching { doc.toObject(FriendRequest::class.java) }
+                                    .getOrNull()?.let {
+                                        if (it.requestId.isBlank()) {
+                                            it.copy(requestId = doc.id)
+                                        } else it
+                                    }
+                            }.filter { it.status == "pending" }
+                                .distinctBy { it.requestId }
+                                .sortedByDescending { it.createdAt }
+                            last = list
+                            list
+                        }
+                )
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, "friendRequests")
+                emit(last)
+                delay(3_000)
+            }
+        }
     }
 
     fun observeOutgoingRequests(uid: String): Flow<List<FriendRequest>> = flow {
-        val path = "friendRequests"
-        emitAll(
-            db.collection("friendRequests")
-                .whereEqualTo("senderId", uid)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(FriendRequest::class.java) }.getOrNull() }
+        var last: List<FriendRequest> = emptyList()
+        while (true) {
+            try {
+                emitAll(
+                    db.collection("friendRequests")
+                        .whereEqualTo("senderId", uid)
+                        .snapshots()
+                        .map { snapshot ->
+                            // Pending only: accepted/rejected must not linger
+                            // in the sent list forever.
+                            val list = snapshot.documents.mapNotNull { doc ->
+                                runCatching { doc.toObject(FriendRequest::class.java) }
+                                    .getOrNull()?.let {
+                                        if (it.requestId.isBlank()) {
+                                            it.copy(requestId = doc.id)
+                                        } else it
+                                    }
+                            }.filter { it.status == "pending" }
+                                .distinctBy { it.requestId }
+                                .sortedByDescending { it.createdAt }
+                            last = list
+                            list
+                        }
+                )
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, "friendRequests")
+                emit(last)
+                delay(3_000)
+            }
+        }
+    }
+
+    /** Withdraw my own pending sent request. */
+    suspend fun cancelFriendRequest(requestId: String): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            if (requestId.isBlank()) {
+                return Result.failure(IllegalArgumentException("Request nahi mili"))
+            }
+            val ref = db.collection("friendRequests").document(requestId)
+            db.runTransaction { tx ->
+                val doc = tx.get(ref)
+                if (!doc.exists()) throw IllegalStateException("Request nahi mili")
+                if (doc.getString("senderId") != uid) {
+                    throw IllegalStateException("Sirf apni bheji request cancel ho sakti hai")
                 }
-                .catch { error ->
-                    if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
+                if (doc.getString("status") != "pending") {
+                    throw IllegalStateException("Ye request ab pending nahi hai")
                 }
-        )
+                tx.delete(ref)
+                null
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     suspend fun acceptFriendRequest(request: FriendRequest, currentUser: User): Result<Unit> {
-        val uid = requireUserId()
-        if (request.receiverId != uid) {
-            return Result.failure(IllegalStateException("You can only accept requests sent directly to you."))
-        }
-        if (request.senderId == uid) {
-            return Result.failure(IllegalStateException("You cannot accept your own request."))
-        }
-        if (request.status == "accepted") {
-            return Result.failure(IllegalStateException("This request is already accepted."))
-        }
-
-        val requestPath = "friendRequests/${request.requestId}"
         return try {
-            val batch = db.batch()
-
-            // 1. Update friend request status to "accepted"
-            val requestRef = db.collection("friendRequests").document(request.requestId)
-            batch.update(
-                requestRef,
-                mapOf(
-                    "status" to "accepted",
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val uid = requireUserId()
+            val requestId = request.requestId.ifBlank {
+                "${request.senderId}_$uid"
+            }
+            if (request.senderId.isBlank() || request.senderId == uid) {
+                return Result.failure(
+                    IllegalStateException("You cannot accept your own request.")
                 )
-            )
-
-            // 2. Mutual friendship record for receiver (current user)
-            val myFriendDoc = "${uid}_${request.senderId}"
-            val myFriendRef = db.collection("friends").document(myFriendDoc)
-            val myFriendPayload = mapOf(
-                "uid" to uid,
-                "friendUid" to request.senderId,
-                "friendName" to request.senderName,
-                "friendUserId" to request.senderUserId,
-                "friendProfileImage" to request.senderProfileImage,
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-            batch.set(myFriendRef, myFriendPayload)
-
-            // 3. Mutual friendship record for sender
-            val theirFriendDoc = "${request.senderId}_${uid}"
-            val theirFriendRef = db.collection("friends").document(theirFriendDoc)
-            val theirFriendPayload = mapOf(
-                "uid" to request.senderId,
-                "friendUid" to uid,
-                "friendName" to currentUser.fullName,
-                "friendUserId" to currentUser.userId,
-                "friendProfileImage" to currentUser.profileImage,
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-            batch.set(theirFriendRef, theirFriendPayload)
-
-            // 4. Initialize private 1-on-1 chat
+            }
             val sortedParticipants = listOf(uid, request.senderId).sorted()
             val chatId = "${sortedParticipants[0]}_${sortedParticipants[1]}"
+            val requestRef = db.collection("friendRequests").document(requestId)
             val chatRef = db.collection("chats").document(chatId)
 
-            val chatPayload = mapOf(
-                "chatId" to chatId,
-                "participants" to sortedParticipants,
-                "chatType" to "direct",
-                "participantDetails" to mapOf(
+            // Transaction: re-check status/receiver on the server copy, and
+            // never overwrite an existing chat's metadata.
+            db.runTransaction { tx ->
+                val doc = tx.get(requestRef)
+                if (!doc.exists()) throw IllegalStateException("Request nahi mili")
+                if (doc.getString("receiverId") != uid) {
+                    throw IllegalStateException(
+                        "You can only accept requests sent directly to you."
+                    )
+                }
+                if (doc.getString("status") != "pending") {
+                    throw IllegalStateException("Ye request ab pending nahi hai")
+                }
+                val senderId = doc.getString("senderId").orEmpty()
+                if (senderId.isBlank() || senderId == uid) {
+                    throw IllegalStateException("Galat request")
+                }
+                val chatDoc = tx.get(chatRef)
+
+                tx.update(
+                    requestRef,
+                    mapOf(
+                        "status" to "accepted",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.set(
+                    db.collection("friends").document("${uid}_$senderId"),
+                    mapOf(
+                        "uid" to uid,
+                        "friendUid" to senderId,
+                        "friendName" to (doc.getString("senderName") ?: request.senderName),
+                        "friendUserId" to (doc.getString("senderUserId") ?: request.senderUserId),
+                        "friendProfileImage" to (
+                            doc.getString("senderProfileImage")
+                                ?: request.senderProfileImage
+                            ),
+                        "createdAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                )
+                tx.set(
+                    db.collection("friends").document("${senderId}_$uid"),
+                    mapOf(
+                        "uid" to senderId,
+                        "friendUid" to uid,
+                        "friendName" to currentUser.fullName,
+                        "friendUserId" to currentUser.userId,
+                        "friendProfileImage" to currentUser.profileImage,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                )
+                val participantDetails = mapOf(
                     uid to mapOf(
                         "name" to currentUser.fullName,
                         "userId" to currentUser.userId,
                         "profileImage" to currentUser.profileImage
                     ),
-                    request.senderId to mapOf(
-                        "name" to request.senderName,
-                        "userId" to request.senderUserId,
-                        "profileImage" to request.senderProfileImage
+                    senderId to mapOf(
+                        "name" to (doc.getString("senderName") ?: request.senderName),
+                        "userId" to (doc.getString("senderUserId") ?: request.senderUserId),
+                        "profileImage" to (
+                            doc.getString("senderProfileImage")
+                                ?: request.senderProfileImage
+                            )
                     )
-                ),
-                "lastMessage" to "You are now connected as friends! Say hello 👋",
-                "lastMessageSenderId" to "",
-                "lastMessageTime" to FieldValue.serverTimestamp(),
-                "unreadCount" to mapOf(uid to 0L, request.senderId to 0L),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            batch.set(chatRef, chatPayload)
+                )
+                if (!chatDoc.exists()) {
+                    tx.set(
+                        chatRef,
+                        mapOf(
+                            "chatId" to chatId,
+                            "participants" to sortedParticipants,
+                            "chatType" to "direct",
+                            "participantDetails" to participantDetails,
+                            "lastMessage" to "You are now connected as friends! Say hello 👋",
+                            "lastMessageSenderId" to "",
+                            "lastMessageTime" to FieldValue.serverTimestamp(),
+                            "unreadCount" to mapOf(uid to 0L, senderId to 0L),
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    // Existing chat: refresh names only, keep history metadata.
+                    tx.set(
+                        chatRef,
+                        mapOf(
+                            "participants" to sortedParticipants,
+                            "participantDetails" to participantDetails,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    )
+                }
+                null
+            }.await()
 
-            // Commit atomic batch
-            batch.commit().await()
-
-            // Trigger notification to request sender
             try {
                 com.example.data.util.ChatMeCloudClient.sendPushNotification(
                     targetUserId = request.senderId,
@@ -244,71 +375,113 @@ class FriendRepository(private val db: FirebaseFirestore) {
                     body = "${currentUser.fullName} accepted your friend request!",
                     data = mapOf(
                         "type" to "friend_request_accepted",
-                        "senderId" to currentUser.uid,
+                        "senderId" to uid,
                         "channelId" to com.example.data.util.ChatMeMessagingService.CHANNEL_FRIENDS
                     )
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Ignore notification failure
             }
-
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, requestPath)
+            handleFirestoreError(e, OperationType.WRITE, "friendRequests")
             Result.failure(e)
         }
     }
 
     suspend fun rejectFriendRequest(requestId: String): Result<Unit> {
-        val uid = requireUserId()
-        val path = "friendRequests/$requestId"
         return try {
-            val doc = db.collection("friendRequests").document(requestId).get().await()
-            val receiverId = doc.getString("receiverId")
-            if (receiverId != uid) {
-                return Result.failure(IllegalStateException("Only receiver can reject this request"))
+            val uid = requireUserId()
+            if (requestId.isBlank()) {
+                return Result.failure(IllegalArgumentException("Request nahi mili"))
             }
-
-            db.collection("friendRequests").document(requestId).update(
-                mapOf(
-                    "status" to "rejected",
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val ref = db.collection("friendRequests").document(requestId)
+            db.runTransaction { tx ->
+                val doc = tx.get(ref)
+                if (!doc.exists()) throw IllegalStateException("Request nahi mili")
+                if (doc.getString("receiverId") != uid) {
+                    throw IllegalStateException("Only receiver can reject this request")
+                }
+                if (doc.getString("status") != "pending") {
+                    throw IllegalStateException("Ye request ab pending nahi hai")
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "status" to "rejected",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
+                null
+            }.await()
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
+            handleFirestoreError(e, OperationType.UPDATE, "friendRequests/$requestId")
             Result.failure(e)
         }
     }
 
     fun observeFriends(uid: String): Flow<List<Friend>> = flow {
-        val path = "friends"
-        emitAll(
-            db.collection("friends")
-                .whereEqualTo("uid", uid)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.documents.mapNotNull { doc -> runCatching { doc.toObject(Friend::class.java) }.getOrNull() }
-                }
-                .catch { error ->
-                    if (error is Exception) handleFirestoreError(error, OperationType.LIST, path)
-                    throw error
-                }
-        )
+        var last: List<Friend> = emptyList()
+        while (true) {
+            try {
+                emitAll(
+                    db.collection("friends")
+                        .whereEqualTo("uid", uid)
+                        .snapshots()
+                        .map { snapshot ->
+                            val list = snapshot.documents.mapNotNull { doc ->
+                                runCatching { doc.toObject(Friend::class.java) }
+                                    .getOrNull()?.let { friend ->
+                                        val fid = friend.friendUid.ifBlank {
+                                            doc.id.removePrefix("${uid}_")
+                                        }
+                                        if (fid.isBlank() || fid == doc.id && friend.friendUid.isBlank()) {
+                                            null
+                                        } else if (friend.friendUid.isBlank()) {
+                                            friend.copy(friendUid = fid)
+                                        } else friend
+                                    }
+                            }.distinctBy { it.friendUid }
+                            last = list
+                            list
+                        }
+                )
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, "friends")
+                emit(last)
+                delay(3_000)
+            }
+        }
     }
 
     suspend fun removeFriend(uid: String, friendUid: String): Result<Unit> {
-        val myFriendDoc = "${uid}_${friendUid}"
-        val theirFriendDoc = "${friendUid}_${uid}"
         return try {
+            val me = requireUserId()
+            if (uid != me || friendUid.isBlank()) {
+                return Result.failure(IllegalStateException("Galat user"))
+            }
             val batch = db.batch()
-            batch.delete(db.collection("friends").document(myFriendDoc))
-            batch.delete(db.collection("friends").document(theirFriendDoc))
+            batch.delete(db.collection("friends").document("${uid}_$friendUid"))
+            batch.delete(db.collection("friends").document("${friendUid}_$uid"))
+            // Clear the pair's request docs too, so a fresh request is clean.
+            batch.delete(db.collection("friendRequests").document("${uid}_$friendUid"))
+            batch.delete(db.collection("friendRequests").document("${friendUid}_$uid"))
             batch.commit().await()
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, "friends/$myFriendDoc")
+            handleFirestoreError(e, OperationType.DELETE, "friends")
             Result.failure(e)
         }
     }
@@ -319,9 +492,9 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 .whereEqualTo("friendUid", uid)
                 .get()
                 .await()
-            if (!docs.isEmpty) {
+            for (chunk in docs.documents.chunked(450)) {
                 val batch = db.batch()
-                for (doc in docs.documents) {
+                for (doc in chunk) {
                     batch.update(
                         doc.reference,
                         mapOf(
@@ -332,6 +505,8 @@ class FriendRepository(private val db: FirebaseFirestore) {
                 }
                 batch.commit().await()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             android.util.Log.w("FriendRepo", "syncFriendProfile skipped: ${e.message}")
         }
