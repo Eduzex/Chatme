@@ -390,11 +390,14 @@ fun ChatConversationScreen(
                 android.view.WindowManager.LayoutParams.FLAG_SECURE
             )
         }
-        var callback: android.app.Activity.ScreenCaptureCallback? = null
+        // Holder so register/unregister use a non-null local val (a mutated
+        // var captured by closures cannot be smart-cast).
+        val callbackHolder =
+            arrayOfNulls<android.app.Activity.ScreenCaptureCallback>(1)
         if (activity != null &&
             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         ) {
-            callback = android.app.Activity.ScreenCaptureCallback {
+            val captureCallback = android.app.Activity.ScreenCaptureCallback {
                 scope.launch {
                     chatRepository.sendSystemMessage(
                         chatId, "📸 Screenshot liya gaya"
@@ -402,15 +405,22 @@ fun ChatConversationScreen(
                 }
             }
             // Guarded: missing DETECT_SCREEN_CAPTURE used to crash chat open.
-            runCatching {
-                activity.registerScreenCaptureCallback(context.mainExecutor, callback)
-            }.onFailure { callback = null }
+            val registered = runCatching {
+                activity.registerScreenCaptureCallback(
+                    context.mainExecutor, captureCallback
+                )
+            }.isSuccess
+            if (registered) callbackHolder[0] = captureCallback
         }
         onDispose {
-            if (activity != null && callback != null &&
+            val activitySnapshot = activity
+            val callbackSnapshot = callbackHolder[0]
+            if (activitySnapshot != null && callbackSnapshot != null &&
                 android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
             ) {
-                runCatching { activity.unregisterScreenCaptureCallback(callback) }
+                runCatching {
+                    activitySnapshot.unregisterScreenCaptureCallback(callbackSnapshot)
+                }
             }
             activity?.window?.clearFlags(
                 android.view.WindowManager.LayoutParams.FLAG_SECURE
