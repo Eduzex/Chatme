@@ -1339,6 +1339,74 @@ class GroupRepository(
     }
 
     /**
+     * Make [memberUid] an admin ([makeAdmin] true) or remove their
+     * admin rights. Admin-only, target must be a current member, the
+     * group creator can never be demoted, and the last remaining
+     * admin cannot be demoted (group would be left admin-less).
+     * Transaction so concurrent admin changes cannot lose updates;
+     * authority is rechecked on the server copy.
+     */
+    suspend fun setMemberAdmin(
+        groupId: String,
+        memberUid: String,
+        makeAdmin: Boolean
+    ): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            if (groupId.isBlank() || memberUid.isBlank()) {
+                return Result.failure(IllegalArgumentException("Galat user"))
+            }
+            val ref = db.collection("groups").document(groupId)
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) throw IllegalStateException("Group nahi mila")
+                val members = membersOf(snap)
+                if (uid !in members || uid !in adminsOf(snap)) {
+                    throw IllegalStateException("Sirf group admin ye kar sakta hai")
+                }
+                if (memberUid !in members) {
+                    throw IllegalStateException("Ye member group me nahi hai")
+                }
+                if (!makeAdmin && snap.getString("createdBy") == memberUid) {
+                    throw IllegalStateException(
+                        "Group banane wale ka admin nahi hataya ja sakta"
+                    )
+                }
+                // adminsOf materialises the legacy creator fallback, so
+                // writing this list also upgrades old groups that had
+                // no adminIds field. Stale non-member entries drop out.
+                val current = adminsOf(snap).filter { it in members }
+                val updated = if (makeAdmin) {
+                    (current + memberUid).distinct()
+                } else {
+                    current.filter { it != memberUid }
+                }
+                if (updated.isEmpty()) {
+                    throw IllegalStateException(
+                        "Group me kam se kam ek admin rehna chahiye"
+                    )
+                }
+                if (updated != current) {
+                    tx.update(
+                        ref,
+                        mapOf(
+                            "adminIds" to updated,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                null
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "groups/$groupId")
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Remove [memberUid] (admin only) or leave (memberUid == me).
      *
      * Admin removal records removedMembers[memberUid] so they cannot
