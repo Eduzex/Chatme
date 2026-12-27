@@ -198,13 +198,38 @@ service cloud.firestore {
     }
 
     // Seen marking (incl. vanish expiry stamp) by the reader.
+    // Hardened: seenBy may gain ONLY the caller; expiresAt may never be
+    // set into the past, never overwrite an existing expiry, and may
+    // only be stamped on a vanish message (chat vanish setting baked
+    // into the message at send) to a near-future time (app uses +30s;
+    // 2 min cap absorbs clock skew). Disappearing-timer messages carry
+    // expiresAt from creation, so seen-marking must not change it.
+    // This stops a member stamping a past expiresAt on someone else's
+    // message and then expiry-deleting it.
     function isSeenMarking() {
       return affected().hasOnly(['seen', 'delivered', 'expiresAt', 'seenBy'])
         && request.resource.data.get('seen', false) == true
+        && resource.data.get('senderId', '') != uid()
         && request.resource.data.get('seenBy', [])
             .hasAll(resource.data.get('seenBy', []))
+        && request.resource.data.get('seenBy', [])
+            .removeAll(resource.data.get('seenBy', []))
+            .hasOnly([uid()])
         && request.resource.data.get('seenBy', []).size()
-            <= resource.data.get('seenBy', []).size() + 1;
+            <= resource.data.get('seenBy', []).size() + 1
+        && (
+          // Expiry untouched.
+          request.resource.data.get('expiresAt', null)
+            == resource.data.get('expiresAt', null)
+          ||
+          // Vanish stamp: was unset, message is vanish, near future.
+          (resource.data.get('expiresAt', null) == null
+            && resource.data.get('vanish', false) == true
+            && request.resource.data.get('expiresAt', null) is timestamp
+            && request.resource.data.expiresAt > request.time
+            && request.resource.data.expiresAt
+                <= request.time + duration.value(2, 'm'))
+        );
     }
 
     // ---------------- USERS ----------------
