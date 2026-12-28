@@ -449,6 +449,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // names are capped and avatar URLs must be https (audit #74, #81).
         val idPattern = Regex("^[A-Za-z0-9_-]{1,128}$")
         val type = intent.getStringExtra("type")
+        if (type == "call" && intent.getStringExtra("callAction") == "answer") {
+            com.example.call.IncomingCallService.pendingAnswerCallId =
+                intent.getStringExtra("callId")
+            com.example.call.IncomingCallService.stop(
+                this, com.example.call.IncomingCallService.ACTION_ANSWERED
+            )
+        }
         val chatId = intent.getStringExtra("chatId")?.takeIf { idPattern.matches(it) }
         val groupId = intent.getStringExtra("groupId")?.takeIf { idPattern.matches(it) }
         val senderId = intent.getStringExtra("senderId")?.takeIf { idPattern.matches(it) }
@@ -1631,6 +1638,32 @@ fun LinkUpMessengerApp(
             com.example.call.CallManager
                 .observeIncomingCalls(myUidForCalls)
                 .collect { /* state drives the UI */ }
+        }
+    }
+    // Answer tapped on the ringing notification: accept as soon as
+    // the incoming call state arrives (permission dialog path stays
+    // manual via the call screen if mic/camera are not granted).
+    LaunchedEffect(callState.incoming?.callId, myUidForCalls) {
+        val incoming = callState.incoming ?: return@LaunchedEffect
+        val uid = myUidForCalls ?: return@LaunchedEffect
+        if (com.example.call.IncomingCallService.pendingAnswerCallId !=
+            incoming.callId
+        ) return@LaunchedEffect
+        val needed = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
+        if (incoming.isVideo) needed.add(android.Manifest.permission.CAMERA)
+        val granted = needed.all {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, it
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (granted) {
+            com.example.call.IncomingCallService.pendingAnswerCallId = null
+            com.example.call.CallManager.acceptCall(
+                context = context.applicationContext,
+                incoming = incoming, myUid = uid,
+                myName = myProfileForCalls?.fullName ?: "ChatMe user",
+                myImage = myProfileForCalls?.profileImage ?: ""
+            )
         }
     }
     LaunchedEffect(myUidForCalls) {

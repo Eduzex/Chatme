@@ -157,6 +157,12 @@ class ChatMeMessagingService : FirebaseMessagingService() {
         // Shared claim: suppresses self-messages, the foreground-open
         // conversation, and duplicates already posted by the Firestore
         // listener path for the same message (audit B13/B14).
+        if (type == "call") {
+            // Ringing is owned by the foreground service (CallStyle,
+            // ringtone, 45s timeout). Fall back to a plain
+            // notification only if the service cannot start.
+            if (com.example.call.IncomingCallService.start(this, data)) return
+        }
         val claimed = type == "call" ||
             ChatNotificationManager.claimMessageNotification(
             messageId = data["messageId"],
