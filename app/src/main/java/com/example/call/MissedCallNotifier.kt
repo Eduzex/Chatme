@@ -108,7 +108,7 @@ object MissedCallNotifier {
         val seen = prefs.getStringSet(KEY_SEEN, emptySet()) ?: emptySet()
         if (callId in seen) return false
         prefs.edit().putStringSet(
-            KEY_SEEN, (seen + callId).takeLast(200).toSet()
+            KEY_SEEN, (seen + callId).toList().takeLast(200).toSet()
         ).apply()
         return true
     }
