@@ -2281,7 +2281,6 @@ fun GroupMessageBubble(
                             .fillMaxWidth()
                             .clickable(enabled = !isMine && !alreadyViewed) {
                                 viewOnceRevealed = true
-                                onViewOnceOpen()
                             }
                     ) {
                         Text(
@@ -2351,6 +2350,16 @@ fun GroupMessageBubble(
                         ) {
                             AsyncImage(
                                 model = displayUrl,
+                                onSuccess = {
+                                    if (message.viewOnce && viewOnceRevealed) {
+                                        onViewOnceOpen()
+                                    }
+                                },
+                                onError = {
+                                    if (message.viewOnce && viewOnceRevealed) {
+                                        viewOnceRevealed = false
+                                    }
+                                },
                                 contentDescription = "Group photo",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()

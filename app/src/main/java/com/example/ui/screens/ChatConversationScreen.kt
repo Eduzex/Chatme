@@ -2868,7 +2868,6 @@ fun MessageBubble(
                             .fillMaxWidth()
                             .clickable(enabled = !isMine && !alreadyViewed) {
                                 viewOnceRevealed = true
-                                onViewOnceOpen()
                             }
                     ) {
                         Text(
@@ -2943,6 +2942,16 @@ fun MessageBubble(
                         ) {
                             AsyncImage(
                                 model = displayUrl,
+                                onSuccess = {
+                                    if (message.viewOnce && viewOnceRevealed) {
+                                        onViewOnceOpen()
+                                    }
+                                },
+                                onError = {
+                                    if (message.viewOnce && viewOnceRevealed) {
+                                        viewOnceRevealed = false
+                                    }
+                                },
                                 contentDescription = "Shared photo",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
