@@ -19,6 +19,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -36,7 +41,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
           script: |
-            ./gradlew connectedDebugAndroidTest \
+            gradle connectedDebugAndroidTest \
               -Pandroid.testInstrumentationRunnerArguments.class=com.eduzex.chatme.MediaCryptoEmulatorTest,com.eduzex.chatme.SecureStoreEmulatorTest,com.eduzex.chatme.VoiceWaveformEmulatorTest,com.eduzex.chatme.PeerKeyEmulatorTest \
               --stacktrace
 
