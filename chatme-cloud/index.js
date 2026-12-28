@@ -4,6 +4,7 @@ const cors = require('cors');
 const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
 const admin = require('firebase-admin');
+const { getFirestore } = require('firebase-admin/firestore');
 const { v4: uuidv4 } = require('uuid');
 const mime = require('mime-types');
 const path = require('path');
@@ -261,61 +262,66 @@ app.get('/api/v1/preview/:fileId', async (req, res) => {
 });
 
 // POST /api/v1/notifications/send (Secure FCM delivery)
+// Data-only, high-priority: the app renders messages (MessagingStyle +
+// sender photo) and calls (CallStyle full-screen) itself, including
+// when killed. A notification payload would be tray-rendered by the
+// system and the app would never see it in that state.
+const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID ||
+    'ai-studio-android-linkupme-9f4a3d63-2a12-4b2c-942b-91e9656b23a5';
 app.post('/api/v1/notifications/send', authenticate, async (req, res) => {
-    const { targetUserId, targetUserIds, title, body, data } = req.body;
-
-    const uids = targetUserIds || (targetUserId ? [targetUserId] : []);
-
+    const { targetUserId, targetUserIds, title, body, data } = req.body || {};
+    const uids = [...new Set(
+        (Array.isArray(targetUserIds) ? targetUserIds : [])
+            .concat(targetUserId ? [targetUserId] : [])
+            .filter(u => typeof u === 'string' && u.length > 0 && u.length <= 128)
+    )].slice(0, 100);
     if (uids.length === 0) {
         return res.status(400).json({ success: false, error: 'targetUserId or targetUserIds is required' });
     }
-
+    // FCM data values must all be strings.
+    const payloadData = {};
+    for (const [k, v] of Object.entries(data || {})) {
+        if (v !== null && v !== undefined) payloadData[k] = String(v);
+    }
+    if (title && !payloadData.title) payloadData.title = String(title);
+    if (body && !payloadData.body) payloadData.body = String(body);
+    const isCall = payloadData.type === 'call';
     try {
-        const results = [];
-        
-        // Process in chunks of 10 to avoid too many concurrent DB reads
-        const chunks = [];
+        // App data lives in the NAMED database; admin.firestore()
+        // (default DB) never sees these users/tokens.
+        const db = getFirestore(FIRESTORE_DATABASE_ID);
+        let sent = 0, failed = 0;
         for (let i = 0; i < uids.length; i += 10) {
-            chunks.push(uids.slice(i, i + 10));
-        }
-
-        for (const chunk of chunks) {
-            const userDocs = await Promise.all(
-                chunk.map(uid => admin.firestore().collection('users').document(uid).get())
-            );
-
-            const messages = userDocs
-                .map(doc => {
-                    if (!doc.exists) return null;
-                    const userData = doc.data();
-                    const fcmToken = userData.fcmToken;
-                    if (!fcmToken) return null;
-
-                    return {
-                        token: fcmToken,
-                        notification: { title, body },
-                        data: data || {},
-                        android: {
-                            priority: 'high',
-                            notification: {
-                                sound: 'default',
-                                channelId: data?.channelId || 'chat_messages'
-                            }
-                        }
-                    };
-                })
-                .filter(msg => msg !== null);
-
+            const chunk = uids.slice(i, i + 10);
+            const tokens = await Promise.all(chunk.map(async (uid) => {
+                const userSnap = await db.collection('users').doc(uid).get();
+                let token = userSnap.exists ? userSnap.data().fcmToken : null;
+                if (!token) {
+                    const priv = await db.collection('users').doc(uid)
+                        .collection('private').doc('data').get();
+                    token = priv.exists ? priv.data().fcmToken : null;
+                }
+                return token || null;
+            }));
+            const messages = tokens.filter(Boolean).map(token => ({
+                token,
+                data: payloadData,
+                android: {
+                    priority: 'high',
+                    // Calls ring 45s; a stale call push after that is noise.
+                    ttl: isCall ? 45 * 1000 : 24 * 60 * 60 * 1000,
+                    collapseKey: isCall
+                        ? `call_${payloadData.callId || 'unknown'}`
+                        : (payloadData.conversationId || payloadData.chatId || 'chatme')
+                }
+            }));
             if (messages.length > 0) {
-                // Use sendEach for batch delivery
                 const response = await admin.messaging().sendEach(messages);
-                results.push(response);
+                sent += response.successCount;
+                failed += response.failureCount;
             }
         }
-
-        console.log(`FCM batch sent to ${uids.length} potential users`);
-        res.json({ success: true, processed: uids.length });
-
+        res.json({ success: true, processed: uids.length, sent, failed });
     } catch (error) {
         console.error('FCM Batch Error:', error.message);
         res.status(500).json({ success: false, error: 'Notification delivery failed' });
