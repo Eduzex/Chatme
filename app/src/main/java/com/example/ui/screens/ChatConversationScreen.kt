@@ -2708,6 +2708,7 @@ fun MessageBubble(
 ) {
     val bubbleContext = LocalContext.current
     var viewOnceRevealed by remember(message.stableId()) { mutableStateOf(false) }
+    var viewOnceLoadFailed by remember(message.stableId()) { mutableStateOf(false) }
     // Re-hide when the bubble leaves composition (scroll away / leave
     // chat): revealed view-once must not stay revealed all session.
     DisposableEffect(message.stableId()) {
@@ -2867,6 +2868,7 @@ fun MessageBubble(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(enabled = !isMine && !alreadyViewed) {
+                                viewOnceLoadFailed = false
                                 viewOnceRevealed = true
                             }
                     ) {
@@ -2876,6 +2878,7 @@ fun MessageBubble(
                                     "👁 View once • Opened"
                                 isMine -> "👁 View once • Not opened yet"
                                 alreadyViewed -> "👁 Viewed"
+                                viewOnceLoadFailed -> "👁 Photo load nahi hui — dobara tap karo"
                                 else -> "👁 1 baar dekho — tap karo"
                             },
                             style = MaterialTheme.typography.bodyMedium,
@@ -2949,6 +2952,7 @@ fun MessageBubble(
                                 },
                                 onError = {
                                     if (message.viewOnce && viewOnceRevealed) {
+                                        viewOnceLoadFailed = true
                                         viewOnceRevealed = false
                                     }
                                 },

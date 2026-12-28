@@ -1,6 +1,7 @@
 package com.example.call
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -161,7 +162,7 @@ private fun IncomingCallUi(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { onDecline() }) {
                 RoundCallButton(
                     icon = Icons.Filled.CallEnd, description = "Decline",
                     background = DeclineRed, iconTint = Color.White, size = 72,
@@ -170,7 +171,7 @@ private fun IncomingCallUi(
                 Spacer(Modifier.height(8.dp))
                 Text("Decline", color = WarmTextVariant, fontSize = 13.sp)
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { onAccept() }) {
                 RoundCallButton(
                     icon = if (state.isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
                     description = "Accept",

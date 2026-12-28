@@ -2,6 +2,7 @@ package com.example
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -118,7 +119,13 @@ class ChatMeEmulatorUiTest {
         }
         composeRule.onNodeWithText("namaste").assertIsDisplayed()
         composeRule.onNodeWithText("👁 1 baar dekho — tap karo").assertIsDisplayed().performClick()
-        assertTrue("view-once tap should fire onViewOnceOpen", viewOnceOpened)
+        // Photo URL invalid hai: load fail par view-once consume NAHI hona
+        // chahiye (mark viewed sirf successful load par), retry dikhe.
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText("👁 Photo load nahi hui — dobara tap karo")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue("load fail par onViewOnceOpen nahi fire hona chahiye", !viewOnceOpened)
     }
 
     @Test
