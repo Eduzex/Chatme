@@ -84,7 +84,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.data.util.ChatMeCloudClient
@@ -124,17 +126,58 @@ import java.util.Locale
  * (blank / non-https / signing failed) null so the caller shows its
  * retry state instead of handing ExoPlayer a URL that will 401.
  */
-private suspend fun resolvePlayableUrl(rawUrl: String): String? {
+private data class PlayableSource(val url: String, val authToken: String?)
+
+/**
+ * Storage media plays through the Worker /file route (Range +
+ * Content-Type handled there) with the Firebase token attached ONLY
+ * when the URL host is exactly STORAGE_HOST. The old path handed
+ * ExoPlayer a vault signed URL directly, bypassing Worker Range/MIME
+ * handling, which is why videos failed to play. Non-storage https
+ * URLs play as-is and never receive the token.
+ */
+private suspend fun resolvePlayableUrl(rawUrl: String): PlayableSource? {
     if (rawUrl.isBlank()) return null
     return if (ChatMeCloudClient.isStorageUrl(rawUrl)) {
-        ChatMeCloudClient.fileIdFromUrl(rawUrl)?.let {
-            ChatMeCloudClient.signedUrl(it)
-        }
+        val fileId = ChatMeCloudClient.fileIdFromUrl(rawUrl) ?: return null
+        val token = ChatMeCloudClient.getFirebaseToken() ?: return null
+        PlayableSource(ChatMeCloudClient.fileUrl(fileId), token)
     } else if (Uri.parse(rawUrl).scheme?.lowercase(Locale.US) == "https") {
-        rawUrl
+        PlayableSource(rawUrl, null)
     } else {
         null
     }
+}
+
+private fun buildPlayer(context: Context, source: PlayableSource): ExoPlayer {
+    val httpFactory = DefaultHttpDataSource.Factory()
+        .setConnectTimeoutMs(15_000)
+        .setReadTimeoutMs(30_000)
+        .setAllowCrossProtocolRedirects(false)
+    // Token only to STORAGE_HOST, checked again at build time.
+    if (source.authToken != null && ChatMeCloudClient.isStorageUrl(source.url)) {
+        httpFactory.setDefaultRequestProperties(
+            mapOf("Authorization" to "Bearer ${source.authToken}")
+        )
+    }
+    return ExoPlayer.Builder(context.applicationContext)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+        .build().apply {
+            setMediaItem(
+                MediaItem.Builder().setUri(source.url)
+                    .setMimeType(
+                        when {
+                            source.url.contains(".mp4", true) -> "video/mp4"
+                            source.url.contains(".webm", true) -> "video/webm"
+                            source.url.contains(".mp3", true) -> "audio/mpeg"
+                            source.url.contains(".m4a", true) -> "audio/mp4"
+                            else -> null
+                        }
+                    ).build()
+            )
+            prepare()
+            playWhenReady = true
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -165,7 +208,7 @@ fun InlineVideoPlayer(
     // v1.8: resolve a signed URL on play (raw storage URL 401s in
     // ExoPlayer). resolveTick re-runs resolution on retry, which also
     // refreshes an expired signed URL after a playback error.
-    var resolvedUrl by remember(videoUrl) { mutableStateOf<String?>(null) }
+    var resolvedUrl by remember(videoUrl) { mutableStateOf<PlayableSource?>(null) }
     var resolving by remember(videoUrl) { mutableStateOf(false) }
     var resolveTick by remember(videoUrl) { mutableIntStateOf(0) }
 
@@ -174,7 +217,7 @@ fun InlineVideoPlayer(
         resolving = true
         try {
             val resolved = resolvePlayableUrl(videoUrl)
-            if (resolved.isNullOrBlank()) {
+            if (resolved == null) {
                 errorText = "Video play nahi ho raha, dobara try karo"
             } else {
                 resolvedUrl = resolved
@@ -190,13 +233,7 @@ fun InlineVideoPlayer(
     }
 
     val player = remember(resolvedUrl) {
-        resolvedUrl?.let { playable ->
-            ExoPlayer.Builder(context.applicationContext).build().apply {
-                setMediaItem(MediaItem.fromUri(playable))
-                prepare()
-                playWhenReady = true
-            }
-        }
+        resolvedUrl?.let { buildPlayer(context, it) }
     }
 
     DisposableEffect(player) {
@@ -601,7 +638,7 @@ fun AudioFilePlayer(
     var scrubFraction by remember(audioUrl) { mutableStateOf<Float?>(null) }
     // v1.8: signed-URL resolution, same as InlineVideoPlayer (raw
     // storage URL 401s in ExoPlayer).
-    var resolvedUrl by remember(audioUrl) { mutableStateOf<String?>(null) }
+    var resolvedUrl by remember(audioUrl) { mutableStateOf<PlayableSource?>(null) }
     var resolving by remember(audioUrl) { mutableStateOf(false) }
     var resolveTick by remember(audioUrl) { mutableIntStateOf(0) }
 
@@ -610,7 +647,7 @@ fun AudioFilePlayer(
         resolving = true
         try {
             val resolved = resolvePlayableUrl(audioUrl)
-            if (resolved.isNullOrBlank()) {
+            if (resolved == null) {
                 errorText = "Audio play nahi ho raha"
             } else {
                 resolvedUrl = resolved
@@ -626,13 +663,7 @@ fun AudioFilePlayer(
     }
 
     val player = remember(resolvedUrl) {
-        resolvedUrl?.let { playable ->
-            ExoPlayer.Builder(context.applicationContext).build().apply {
-                setMediaItem(MediaItem.fromUri(playable))
-                prepare()
-                playWhenReady = true
-            }
-        }
+        resolvedUrl?.let { buildPlayer(context, it) }
     }
 
     DisposableEffect(player) {
