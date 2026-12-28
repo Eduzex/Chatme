@@ -40,10 +40,7 @@ jobs:
           ram-size: 4096M
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
-          script: |
-            gradle connectedDebugAndroidTest \
-              -Pandroid.testInstrumentationRunnerArguments.class=com.eduzex.chatme.MediaCryptoEmulatorTest,com.eduzex.chatme.SecureStoreEmulatorTest,com.eduzex.chatme.VoiceWaveformEmulatorTest,com.eduzex.chatme.PeerKeyEmulatorTest \
-              --stacktrace
+          script: gradle connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.eduzex.chatme.MediaCryptoEmulatorTest,com.eduzex.chatme.SecureStoreEmulatorTest,com.eduzex.chatme.VoiceWaveformEmulatorTest,com.eduzex.chatme.PeerKeyEmulatorTest --stacktrace
 
       - name: Upload test reports
         if: always()
