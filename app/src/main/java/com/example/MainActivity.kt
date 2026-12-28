@@ -449,6 +449,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // names are capped and avatar URLs must be https (audit #74, #81).
         val idPattern = Regex("^[A-Za-z0-9_-]{1,128}$")
         val type = intent.getStringExtra("type")
+        if (type == "missed_call" &&
+            intent.getStringExtra("callAction") == "callback"
+        ) {
+            com.example.call.IncomingCallService.pendingCallback = arrayOf(
+                intent.getStringExtra("chatId") ?: "",
+                intent.getStringExtra("groupId") ?: "",
+                intent.getStringExtra("senderId") ?: "",
+                intent.getStringExtra("senderName") ?: "Friend",
+                intent.getStringExtra("isVideo") ?: "false"
+            )
+        }
         if (type == "call" && intent.getStringExtra("callAction") == "answer") {
             com.example.call.IncomingCallService.pendingAnswerCallId =
                 intent.getStringExtra("callId")
@@ -1663,6 +1674,22 @@ fun LinkUpMessengerApp(
                 incoming = incoming, myUid = uid,
                 myName = myProfileForCalls?.fullName ?: "ChatMe user",
                 myImage = myProfileForCalls?.profileImage ?: ""
+            )
+        }
+    }
+    LaunchedEffect(myUidForCalls, myProfileForCalls?.uid) {
+        val cb = com.example.call.IncomingCallService.pendingCallback
+            ?: return@LaunchedEffect
+        val uid = myUidForCalls ?: return@LaunchedEffect
+        val me = myProfileForCalls ?: return@LaunchedEffect
+        com.example.call.IncomingCallService.pendingCallback = null
+        if (cb[2].isNotBlank()) {
+            com.example.call.CallManager.startCall(
+                context = context.applicationContext,
+                chatId = cb[0], groupId = cb[1],
+                calleeIds = listOf(cb[2]), calleeNames = listOf(cb[3]),
+                isVideo = cb[4] == "true", myUid = uid,
+                myName = me.fullName, myImage = me.profileImage
             )
         }
     }

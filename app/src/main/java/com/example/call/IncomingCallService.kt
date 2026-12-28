@@ -61,6 +61,9 @@ class IncomingCallService : Service() {
                 val uid = Firebase.auth.currentUser?.uid
                 if (uid != null && callId.isNotBlank()) {
                     CallManager.declineCall(callId, uid)
+                    MissedCallNotifier.recordOutcome(
+                        this, callId, callerId, callerName, isVideo, "declined"
+                    )
                 }
                 stopRinging()
                 stopSelf()
@@ -295,6 +298,7 @@ class IncomingCallService : Service() {
 
         /** Set when Answer was tapped on the ringing notification. */
         @Volatile var pendingAnswerCallId: String? = null
+        @Volatile var pendingCallback: Array<String>? = null // chatId,groupId,peerId,peerName,isVideo
 
         fun stop(context: Context, action: String = ACTION_STOP) {
             try {
